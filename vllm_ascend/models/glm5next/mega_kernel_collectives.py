@@ -5,6 +5,7 @@
 
 import ctypes as C
 import hashlib
+
 import torch
 import torch.distributed as dist
 
@@ -29,9 +30,14 @@ def enable_diagnostic_route_capture(session):
     return previous
 
 
+def _usable_scratch(scratch):
+    """Return True if scratch exists and can be mutated under the active inference mode."""
+    return scratch is not None and not (scratch.is_inference() and not torch.is_inference_mode_enabled())
+
+
 def agree_or_abort(local_error, device, group, phase, *, scratch=None):
     """Complete a rank-consistent phase decision before downstream HCCL work."""
-    flag = scratch if scratch is not None else torch.empty(1, dtype=torch.int32, device=device)
+    flag = scratch if _usable_scratch(scratch) else torch.empty(1, dtype=torch.int32, device=device)
     flag[0] = int(local_error is not None)
     dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=group)
     if bool(flag.item()):
@@ -44,7 +50,7 @@ def agree_preflight(error, pure_decode, device, group, *, scratch=None, unsuppor
     """Agree on accept (True), group fallback (False), or abort in one reduction."""
     is_unsupported = unsupported_exc is not None and isinstance(error, unsupported_exc)
     status = 2 if (error is not None and not is_unsupported) else int(error is not None or not pure_decode)
-    decision = scratch if scratch is not None else torch.empty(1, dtype=torch.int32, device=device)
+    decision = scratch if _usable_scratch(scratch) else torch.empty(1, dtype=torch.int32, device=device)
     decision[0] = status
     dist.all_reduce(decision, op=dist.ReduceOp.MAX, group=group)
     result = int(decision.item())
@@ -72,12 +78,16 @@ def agree_decode_step(accepted, digest, device, group, *, scratch=None, local_er
         and len(digest) == 64
         and all(character in "0123456789abcdef" for character in digest)
     )
-    words = [int(digest[i : i + 4], 16) for i in range(0, 64, 4)] if (local_error is None and valid) else [0] * _DIGEST_WORDS
+    words = (
+        [int(digest[i : i + 4], 16) for i in range(0, 64, 4)]
+        if (local_error is None and valid)
+        else [0] * _DIGEST_WORDS
+    )
     # An unexpected local preparation failure must abort the whole group
     # instead of turning into an ordinary fallback on peers.
     status = 2 if local_error is not None else int(not valid)
     payload = [status, *words, *(-word for word in words)]
-    if scratch is not None:
+    if _usable_scratch(scratch):
         values = scratch
         values.copy_(torch.tensor(payload, dtype=torch.int32))
     else:
@@ -106,9 +116,7 @@ def agree_decode_step_contract(
 ):
     """Agree step eligibility, ordered SHA-256 digest, and equal row count in one int32 all_reduce."""
     valid_digest = (
-        isinstance(digest, str)
-        and len(digest) == 64
-        and all(character in "0123456789abcdef" for character in digest)
+        isinstance(digest, str) and len(digest) == 64 and all(character in "0123456789abcdef" for character in digest)
     )
     valid_rows = (
         not isinstance(rows, bool)
@@ -130,7 +138,7 @@ def agree_decode_step_contract(
         row_val = 0
         words = [0] * _DIGEST_WORDS
     payload = [status, row_val, -row_val, *words, *(-word for word in words)]
-    if scratch is not None:
+    if _usable_scratch(scratch):
         values = scratch
         values.copy_(torch.tensor(payload, dtype=torch.int32))
     else:
@@ -138,16 +146,14 @@ def agree_decode_step_contract(
     dist.all_reduce(values, op=dist.ReduceOp.MAX, group=group)
     reduced = _to_int_list(values)
     if reduced[0] >= 2:
-        raise MegaKernelCollectiveError("step contract coordination failed on at least one rank; abort job") from local_error
+        raise MegaKernelCollectiveError(
+            "step contract coordination failed on at least one rank; abort job"
+        ) from local_error
     if reduced[0] != 0:
         return False, 0
     max_rows, neg_min_rows = reduced[1], reduced[2]
     digest_ok = all(reduced[3 + i] == -reduced[3 + _DIGEST_WORDS + i] for i in range(_DIGEST_WORDS))
-    rows_ok = (
-        max_rows == -neg_min_rows
-        and 1 <= max_rows <= max_rows_per_source
-        and max_rows * world <= max_total_rows
-    )
+    rows_ok = max_rows == -neg_min_rows and 1 <= max_rows <= max_rows_per_source and max_rows * world <= max_total_rows
     if not (digest_ok and rows_ok):
         return False, 0
     return True, int(max_rows)

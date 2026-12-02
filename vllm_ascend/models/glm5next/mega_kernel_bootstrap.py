@@ -167,10 +167,14 @@ def _verify_layer_weights_startup(
     validate_expert_bank(weights, ep_rank, world, "sharded", shared_width=local_shared_width)
     if expert_bank_digest(weights) != manifest_item["expert_shard_digests"][ep_rank]:
         raise ValueError("local expert shard disagrees with reviewed manifest")
-    head_fields = [(name, weights[name]) for name in MODEL_FIELDS if name in HEAD_FIELDS and weights.get(name) is not None]
+    head_fields = [
+        (name, weights[name]) for name in MODEL_FIELDS if name in HEAD_FIELDS and weights.get(name) is not None
+    ]
     if tensor_sha256(head_fields).hex() != manifest_item["head_shard_digests"][tp_rank]:
         raise ValueError("local head weights differ from reviewed shard manifest")
-    shared_fields = [(name, weights[name]) for name in MODEL_FIELDS if name in SHARED_FIELDS and weights.get(name) is not None]
+    shared_fields = [
+        (name, weights[name]) for name in MODEL_FIELDS if name in SHARED_FIELDS and weights.get(name) is not None
+    ]
     if tensor_sha256(shared_fields).hex() != manifest_item["shared_shard_digests"][tp_rank]:
         raise ValueError("local shared-expert weights differ from reviewed shard manifest")
     rep_fields = [
@@ -203,8 +207,19 @@ def bootstrap(runner: Any, config_path: str):
             raise ValueError("explicit ABI review and expert post-load attestation required")
         if cfg.get("weights_and_groups_static_for_process") is not True:
             raise ValueError("repeatable MC2 requires explicitly disabling weight refit and group replacement")
-        if getattr(runner.vllm_config.model_config, "enforce_eager", None) is not True:
-            raise ValueError("experimental Decode layer kernel currently requires --enforce-eager")
+        enforce_eager = getattr(runner.vllm_config.model_config, "enforce_eager", None)
+        compilation_cfg = getattr(runner.vllm_config, "compilation_config", None)
+        cg_mode_name = getattr(getattr(compilation_cfg, "cudagraph_mode", None), "name", "NONE")
+        if cg_mode_name not in ("NONE", "PIECEWISE", "FULL", "FULL_DECODE_ONLY", "FULL_AND_PIECEWISE"):
+            raise ValueError(f"unsupported cudagraph_mode for experimental Decode layer kernel: {cg_mode_name}")
+        if enforce_eager is True and cg_mode_name != "NONE":
+            raise ValueError("inconsistent enforce_eager=True and cudagraph_mode configuration")
+        use_custom_op = (cg_mode_name != "NONE") or (enforce_eager is False)
+        use_full_graph = (enforce_eager is False) and cg_mode_name in (
+            "FULL",
+            "FULL_DECODE_ONLY",
+            "FULL_AND_PIECEWISE",
+        )
         if (
             get_pp_group().world_size != 1
             or dist.get_process_group_ranks(get_tp_group().device_group) != members
@@ -216,6 +231,11 @@ def bootstrap(runner: Any, config_path: str):
         consumer_readback = _opt_bool(cfg, "consumer_readback", False)
         defer_state_commit = _opt_bool(cfg, "defer_state_commit", True)
         max_cached_geometries = _opt_pos_int(cfg, "max_cached_geometries", 8)
+        direct_live_ssm = _opt_bool(cfg, "direct_live_ssm", False)
+        fast_full_graph_replay = _opt_bool(cfg, "fast_full_graph_replay", False)
+        status_check_interval = cfg.get("status_check_interval", 0)
+        if type(status_check_interval) is not int or status_check_interval < 0:
+            raise ValueError("status_check_interval must be a non-negative integer")
         header_path = Path(cfg["generated_header_path"])
         if not header_path.is_absolute() or not header_path.is_file():
             raise ValueError("generated_header_path must be an existing absolute file")
@@ -343,6 +363,7 @@ def bootstrap(runner: Any, config_path: str):
             sequence[0] += 1
         return same
 
+    _gate.set_max_rows_per_source(abi.max_rows_per_source)
     _gate.set_step_agreement(agree_step)
 
     sessions, layer_backends = [], []
@@ -446,7 +467,9 @@ def bootstrap(runner: Any, config_path: str):
 
     def coordinate(actual_layer, error):
         del actual_layer
-        return coordinate_layer_preflight(error, _gate.is_pure_decode(), control_device, control, scratch=preflight_scratch)
+        return coordinate_layer_preflight(
+            error, _gate.is_pure_decode(), control_device, control, scratch=preflight_scratch
+        )
 
     def execution_mode():
         return _gate.execution_mode()
@@ -519,8 +542,29 @@ def bootstrap(runner: Any, config_path: str):
             )
         )
 
+    controller = None
+    if use_full_graph:
+        from vllm_ascend.models.glm5next.mega_kernel_graph import MegaKernelGraphController
+
+        controller = MegaKernelGraphController(
+            runner=runner,
+            gate=_gate,
+            coordinator=coordinator,
+            pool=pool,
+            layer_entries=layer_backends,
+            abi=abi,
+            world=world,
+            control_device=control_device,
+            control_group=control,
+            direct_live_ssm=direct_live_ssm,
+            fast_full_graph_replay=fast_full_graph_replay,
+            status_check_interval=status_check_interval,
+        )
+        controller.install()
+
     for layer, adapter in adapters:
-        adapter.install(layer)
+        adapter.install(layer, use_custom_op=use_custom_op, graph_controller=controller)
+    runner._megakernel_graph_controller = controller
     runner._megakernel_sessions = sessions
     torch.npu.synchronize(device)
     return ids

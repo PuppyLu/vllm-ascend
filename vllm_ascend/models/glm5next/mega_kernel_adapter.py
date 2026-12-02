@@ -1,20 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Experimental vLLM-Ascend GLM5Next eager Decode dispatch."""
+"""Experimental vLLM-Ascend GLM5Next Decode dispatch (eager, graph modes, and MTP)."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass
 import logging
 import threading
 import types
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 from vllm_ascend.models.glm5next.mega_kernel_abi import (
     MC2_INPUT_NAMES,
     aligned_empty,
+)
+from vllm_ascend.models.glm5next.mega_kernel_abi import (
     non_overlapping_positive_strides as _non_overlapping_positive_strides,
 )
 from vllm_ascend.models.glm5next.mega_kernel_collectives import (
@@ -24,6 +26,155 @@ from vllm_ascend.models.glm5next.mega_kernel_collectives import (
 )
 
 logger = logging.getLogger(__name__)
+
+_MEGAKERNEL_LAYER_REGISTRY: dict[str, Callable[..., Any]] = {}
+_CUSTOM_OPS_LOCK = threading.Lock()
+_CUSTOM_OPS_REGISTERED = False
+
+
+def _ensure_custom_ops_registered() -> None:
+    """Register opaque splitting custom ops once per process for Dynamo and PIECEWISE ACLGraph."""
+    global _CUSTOM_OPS_REGISTERED
+    if _CUSTOM_OPS_REGISTERED:
+        return
+    with _CUSTOM_OPS_LOCK:
+        if _CUSTOM_OPS_REGISTERED:
+            return
+        import torch
+
+        try:
+            from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+        except ImportError:
+
+            def eager_break_during_capture(fn: Callable[..., Any]) -> Callable[..., Any]:
+                return fn
+
+        def glm5next_megakernel_layer_forward_with_output(
+            positions: torch.Tensor,
+            hidden_states: torch.Tensor,
+            residual: torch.Tensor | None,
+            post: torch.Tensor | None,
+            comb: torch.Tensor | None,
+            out_hidden: torch.Tensor,
+            out_residual: torch.Tensor,
+            out_post: torch.Tensor,
+            out_comb: torch.Tensor,
+            layer_key: str,
+        ) -> None:
+            fn = _MEGAKERNEL_LAYER_REGISTRY[layer_key]
+            out_h, out_r, out_p, out_c = fn(positions, hidden_states, residual, post, comb)
+            out_hidden.copy_(out_h)
+            if out_r is not None:
+                out_residual.copy_(out_r)
+            if out_p is not None:
+                out_post.copy_(out_p)
+            if out_c is not None:
+                out_comb.copy_(out_c)
+
+        def glm5next_megakernel_layer_forward_with_output_fake(
+            positions: torch.Tensor,
+            hidden_states: torch.Tensor,
+            residual: torch.Tensor | None,
+            post: torch.Tensor | None,
+            comb: torch.Tensor | None,
+            out_hidden: torch.Tensor,
+            out_residual: torch.Tensor,
+            out_post: torch.Tensor,
+            out_comb: torch.Tensor,
+            layer_key: str,
+        ) -> None:
+            del positions, hidden_states, residual, post, comb, out_hidden, out_residual, out_post, out_comb, layer_key
+            return None
+
+        def glm5next_megakernel_final_layer_forward_with_output(
+            positions: torch.Tensor,
+            hidden_states: torch.Tensor,
+            residual: torch.Tensor | None,
+            post: torch.Tensor | None,
+            comb: torch.Tensor | None,
+            out_hidden: torch.Tensor,
+            layer_key: str,
+        ) -> None:
+            fn = _MEGAKERNEL_LAYER_REGISTRY[layer_key]
+            out_h, _r, _p, _c = fn(positions, hidden_states, residual, post, comb)
+            out_hidden.copy_(out_h)
+
+        def glm5next_megakernel_final_layer_forward_with_output_fake(
+            positions: torch.Tensor,
+            hidden_states: torch.Tensor,
+            residual: torch.Tensor | None,
+            post: torch.Tensor | None,
+            comb: torch.Tensor | None,
+            out_hidden: torch.Tensor,
+            layer_key: str,
+        ) -> None:
+            del positions, hidden_states, residual, post, comb, out_hidden, layer_key
+            return None
+
+        # Resolve annotations eagerly so torch.library.infer_schema sees concrete types under future annotations.
+        layer_ann = {
+            "positions": torch.Tensor,
+            "hidden_states": torch.Tensor,
+            "residual": torch.Tensor | None,
+            "post": torch.Tensor | None,
+            "comb": torch.Tensor | None,
+            "out_hidden": torch.Tensor,
+            "out_residual": torch.Tensor,
+            "out_post": torch.Tensor,
+            "out_comb": torch.Tensor,
+            "layer_key": str,
+            "return": None,
+        }
+        final_ann = {
+            "positions": torch.Tensor,
+            "hidden_states": torch.Tensor,
+            "residual": torch.Tensor | None,
+            "post": torch.Tensor | None,
+            "comb": torch.Tensor | None,
+            "out_hidden": torch.Tensor,
+            "layer_key": str,
+            "return": None,
+        }
+        glm5next_megakernel_layer_forward_with_output.__annotations__ = dict(layer_ann)
+        glm5next_megakernel_layer_forward_with_output_fake.__annotations__ = dict(layer_ann)
+        glm5next_megakernel_final_layer_forward_with_output.__annotations__ = dict(final_ann)
+        glm5next_megakernel_final_layer_forward_with_output_fake.__annotations__ = dict(final_ann)
+
+        op_layer = eager_break_during_capture(glm5next_megakernel_layer_forward_with_output)
+        op_layer.__annotations__ = dict(layer_ann)
+        op_final = eager_break_during_capture(glm5next_megakernel_final_layer_forward_with_output)
+        op_final.__annotations__ = dict(final_ann)
+
+        try:
+            from vllm.utils.torch_utils import direct_register_custom_op
+
+            direct_register_custom_op(
+                op_name="glm5next_megakernel_layer_forward_with_output",
+                op_func=op_layer,
+                mutates_args=["out_hidden", "out_residual", "out_post", "out_comb"],
+                fake_impl=glm5next_megakernel_layer_forward_with_output_fake,
+            )
+            direct_register_custom_op(
+                op_name="glm5next_megakernel_final_layer_forward_with_output",
+                op_func=op_final,
+                mutates_args=["out_hidden"],
+                fake_impl=glm5next_megakernel_final_layer_forward_with_output_fake,
+            )
+        except ImportError:
+            registered_layer = torch.library.custom_op(
+                "vllm::glm5next_megakernel_layer_forward_with_output",
+                op_layer,
+                mutates_args=("out_hidden", "out_residual", "out_post", "out_comb"),
+            )
+            registered_layer.register_fake(glm5next_megakernel_layer_forward_with_output_fake)
+            registered_final = torch.library.custom_op(
+                "vllm::glm5next_megakernel_final_layer_forward_with_output",
+                op_final,
+                mutates_args=("out_hidden",),
+            )
+            registered_final.register_fake(glm5next_megakernel_final_layer_forward_with_output_fake)
+
+        _CUSTOM_OPS_REGISTERED = True
 
 
 class UnsupportedDecode(ValueError):
@@ -62,6 +213,11 @@ class DecodeInputs:
     rows: int
     conv_slots_i64: Any = None
     recurrent_slots_i64: Any = None
+    actual_rows: int = 0
+    tokens_per_req: int = 1
+    conv_offsets_i64: Any = None
+    spec_rec_slots_i64: Any = None
+    is_spec_decode: bool = False
 
 
 def _int_attr(obj: Any, name: str) -> int:
@@ -71,14 +227,66 @@ def _int_attr(obj: Any, name: str) -> int:
     return value
 
 
-def _one_dim_slots(tensor: Any, count: int, name: str, torch: Any) -> Any:
+def _one_dim_slots(tensor: Any, count: int, name: str, torch: Any, *, allow_prefix: bool = False) -> Any:
     if not isinstance(tensor, torch.Tensor):
         raise UnsupportedDecode(f"{name} is not a tensor")
     if tensor.ndim == 2 and tensor.shape[1] == 1:
         tensor = tensor[:, 0]
-    if tensor.ndim != 1 or tensor.numel() != count or tensor.dtype not in (torch.int32, torch.int64):
+    if tensor.ndim != 1 or tensor.dtype not in (torch.int32, torch.int64):
+        raise UnsupportedDecode(f"{name} must be a one-dimensional integer tensor for each request")
+    if allow_prefix:
+        if tensor.numel() < count:
+            raise UnsupportedDecode(f"{name} has fewer entries ({tensor.numel()}) than active requests ({count})")
+        return tensor[:count]
+    if tensor.numel() != count:
         raise UnsupportedDecode(f"{name} must be a one-dimensional integer tensor for each request")
     return tensor
+
+
+def _pad_1d_slots(tensor: Any, total: int, torch: Any) -> Any:
+    if int(tensor.shape[0]) == total:
+        return tensor
+    out = torch.zeros(total, dtype=tensor.dtype, device=tensor.device)
+    out[: int(tensor.shape[0])].copy_(tensor)
+    return out
+
+
+def _pad_2d_slots(tensor: Any, total: int, torch: Any) -> Any:
+    if int(tensor.shape[0]) == total:
+        return tensor
+    out = torch.zeros((total, int(tensor.shape[1])), dtype=tensor.dtype, device=tensor.device)
+    out[: int(tensor.shape[0])].copy_(tensor)
+    return out
+
+
+def _build_padded_state_indices(slot_pairs: Any, physical_rows: int, torch: Any) -> Any:
+    actual_rows = int(slot_pairs.shape[0])
+    if actual_rows == physical_rows:
+        return slot_pairs.to(dtype=torch.int32).contiguous()
+    indices = torch.full((physical_rows, 2), -1, dtype=torch.int32, device=slot_pairs.device)
+    indices[:actual_rows].copy_(slot_pairs.to(dtype=torch.int32))
+    return indices
+
+
+def _get_cu_seqlens_template(
+    layer: Any, device: Any, step_cache: dict[Any, Any] | None, cu_seqlens_buf: Any, torch: Any
+) -> Any:
+    if cu_seqlens_buf is not None:
+        return cu_seqlens_buf
+    if step_cache is not None:
+        cu_key = ("cu_seqlens", device)
+        cu_seqlens = step_cache.get(cu_key)
+        if cu_seqlens is None:
+            cu_seqlens = torch.tensor([0, 1], dtype=torch.int32, device=device)
+            step_cache[cu_key] = cu_seqlens
+        return cu_seqlens
+    stream = int(torch.npu.current_stream(device).npu_stream) if device.type == "npu" else None
+    seq_cache_key = (device, stream)
+    template = getattr(layer, "_megakernel_seq_template", None)
+    if template is None or template[0] != seq_cache_key:
+        template = (seq_cache_key, torch.tensor([0, 1], dtype=torch.int32, device=device))
+        layer._megakernel_seq_template = template
+    return template[1]
 
 
 def _tensor_version(tensor: Any) -> int | None:
@@ -101,14 +309,19 @@ def prepare_decode_inputs(
     step_cache: dict[Any, Any] | None = None,
     cu_seqlens_buf: Any = None,
     compact_strided_conv: bool = False,
+    expected_physical_rows: int | None = None,
+    expected_actual_rows: int | None = None,
+    expected_tokens_per_req: int | None = None,
+    device: Any = None,
+    pending_host_checks: list[dict[str, Any]] | None = None,
 ) -> DecodeInputs:
-    """Build and validate MC2 Decode inputs, sharing host metadata reads within a step."""
+    """Build and validate MC2 Decode / uniform MTP inputs, sharing host reads within a step."""
     import torch
 
     if scheduler_pure_decode is not True:
-        raise UnsupportedDecode("scheduler did not prove a pure, ordinary decode batch")
-    if execution_mode != "eager":
-        raise UnsupportedDecode("only an explicitly verified eager execution is currently supported")
+        raise UnsupportedDecode("scheduler did not prove a pure decode or uniform verify batch")
+    if execution_mode not in ("eager", "piecewise_graph", "full_graph"):
+        raise UnsupportedDecode("only verified eager, piecewise_graph, or full_graph execution is supported")
     if (
         getattr(layer, "layer_kind", None) != "kda"
         or getattr(layer, "_mlp_is_moe", False) is not True
@@ -119,14 +332,34 @@ def prepare_decode_inputs(
         raise UnsupportedDecode("layer is not a supported KDA+MoE+mHC layer")
     idx = _int_attr(layer, "layer_idx")
     total = _int_attr(layer, "num_hidden_layers")
-    if total <= 0 or idx >= total or hidden_states is None:
-        raise UnsupportedDecode("invalid layer index or missing hidden states")
-    first = idx == 0 and post is None
-    if first:
-        if residual is not None or comb is not None:
-            raise UnsupportedDecode("first layer received inconsistent incoming mHC state")
-    elif any(t is None for t in (residual, post, comb)):
-        raise UnsupportedDecode("incoming deferred mHC state is incomplete")
+    if total <= 0 or idx >= total:
+        raise UnsupportedDecode("invalid layer index")
+
+    if hidden_states is not None:
+        if not isinstance(hidden_states, torch.Tensor) or hidden_states.ndim < 1:
+            raise UnsupportedDecode("hidden state tensor missing")
+        target_device = hidden_states.device
+        input_token_rows = int(hidden_states.shape[0])
+        first = idx == 0 and post is None
+        if first:
+            if residual is not None or comb is not None:
+                raise UnsupportedDecode("first layer received inconsistent incoming mHC state")
+        elif any(t is None for t in (residual, post, comb)):
+            raise UnsupportedDecode("incoming deferred mHC state is incomplete")
+    else:
+        if (
+            execution_mode != "full_graph"
+            or expected_physical_rows is None
+            or expected_tokens_per_req is None
+            or device is None
+        ):
+            raise UnsupportedDecode("missing hidden states")
+        target_device = torch.device(device)
+        input_token_rows = int(expected_physical_rows) * int(expected_tokens_per_req)
+
+    if input_token_rows <= 0:
+        raise UnsupportedDecode("empty batch")
+
     attn = layer.self_attn
     if getattr(attn, "pcp_size", None) != 1 or getattr(attn, "projection_tp", None) is not None:
         raise UnsupportedDecode("PCP and separate projection TP are not implemented")
@@ -134,34 +367,20 @@ def prepare_decode_inputs(
         raise UnsupportedDecode("RecoverSSM is not implemented")
     if getattr(layer.mlp, "enable_eplb", False):
         raise UnsupportedDecode("dynamic EPLB ownership is not implemented")
-    if not isinstance(hidden_states, torch.Tensor) or hidden_states.ndim < 1:
-        raise UnsupportedDecode("hidden state tensor missing")
-    rows = hidden_states.shape[0]
-    if rows <= 0:
-        raise UnsupportedDecode("empty batch")
+
     metadata = getattr(forward_context, "attn_metadata", None)
     if not isinstance(metadata, dict):
         raise UnsupportedDecode("missing actual attention metadata (profile or warmup)")
     metadata = metadata.get(attn.prefix)
     if metadata is None or getattr(metadata, "pcp_context", None) is not None:
         raise UnsupportedDecode("missing KDA metadata or PCP metadata is active")
-    if _int_attr(metadata, "num_prefills") != 0 or _int_attr(metadata, "num_spec_decodes") != 0:
-        raise UnsupportedDecode("prefill, mixed or speculative batch")
-    count = _int_attr(metadata, "num_decodes")
-    actual = _int_attr(metadata, "num_actual_tokens")
-    if count != rows or actual != rows or _int_attr(metadata, "num_decode_tokens") != rows:
-        raise UnsupportedDecode("only one real token per request without padding is supported")
-    decode = getattr(metadata, "non_spec_decode_metadata", None)
-    conv_meta = getattr(decode, "causal_conv1d", None)
-    query = getattr(metadata, "non_spec_query_start_loc", None)
-    if not isinstance(query, torch.Tensor) or query.ndim != 1 or query.numel() != rows + 1:
-        raise UnsupportedDecode("decode query boundaries are missing or padded")
-    conv_slots = _one_dim_slots(getattr(conv_meta, "cache_indices", None), rows, "conv slots", torch)
-    recurrent_slots = _one_dim_slots(
-        getattr(metadata, "non_spec_state_indices_tensor", None), rows, "recurrent slots", torch
-    )
-    if conv_slots.device != hidden_states.device or recurrent_slots.device != hidden_states.device:
-        raise UnsupportedDecode("state slots are not on the model device")
+    if _int_attr(metadata, "num_prefills") != 0:
+        raise UnsupportedDecode("prefill or mixed prefill batch")
+
+    num_spec_decodes = _int_attr(metadata, "num_spec_decodes")
+    num_decodes = _int_attr(metadata, "num_decodes")
+    allow_prefix = execution_mode != "eager"
+
     cache = getattr(attn, "kv_cache", None)
     if not isinstance(cache, (tuple, list)) or len(cache) != 2:
         raise UnsupportedDecode("KDA KV state pair is unavailable")
@@ -176,11 +395,12 @@ def prepare_decode_inputs(
         or conv_state.dtype != torch.bfloat16
         or recurrent_state.dtype != torch.float32
         or conv_state.ndim != 3
-        or tuple(conv_state.shape[1:]) != (3, heads * 384)
+        or int(conv_state.shape[1]) < 3
+        or int(conv_state.shape[2]) != heads * 384
         or recurrent_state.ndim != 4
         or tuple(recurrent_state.shape[1:]) != (heads, 128, 128)
-        or conv_state.device != hidden_states.device
-        or recurrent_state.device != hidden_states.device
+        or conv_state.device != target_device
+        or recurrent_state.device != target_device
     ):
         raise UnsupportedDecode("KDA state dtype, shape or device differs from the MC2 ABI")
     conv_writeback = None
@@ -194,23 +414,323 @@ def prepare_decode_inputs(
 
     conv_cap = int(conv_state.shape[0])
     rec_cap = int(recurrent_state.shape[0])
+    conv_state_len = int(conv_state.shape[1])
+
+    # ---- Non-speculative pure decode ----
+    if num_spec_decodes == 0:
+        actual_tokens = _int_attr(metadata, "num_actual_tokens")
+        decode_tokens = _int_attr(metadata, "num_decode_tokens")
+        if num_decodes <= 0 or actual_tokens != num_decodes or decode_tokens != num_decodes:
+            raise UnsupportedDecode("only one real token per request is supported")
+        actual_rows = num_decodes
+        tokens_per_req = 1
+        if expected_actual_rows is not None and actual_rows != expected_actual_rows:
+            raise UnsupportedDecode("active decode row count differs from scheduler expectation")
+        if expected_tokens_per_req is not None and expected_tokens_per_req != 1:
+            raise UnsupportedDecode("non-speculative decode differs from expected tokens_per_req")
+
+        if execution_mode == "eager":
+            if input_token_rows != actual_rows:
+                raise UnsupportedDecode("only one real token per request without padding is supported")
+            physical_rows = actual_rows
+        elif execution_mode == "full_graph":
+            if input_token_rows < actual_rows:
+                raise UnsupportedDecode("FULL graph padded rows smaller than active requests")
+            physical_rows = input_token_rows
+            if expected_physical_rows is not None and physical_rows != expected_physical_rows:
+                raise UnsupportedDecode("FULL graph padded rows differ from descriptor")
+        else:  # piecewise_graph
+            physical_rows = expected_physical_rows if expected_physical_rows is not None else input_token_rows
+            if physical_rows < actual_rows or physical_rows > input_token_rows:
+                raise UnsupportedDecode("PIECEWISE graph rows out of bounds")
+
+        decode = getattr(metadata, "non_spec_decode_metadata", None)
+        conv_meta = getattr(decode, "causal_conv1d", None)
+        query = getattr(metadata, "non_spec_query_start_loc", None)
+        if not isinstance(query, torch.Tensor) or query.ndim != 1:
+            raise UnsupportedDecode("decode query boundaries are missing")
+        if (not allow_prefix and query.numel() != actual_rows + 1) or (
+            allow_prefix and query.numel() < actual_rows + 1
+        ):
+            raise UnsupportedDecode("decode query boundaries are missing or padded")
+        query_active = query[: actual_rows + 1]
+        conv_slots = _one_dim_slots(
+            getattr(conv_meta, "cache_indices", None), actual_rows, "conv slots", torch, allow_prefix=allow_prefix
+        )
+        recurrent_slots = _one_dim_slots(
+            getattr(metadata, "non_spec_state_indices_tensor", None),
+            actual_rows,
+            "recurrent slots",
+            torch,
+            allow_prefix=allow_prefix,
+        )
+        if conv_slots.device != target_device or recurrent_slots.device != target_device:
+            raise UnsupportedDecode("state slots are not on the model device")
+
+        defer_host_check = pending_host_checks is not None and execution_mode == "full_graph"
+        cache_key = (
+            "non_spec",
+            execution_mode,
+            defer_host_check,
+            query_active.data_ptr(),
+            _tensor_version(query_active),
+            query_active.dtype,
+            query_active.device,
+            conv_slots.data_ptr(),
+            _tensor_version(conv_slots),
+            conv_slots.dtype,
+            conv_slots.stride(0),
+            recurrent_slots.data_ptr(),
+            _tensor_version(recurrent_slots),
+            recurrent_slots.dtype,
+            recurrent_slots.stride(0),
+            actual_rows,
+            physical_rows,
+            conv_cap,
+            rec_cap,
+            target_device,
+        )
+        if step_cache is not None and cache_key in step_cache:
+            cached = step_cache[cache_key]
+            return DecodeInputs(
+                metadata,
+                conv_state,
+                conv_writeback,
+                recurrent_state,
+                cached["state_indices"],
+                cached["cu_seqlens"],
+                physical_rows,
+                cached["conv_slots_i64"],
+                cached["recurrent_slots_i64"],
+                actual_rows=actual_rows,
+                tokens_per_req=1,
+            )
+
+        packed_query = query_active.device == target_device and query_active.dtype in (torch.int32, torch.int64)
+        if not packed_query:
+            boundaries = query_active.detach().cpu().tolist()
+            if boundaries != list(range(actual_rows + 1)):
+                raise UnsupportedDecode("not exactly one token for each request")
+
+        same_slots = (
+            conv_slots.data_ptr() == recurrent_slots.data_ptr()
+            and conv_slots.dtype == recurrent_slots.dtype
+            and tuple(conv_slots.stride()) == tuple(recurrent_slots.stride())
+        )
+        if defer_host_check:
+            assert pending_host_checks is not None
+            rec_slots_raw = conv_slots if same_slots else recurrent_slots
+            pending_host_checks.append(
+                {
+                    "query": query_active if packed_query else None,
+                    "conv_slots": conv_slots,
+                    "rec_slots": None if same_slots else recurrent_slots,
+                    "same_slots": same_slots,
+                    "actual_rows": actual_rows,
+                    "conv_cap": conv_cap,
+                    "rec_cap": rec_cap,
+                }
+            )
+            if step_cache is not None:
+                step_cache.setdefault("_refs", []).append((cache[0], cache[1], query, conv_slots, recurrent_slots))
+                step_cache[cache_key] = {
+                    "state_indices": None,
+                    "cu_seqlens": None,
+                    "conv_slots_i64": conv_slots,
+                    "recurrent_slots_i64": rec_slots_raw,
+                }
+            return DecodeInputs(
+                metadata,
+                conv_state,
+                conv_writeback,
+                recurrent_state,
+                None,
+                None,
+                physical_rows,
+                conv_slots,
+                rec_slots_raw,
+                actual_rows=actual_rows,
+                tokens_per_req=1,
+            )
+
+        conv_slots_i64_active = conv_slots.to(torch.int64)
+        rec_slots_i64_active = conv_slots_i64_active if same_slots else recurrent_slots.to(torch.int64)
+        slot_pairs_active = torch.stack((conv_slots_i64_active, rec_slots_i64_active), dim=1)
+        if packed_query:
+            if same_slots:
+                packed = torch.cat((query_active.to(torch.int64), conv_slots_i64_active))
+                metadata_values = packed.detach().cpu().tolist()
+                if metadata_values[: actual_rows + 1] != list(range(actual_rows + 1)):
+                    raise UnsupportedDecode("not exactly one token for each request")
+                vals = metadata_values[actual_rows + 1 :]
+                if len(set(vals)) != actual_rows or any(v < 0 or v >= min(conv_cap, rec_cap) for v in vals):
+                    raise UnsupportedDecode("conv/recurrent slots contain padding, invalid or duplicate state")
+            else:
+                packed = torch.cat((query_active.to(torch.int64), slot_pairs_active.reshape(-1)))
+                metadata_values = packed.detach().cpu().tolist()
+                if metadata_values[: actual_rows + 1] != list(range(actual_rows + 1)):
+                    raise UnsupportedDecode("not exactly one token for each request")
+                flat_pairs = metadata_values[actual_rows + 1 :]
+                conv_vals = flat_pairs[::2]
+                rec_vals = flat_pairs[1::2]
+                for name, capacity, vals in (
+                    ("conv", conv_cap, conv_vals),
+                    ("recurrent", rec_cap, rec_vals),
+                ):
+                    if any(v < 0 or v >= capacity for v in vals) or len(set(vals)) != actual_rows:
+                        raise UnsupportedDecode(f"{name} slots contain padding, invalid or duplicate state")
+        else:
+            host_pairs = slot_pairs_active.detach().cpu().tolist()
+            for column, name, capacity in ((0, "conv", conv_cap), (1, "recurrent", rec_cap)):
+                vals = [pair[column] for pair in host_pairs]
+                if any(v < 0 or v >= capacity for v in vals) or len(set(vals)) != actual_rows:
+                    raise UnsupportedDecode(f"{name} slots contain padding, invalid or duplicate state")
+
+        conv_slots_i64 = _pad_1d_slots(conv_slots_i64_active, physical_rows, torch)
+        rec_slots_i64 = conv_slots_i64 if same_slots else _pad_1d_slots(rec_slots_i64_active, physical_rows, torch)
+        indices = _build_padded_state_indices(slot_pairs_active, physical_rows, torch)
+        cu_seqlens = _get_cu_seqlens_template(layer, target_device, step_cache, cu_seqlens_buf, torch)
+
+        if step_cache is not None:
+            step_cache.setdefault("_refs", []).append((cache[0], cache[1], query, conv_slots, recurrent_slots))
+            step_cache[cache_key] = {
+                "state_indices": indices,
+                "cu_seqlens": cu_seqlens,
+                "conv_slots_i64": conv_slots_i64,
+                "recurrent_slots_i64": rec_slots_i64,
+            }
+        return DecodeInputs(
+            metadata,
+            conv_state,
+            conv_writeback,
+            recurrent_state,
+            indices,
+            cu_seqlens,
+            physical_rows,
+            conv_slots_i64,
+            rec_slots_i64,
+            actual_rows=actual_rows,
+            tokens_per_req=1,
+        )
+
+    # ---- Uniform MTP speculative verification ----
+    if num_decodes != 0:
+        raise UnsupportedDecode("mixed non-spec decode and speculative verification is unsupported")
+    actual_rows = num_spec_decodes
+    actual_tokens = _int_attr(metadata, "num_actual_tokens")
+    spec_decode_tokens = _int_attr(metadata, "num_spec_decode_tokens")
+    if actual_rows <= 0 or spec_decode_tokens != actual_tokens or actual_tokens % actual_rows != 0:
+        raise UnsupportedDecode("speculative batch must have uniform token count across active requests")
+    tokens_per_req = actual_tokens // actual_rows
+    if tokens_per_req < 2:
+        raise UnsupportedDecode("speculative verify requires tokens_per_req >= 2")
+    if expected_actual_rows is not None and actual_rows != expected_actual_rows:
+        raise UnsupportedDecode("speculative active rows differ from scheduler expectation")
+    if expected_tokens_per_req is not None and tokens_per_req != expected_tokens_per_req:
+        raise UnsupportedDecode("speculative tokens_per_req differs from expectation")
+    if conv_state_len < 2 + tokens_per_req:
+        raise UnsupportedDecode(
+            f"conv_state width {conv_state_len} is smaller than required 2 + T ({2 + tokens_per_req})"
+        )
+
+    if execution_mode == "eager":
+        if input_token_rows != actual_tokens:
+            raise UnsupportedDecode("padded speculative tokens in eager mode")
+        physical_rows = actual_rows
+    elif execution_mode == "full_graph":
+        if input_token_rows < actual_tokens or input_token_rows % tokens_per_req != 0:
+            raise UnsupportedDecode("FULL graph padded tokens incompatible with speculative tokens_per_req")
+        physical_rows = input_token_rows // tokens_per_req
+        if expected_physical_rows is not None and physical_rows != expected_physical_rows:
+            raise UnsupportedDecode("FULL graph padded rows differ from descriptor")
+    else:  # piecewise_graph
+        physical_rows = expected_physical_rows if expected_physical_rows is not None else actual_rows
+        if physical_rows < actual_rows or physical_rows * tokens_per_req > input_token_rows:
+            raise UnsupportedDecode("PIECEWISE graph speculative rows out of bounds")
+
+    spec_meta = getattr(metadata, "spec_decode_metadata", None)
+    conv_meta = getattr(spec_meta, "spec_causal_conv1d", None)
+    spec_query = getattr(metadata, "spec_query_start_loc", None)
+    spec_states = getattr(metadata, "spec_state_indices_tensor", None)
+    accepted = getattr(conv_meta, "num_accepted_tokens", None)
+    if accepted is None:
+        accepted = getattr(metadata, "num_accepted_tokens", None)
+    spec_token_indx = getattr(metadata, "spec_token_indx", None)
+    non_spec_token_indx = getattr(metadata, "non_spec_token_indx", None)
+    if non_spec_token_indx is not None:
+        if not isinstance(non_spec_token_indx, torch.Tensor) or non_spec_token_indx.numel() != 0:
+            raise UnsupportedDecode("non_spec tokens mixed into speculative verification step")
+
+    if not isinstance(spec_query, torch.Tensor) or spec_query.ndim != 1 or spec_query.device != target_device:
+        raise UnsupportedDecode("spec_query_start_loc is missing or on wrong device")
+    if (not allow_prefix and spec_query.numel() != actual_rows + 1) or (
+        allow_prefix and spec_query.numel() < actual_rows + 1
+    ):
+        raise UnsupportedDecode("spec_query_start_loc size invalid for speculative requests")
+    if (
+        not isinstance(spec_states, torch.Tensor)
+        or spec_states.ndim != 2
+        or spec_states.shape[0] < actual_rows
+        or spec_states.shape[1] < tokens_per_req
+        or spec_states.dtype not in (torch.int32, torch.int64)
+        or spec_states.device != target_device
+    ):
+        raise UnsupportedDecode("spec_state_indices_tensor shape, dtype or device is invalid")
+    if (
+        not isinstance(accepted, torch.Tensor)
+        or accepted.ndim != 1
+        or accepted.numel() < actual_rows
+        or accepted.dtype not in (torch.int32, torch.int64)
+        or accepted.device != target_device
+    ):
+        raise UnsupportedDecode("num_accepted_tokens tensor is invalid")
+    conv_slots_raw = getattr(conv_meta, "cache_indices", None)
+    if not isinstance(conv_slots_raw, torch.Tensor) or conv_slots_raw.device != target_device:
+        raise UnsupportedDecode("speculative conv cache_indices is invalid")
+    if conv_slots_raw.ndim == 2:
+        if conv_slots_raw.shape[1] < 1:
+            raise UnsupportedDecode("speculative conv cache_indices has zero columns")
+        conv_slots_1d = conv_slots_raw[:, 0]
+    elif conv_slots_raw.ndim == 1:
+        conv_slots_1d = conv_slots_raw
+    else:
+        raise UnsupportedDecode("speculative conv cache_indices must be 1D or 2D")
+    conv_slots = _one_dim_slots(conv_slots_1d, actual_rows, "spec conv slots", torch, allow_prefix=allow_prefix)
+    if spec_token_indx is not None:
+        if (
+            not isinstance(spec_token_indx, torch.Tensor)
+            or spec_token_indx.ndim != 1
+            or spec_token_indx.numel() < actual_tokens
+            or spec_token_indx.dtype not in (torch.int32, torch.int64)
+            or spec_token_indx.device != target_device
+        ):
+            raise UnsupportedDecode("spec_token_indx is invalid")
+
+    query_active = spec_query[: actual_rows + 1]
+    accepted_active = accepted[:actual_rows]
+    spec_states_active = spec_states[:actual_rows, :tokens_per_req]
+    token_indx_active = spec_token_indx[:actual_tokens] if spec_token_indx is not None else None
+
     cache_key = (
-        query.data_ptr(),
-        _tensor_version(query),
-        query.dtype,
-        query.device,
+        "spec",
+        execution_mode,
+        query_active.data_ptr(),
+        _tensor_version(query_active),
         conv_slots.data_ptr(),
         _tensor_version(conv_slots),
-        conv_slots.dtype,
-        conv_slots.stride(0),
-        recurrent_slots.data_ptr(),
-        _tensor_version(recurrent_slots),
-        recurrent_slots.dtype,
-        recurrent_slots.stride(0),
-        rows,
+        accepted_active.data_ptr(),
+        _tensor_version(accepted_active),
+        spec_states_active.data_ptr(),
+        _tensor_version(spec_states_active),
+        token_indx_active.data_ptr() if token_indx_active is not None else 0,
+        _tensor_version(token_indx_active) if token_indx_active is not None else 0,
+        actual_rows,
+        physical_rows,
+        tokens_per_req,
+        conv_state_len,
         conv_cap,
         rec_cap,
-        hidden_states.device,
+        target_device,
     )
     if step_cache is not None and cache_key in step_cache:
         cached = step_cache[cache_key]
@@ -221,81 +741,79 @@ def prepare_decode_inputs(
             recurrent_state,
             cached["state_indices"],
             cached["cu_seqlens"],
-            rows,
+            physical_rows,
             cached["conv_slots_i64"],
             cached["recurrent_slots_i64"],
+            actual_rows=actual_rows,
+            tokens_per_req=tokens_per_req,
+            conv_offsets_i64=cached["conv_offsets_i64"],
+            spec_rec_slots_i64=cached["spec_rec_slots_i64"],
+            is_spec_decode=True,
         )
 
-    packed_query = query.device == hidden_states.device and query.dtype in (torch.int32, torch.int64)
-    if not packed_query:
-        boundaries = query.detach().cpu().tolist()
-        if boundaries != list(range(rows + 1)):
-            raise UnsupportedDecode("not exactly one token for each request")
+    conv_slots_i64_active = conv_slots.to(torch.int64)
+    accepted_i64_active = accepted_active.to(torch.int64)
+    spec_states_i64_active = spec_states_active.to(torch.int64).contiguous()
 
-    conv_slots_i64 = conv_slots.to(torch.int64)
-    same_slots = (
-        conv_slots.data_ptr() == recurrent_slots.data_ptr()
-        and conv_slots.dtype == recurrent_slots.dtype
-        and tuple(conv_slots.stride()) == tuple(recurrent_slots.stride())
-    )
-    rec_slots_i64 = conv_slots_i64 if same_slots else recurrent_slots.to(torch.int64)
-    slot_pairs = torch.stack((conv_slots_i64, rec_slots_i64), dim=1)
-    if packed_query:
-        if same_slots:
-            packed = torch.cat((query.to(torch.int64), conv_slots_i64))
-            metadata_values = packed.detach().cpu().tolist()
-            if metadata_values[: rows + 1] != list(range(rows + 1)):
-                raise UnsupportedDecode("not exactly one token for each request")
-            vals = metadata_values[rows + 1 :]
-            if len(set(vals)) != rows or any(v < 0 or v >= min(conv_cap, rec_cap) for v in vals):
-                raise UnsupportedDecode("conv/recurrent slots contain padding, invalid or duplicate state")
-        else:
-            packed = torch.cat((query.to(torch.int64), slot_pairs.reshape(-1)))
-            metadata_values = packed.detach().cpu().tolist()
-            if metadata_values[: rows + 1] != list(range(rows + 1)):
-                raise UnsupportedDecode("not exactly one token for each request")
-            flat_pairs = metadata_values[rows + 1 :]
-            conv_vals = flat_pairs[::2]
-            rec_vals = flat_pairs[1::2]
-            for name, capacity, vals in (
-                ("conv", conv_cap, conv_vals),
-                ("recurrent", rec_cap, rec_vals),
-            ):
-                if any(v < 0 or v >= capacity for v in vals) or len(set(vals)) != rows:
-                    raise UnsupportedDecode(f"{name} slots contain padding, invalid or duplicate state")
-    else:
-        host_pairs = slot_pairs.detach().cpu().tolist()
-        for column, name, capacity in ((0, "conv", conv_cap), (1, "recurrent", rec_cap)):
-            vals = [pair[column] for pair in host_pairs]
-            if any(v < 0 or v >= capacity for v in vals) or len(set(vals)) != rows:
-                raise UnsupportedDecode(f"{name} slots contain padding, invalid or duplicate state")
+    pack_parts = [
+        query_active.to(torch.int64),
+        conv_slots_i64_active,
+        accepted_i64_active,
+        spec_states_i64_active.reshape(-1),
+    ]
+    if token_indx_active is not None:
+        pack_parts.append(token_indx_active.to(torch.int64))
+    host_vals = torch.cat(pack_parts).detach().cpu().tolist()
 
-    indices = slot_pairs.to(dtype=torch.int32).contiguous()
-    if cu_seqlens_buf is not None:
-        cu_seqlens = cu_seqlens_buf
-    elif step_cache is not None:
-        cu_key = ("cu_seqlens", hidden_states.device)
-        cu_seqlens = step_cache.get(cu_key)
-        if cu_seqlens is None:
-            cu_seqlens = torch.tensor([0, 1], dtype=torch.int32, device=hidden_states.device)
-            step_cache[cu_key] = cu_seqlens
-    else:
-        device = hidden_states.device
-        stream = int(torch.npu.current_stream(device).npu_stream) if device.type == "npu" else None
-        seq_cache_key = (device, stream)
-        template = getattr(layer, "_megakernel_seq_template", None)
-        if template is None or template[0] != seq_cache_key:
-            template = (seq_cache_key, torch.tensor([0, 1], dtype=torch.int32, device=device))
-            layer._megakernel_seq_template = template
-        cu_seqlens = template[1]
+    off = 0
+    query_vals = host_vals[off : off + actual_rows + 1]
+    off += actual_rows + 1
+    conv_vals = host_vals[off : off + actual_rows]
+    off += actual_rows
+    accepted_vals = host_vals[off : off + actual_rows]
+    off += actual_rows
+    state_vals = host_vals[off : off + actual_rows * tokens_per_req]
+    off += actual_rows * tokens_per_req
+    token_indx_vals = host_vals[off:] if token_indx_active is not None else None
+
+    if query_vals != [i * tokens_per_req for i in range(actual_rows + 1)]:
+        raise UnsupportedDecode("speculative query_start_loc is not uniform [0, T, 2T, ...]")
+    if token_indx_vals is not None and token_indx_vals != list(range(actual_tokens)):
+        raise UnsupportedDecode("spec_token_indx must preserve contiguous request-major token ordering")
+    if any(v < 0 or v >= conv_cap for v in conv_vals) or len(set(conv_vals)) != actual_rows:
+        raise UnsupportedDecode("speculative conv slots contain invalid, negative or duplicate state")
+    max_accepted = min(tokens_per_req, conv_state_len - 2)
+    if any(v < 1 or v > max_accepted for v in accepted_vals):
+        raise UnsupportedDecode(f"num_accepted_tokens must be within [1, {max_accepted}]")
+    if any(v < 0 or v >= rec_cap for v in state_vals):
+        raise UnsupportedDecode("spec_state_indices_tensor contains negative or out-of-range state slots")
+    for t in range(tokens_per_req):
+        col_vals = [state_vals[r * tokens_per_req + t] for r in range(actual_rows)]
+        if len(set(col_vals)) != actual_rows:
+            raise UnsupportedDecode(f"spec_state_indices_tensor has duplicate slots at step {t}")
+
+    conv_offsets_i64_active = accepted_i64_active - 1
+    rec_init_i64_active = spec_states_i64_active.gather(1, conv_offsets_i64_active.unsqueeze(1)).squeeze(1)
+    slot_pairs_active = torch.stack((conv_slots_i64_active, rec_init_i64_active), dim=1)
+
+    conv_slots_i64 = _pad_1d_slots(conv_slots_i64_active, physical_rows, torch)
+    rec_init_i64 = _pad_1d_slots(rec_init_i64_active, physical_rows, torch)
+    conv_offsets_i64 = _pad_1d_slots(conv_offsets_i64_active, physical_rows, torch)
+    spec_rec_slots_i64 = _pad_2d_slots(spec_states_i64_active, physical_rows, torch)
+    indices = _build_padded_state_indices(slot_pairs_active, physical_rows, torch)
+    cu_seqlens = _get_cu_seqlens_template(layer, target_device, step_cache, cu_seqlens_buf, torch)
 
     if step_cache is not None:
-        step_cache.setdefault("_refs", []).append((cache[0], cache[1], query, conv_slots, recurrent_slots))
+        step_cache.setdefault("_refs", []).append(
+            (cache[0], cache[1], spec_query, conv_slots_raw, accepted, spec_states, spec_token_indx)
+        )
         step_cache[cache_key] = {
             "state_indices": indices,
             "cu_seqlens": cu_seqlens,
             "conv_slots_i64": conv_slots_i64,
-            "recurrent_slots_i64": rec_slots_i64,
+            "recurrent_slots_i64": rec_init_i64,
+            "conv_offsets_i64": conv_offsets_i64,
+            "spec_rec_slots_i64": spec_rec_slots_i64,
         }
     return DecodeInputs(
         metadata,
@@ -304,10 +822,103 @@ def prepare_decode_inputs(
         recurrent_state,
         indices,
         cu_seqlens,
-        rows,
+        physical_rows,
         conv_slots_i64,
-        rec_slots_i64,
+        rec_init_i64,
+        actual_rows=actual_rows,
+        tokens_per_req=tokens_per_req,
+        conv_offsets_i64=conv_offsets_i64,
+        spec_rec_slots_i64=spec_rec_slots_i64,
+        is_spec_decode=True,
     )
+
+
+def _pad_zero_suffix(tensor: Any, total_tokens: int, torch: Any) -> Any:
+    if tensor is None or int(tensor.shape[0]) == total_tokens:
+        return tensor
+    out = tensor.new_zeros((total_tokens, *tensor.shape[1:]))
+    out[: int(tensor.shape[0])].copy_(tensor)
+    return out
+
+
+def validate_batched_non_spec_host_checks(pending_host_checks: list[dict[str, Any]]) -> None:
+    """Validate accumulated non-spec metadata checks with a single batched D2H read per device."""
+    if not pending_host_checks:
+        return
+    import torch
+
+    by_device: dict[Any, list[dict[str, Any]]] = {}
+    for check in pending_host_checks:
+        dev = check["conv_slots"].device
+        by_device.setdefault(dev, []).append(check)
+
+    for checks in by_device.values():
+        chunks: list[Any] = []
+        seen: dict[tuple[Any, ...], tuple[int, int]] = {}
+        offset = 0
+        spans: list[tuple[tuple[int, int] | None, tuple[int, int], tuple[int, int] | None, dict[str, Any]]] = []
+
+        def _add_tensor(
+            t: Any,
+            *,
+            _seen: dict[tuple[Any, ...], tuple[int, int]] = seen,
+            _chunks: list[Any] = chunks,
+        ) -> tuple[int, int]:
+            nonlocal offset
+            t_1d = t if t.ndim == 1 else t.reshape(-1)
+            key = (t_1d.data_ptr(), _tensor_version(t_1d), t_1d.dtype, int(t_1d.numel()), int(t_1d.stride(0)))
+            span = _seen.get(key)
+            if span is None:
+                n = int(t_1d.numel())
+                span = (offset, offset + n)
+                _seen[key] = span
+                _chunks.append(t_1d)
+                offset += n
+            return span
+
+        for check in checks:
+            q_span = _add_tensor(check["query"]) if check["query"] is not None else None
+            c_span = _add_tensor(check["conv_slots"])
+            r_span = _add_tensor(check["rec_slots"]) if check["rec_slots"] is not None else None
+            spans.append((q_span, c_span, r_span, check))
+
+        if not chunks:
+            continue
+        first_dtype = chunks[0].dtype
+        if any(c.dtype != first_dtype for c in chunks[1:]):
+            chunks = [c if c.dtype == torch.int64 else c.to(torch.int64) for c in chunks]
+        packed = chunks[0] if len(chunks) == 1 else torch.cat(chunks)
+        host_vals = packed.detach().cpu().tolist()
+
+        for q_span, c_span, r_span, check in spans:
+            actual_rows = check["actual_rows"]
+            if q_span is not None and host_vals[q_span[0] : q_span[1]] != list(range(actual_rows + 1)):
+                raise UnsupportedDecode("not exactly one token for each request")
+            c_vals = host_vals[c_span[0] : c_span[1]]
+            if check["same_slots"]:
+                limit = min(check["conv_cap"], check["rec_cap"])
+                if len(set(c_vals)) != actual_rows or any(v < 0 or v >= limit for v in c_vals):
+                    raise UnsupportedDecode("conv/recurrent slots contain padding, invalid or duplicate state")
+            else:
+                assert r_span is not None
+                r_vals = host_vals[r_span[0] : r_span[1]]
+                for name, capacity, vals in (
+                    ("conv", check["conv_cap"], c_vals),
+                    ("recurrent", check["rec_cap"], r_vals),
+                ):
+                    if any(v < 0 or v >= capacity for v in vals) or len(set(vals)) != actual_rows:
+                        raise UnsupportedDecode(f"{name} slots contain padding, invalid or duplicate state")
+
+
+def _expected_step_geometry(gate: Any, execution_mode: str) -> tuple[int | None, int | None, int | None]:
+    if execution_mode not in ("piecewise_graph", "full_graph"):
+        return None, None, None
+    rows_fn = getattr(gate, "current_step_rows", None)
+    actual_fn = getattr(gate, "current_step_actual_rows", None)
+    tpr_fn = getattr(gate, "current_step_tokens_per_req", None)
+    if not (callable(rows_fn) and callable(actual_fn) and callable(tpr_fn)):
+        return None, None, None
+    return int(rows_fn()), int(actual_fn()), int(tpr_fn())
 
 
 class StepDecodeCoordinator:
@@ -354,6 +965,9 @@ class StepDecodeCoordinator:
         execution_mode: str,
         scheduler_pure_decode: bool,
         step_cache: dict[Any, Any] | None,
+        expected_physical_rows: int | None = None,
+        expected_actual_rows: int | None = None,
+        expected_tokens_per_req: int | None = None,
     ) -> tuple[bool, DecodeInputs | None, Exception | None]:
         """Validate all target layers and prepare geometry across ranks before entering HCCL."""
         self._first_inputs_cache.clear()
@@ -365,6 +979,7 @@ class StepDecodeCoordinator:
             rows = int(hidden_states.shape[0]) if hasattr(hidden_states, "shape") else 0
             stream = torch.npu.current_stream(hidden_states.device) if rows > 0 and hasattr(torch, "npu") else None
             for layer, backend in self.layer_entries:
+                compact = hasattr(backend.session, "forward_layer")
                 if layer is first_layer:
                     decoded = prepare_decode_inputs(
                         layer,
@@ -376,7 +991,10 @@ class StepDecodeCoordinator:
                         execution_mode=execution_mode,
                         scheduler_pure_decode=scheduler_pure_decode,
                         step_cache=step_cache,
-                        compact_strided_conv=hasattr(backend.session, "forward_layer"),
+                        compact_strided_conv=compact,
+                        expected_physical_rows=expected_physical_rows,
+                        expected_actual_rows=expected_actual_rows,
+                        expected_tokens_per_req=expected_tokens_per_req,
                     )
                     backend.validate(layer, decoded, hidden_states, residual, post, comb)
                     first_inputs = decoded
@@ -393,11 +1011,16 @@ class StepDecodeCoordinator:
                         execution_mode=execution_mode,
                         scheduler_pure_decode=scheduler_pure_decode,
                         step_cache=step_cache,
-                        compact_strided_conv=hasattr(backend.session, "forward_layer"),
+                        compact_strided_conv=compact,
+                        expected_physical_rows=expected_physical_rows,
+                        expected_actual_rows=expected_actual_rows,
+                        expected_tokens_per_req=expected_tokens_per_req,
                     )
                     backend.validate_static_once(layer)
                 if hasattr(backend.session, "ensure_geometry"):
-                    backend.session.ensure_geometry(decoded.rows, stream)
+                    binding = backend.session.ensure_geometry(decoded.rows, stream)
+                    if decoded.tokens_per_req > 1 and hasattr(backend.session, "ensure_spec_buffers"):
+                        backend.session.ensure_spec_buffers(binding, decoded.tokens_per_req)
         except Exception as exc:
             local_error = exc
         scratch = self.pool.get_preflight_scratch() if self.pool is not None else None
@@ -450,7 +1073,8 @@ class DecodeLayerAdapter:
         self._benchmark_active = False
         self._benchmark_done = False
 
-    def install(self, layer: Any) -> None:
+    def install(self, layer: Any, *, use_custom_op: bool = False, graph_controller: Any = None) -> None:
+        """Wrap layer.forward with MegaKernel decode dispatch and optional custom-op/FULL-graph routing."""
         if hasattr(layer, "_megakernel_original_forward"):
             raise RuntimeError("already installed")
         original = layer.forward
@@ -462,17 +1086,76 @@ class DecodeLayerAdapter:
         def forward_impl(
             this: Any, positions: Any, hidden_states: Any, residual: Any = None, post: Any = None, comb: Any = None
         ):
-            from vllm.forward_context import get_forward_context
+            """Dispatch a decoder layer through FULL graph capture, MegaKernel decode, or original fallback."""
+            import torch
+
+            capture_plan = graph_controller.active_capture_plan() if graph_controller is not None else None
+            if capture_plan is not None:
+                binding = capture_plan.layer_bindings[this.layer_idx]
+                slot_bufs = (
+                    capture_plan.slot_buffers_for(this.layer_idx)
+                    if hasattr(capture_plan, "slot_buffers_for")
+                    else capture_plan
+                )
+                kv_cache = this.self_attn.kv_cache
+                conv_state, recurrent_state = kv_cache
+                if getattr(this.self_attn, "_conv_state_dim_first", False):
+                    conv_state = conv_state.transpose(-1, -2)
+                out = adapter.backend.session.forward_layer_graph(
+                    binding=binding,
+                    hidden_states=hidden_states,
+                    residual=residual,
+                    post=post,
+                    comb=comb,
+                    conv_state=conv_state,
+                    recurrent_state=recurrent_state,
+                    conv_slots_i64=slot_bufs.conv_slots_i64,
+                    rec_slots_i64=slot_bufs.rec_init_slots_i64,
+                    is_first_layer=(this.layer_idx == 0 and post is None),
+                    tokens_per_req=capture_plan.tokens_per_req,
+                    conv_offsets_i64=slot_bufs.conv_offsets_i64,
+                    reset_status=(
+                        getattr(capture_plan, "status_slab_view", None) is None or capture_plan.tokens_per_req > 1
+                    ),
+                )
+                if this.layer_idx == this.num_hidden_layers - 1:
+                    out = _finish_final_layer(this, out, hidden_states.device, sync_stream=False)
+                return out
 
             if not adapter.decode_evidence(this):
                 stats["nondecode"] += 1
                 return original(positions, hidden_states, residual, post, comb)
 
+            from vllm.forward_context import get_forward_context
+
             coord = adapter.coordinator
             forward_context = get_forward_context()
+            exec_mode = adapter.execution_mode()
             use_step_fast_path = coord is not None and not adapter._benchmark_active
-            step_cache = coord.gate.current_step_cache() if coord is not None and hasattr(coord.gate, "current_step_cache") else None
+            step_cache = (
+                coord.gate.current_step_cache()
+                if coord is not None and hasattr(coord.gate, "current_step_cache")
+                else None
+            )
             use_compact_conv = hasattr(getattr(adapter.backend, "session", None), "forward_layer")
+
+            exp_phys_rows, exp_actual_rows, exp_tpr = (
+                _expected_step_geometry(coord.gate, exec_mode) if coord is not None else (None, None, None)
+            )
+            total_input_tokens = int(hidden_states.shape[0])
+            physical_tokens = total_input_tokens
+            step_hidden, step_residual, step_post, step_comb = hidden_states, residual, post, comb
+            if (
+                exec_mode == "piecewise_graph"
+                and exp_phys_rows is not None
+                and exp_tpr is not None
+                and 0 < exp_phys_rows * exp_tpr < total_input_tokens
+            ):
+                physical_tokens = exp_phys_rows * exp_tpr
+                step_hidden = hidden_states[:physical_tokens]
+                step_residual = None if residual is None else residual[:physical_tokens]
+                step_post = None if post is None else post[:physical_tokens]
+                step_comb = None if comb is None else comb[:physical_tokens]
 
             if use_step_fast_path:
                 assert coord is not None
@@ -483,13 +1166,16 @@ class DecodeLayerAdapter:
                     accepted, inputs, local_error = coord.preflight_all_layers(
                         first_layer=this,
                         forward_context=forward_context,
-                        hidden_states=hidden_states,
-                        residual=residual,
-                        post=post,
-                        comb=comb,
-                        execution_mode=adapter.execution_mode(),
+                        hidden_states=step_hidden,
+                        residual=step_residual,
+                        post=step_post,
+                        comb=step_comb,
+                        execution_mode=exec_mode,
                         scheduler_pure_decode=adapter.decode_evidence(this),
                         step_cache=step_cache,
+                        expected_physical_rows=exp_phys_rows,
+                        expected_actual_rows=exp_actual_rows,
+                        expected_tokens_per_req=exp_tpr,
                     )
                     coord.gate.set_step_preflight("accepted" if accepted else "fallback")
                     if not accepted:
@@ -509,16 +1195,19 @@ class DecodeLayerAdapter:
                         inputs = prepare_decode_inputs(
                             this,
                             forward_context,
-                            hidden_states,
-                            residual,
-                            post,
-                            comb,
-                            execution_mode=adapter.execution_mode(),
+                            step_hidden,
+                            step_residual,
+                            step_post,
+                            step_comb,
+                            execution_mode=exec_mode,
                             scheduler_pure_decode=adapter.decode_evidence(this),
                             step_cache=step_cache,
                             compact_strided_conv=use_compact_conv,
+                            expected_physical_rows=exp_phys_rows,
+                            expected_actual_rows=exp_actual_rows,
+                            expected_tokens_per_req=exp_tpr,
                         )
-                        adapter.backend.validate(this, inputs, hidden_states, residual, post, comb)
+                        adapter.backend.validate(this, inputs, step_hidden, step_residual, step_post, step_comb)
                     except Exception as exc:
                         raise MegaKernelCollectiveError(
                             f"MegaKernel mid-step failure on layer {this.layer_idx} after group accept; abort job"
@@ -532,19 +1221,22 @@ class DecodeLayerAdapter:
                     inputs = prepare_decode_inputs(
                         this,
                         forward_context,
-                        hidden_states,
-                        residual,
-                        post,
-                        comb,
-                        execution_mode=adapter.execution_mode(),
+                        step_hidden,
+                        step_residual,
+                        step_post,
+                        step_comb,
+                        execution_mode=exec_mode,
                         scheduler_pure_decode=adapter.decode_evidence(this),
                         compact_strided_conv=use_compact_conv,
+                        expected_physical_rows=exp_phys_rows,
+                        expected_actual_rows=exp_actual_rows,
+                        expected_tokens_per_req=exp_tpr,
                     )
                 except Exception as exc:
                     local_error = exc
                 if local_error is None:
                     try:
-                        adapter.backend.validate(this, inputs, hidden_states, residual, post, comb)
+                        adapter.backend.validate(this, inputs, step_hidden, step_residual, step_post, step_comb)
                     except Exception as exc:
                         local_error = exc
                 accepted = adapter.coordinate(this, local_error)
@@ -567,7 +1259,9 @@ class DecodeLayerAdapter:
                     saved_pending = list(coord.pool._pending)
                     coord.pool._pending = []
                 try:
-                    completed = adapter.benchmark(this, positions, hidden_states, residual, post, comb, inputs)
+                    completed = adapter.benchmark(
+                        this, positions, step_hidden, step_residual, step_post, step_comb, inputs
+                    )
                     if type(completed) is not bool:
                         raise RuntimeError("single-layer benchmark must return a completion flag")
                     adapter._benchmark_done = completed
@@ -595,10 +1289,10 @@ class DecodeLayerAdapter:
                 out = adapter.backend(
                     this,
                     positions,
-                    hidden_states,
-                    residual,
-                    post,
-                    comb,
+                    step_hidden,
+                    step_residual,
+                    step_post,
+                    step_comb,
                     inputs,
                     defer_commit=False,
                     capture_routes=None,
@@ -615,22 +1309,22 @@ class DecodeLayerAdapter:
                 out = adapter.backend(
                     this,
                     positions,
-                    hidden_states,
-                    residual,
-                    post,
-                    comb,
+                    step_hidden,
+                    step_residual,
+                    step_post,
+                    step_comb,
                     inputs,
                     **backend_kwargs,
                 )
             else:
-                out = adapter.backend(this, positions, hidden_states, residual, post, comb, inputs)
+                out = adapter.backend(this, positions, step_hidden, step_residual, step_post, step_comb, inputs)
             if not isinstance(out, tuple) or len(out) != 4:
                 raise RuntimeError("MC2 backend did not return the layer's four values")
             if deferred_final:
                 assert coord is not None
                 final_error: Exception | None = None
                 try:
-                    out = _finish_final_layer(this, out, hidden_states.device)
+                    out = _finish_final_layer(this, out, step_hidden.device)
                 except Exception as exc:
                     final_error = exc
                 coord.finalize_step(local_error=final_error, coordinate_error=True)
@@ -641,6 +1335,8 @@ class DecodeLayerAdapter:
                 if use_step_fast_path and coord is not None and this.layer_idx == coord.last_layer_idx:
                     coord.finalize_step()
                 maybe_save_kv_layer_to_connector(this.self_attn.prefix, [])
+            if physical_tokens < total_input_tokens:
+                out = tuple(_pad_zero_suffix(part, total_input_tokens, torch) for part in out)
             stats["hits"] += 1
             if stats["hits"] == 1:
                 logger.info("MegaKernel layer %s first successful Decode call", this.layer_idx)
@@ -659,7 +1355,56 @@ class DecodeLayerAdapter:
         layer._megakernel_original_forward = original
         layer._megakernel_session = getattr(adapter.backend, "session", None)
         layer._megakernel_benchmark_forward = types.MethodType(forward_impl, layer)
-        layer.forward = types.MethodType(forward, layer)
+
+        if use_custom_op:
+            _ensure_custom_ops_registered()
+            prefix = getattr(getattr(layer, "self_attn", None), "prefix", None)
+            if isinstance(prefix, str) and prefix:
+                layer_key = f"megakernel:{prefix}:{layer.layer_idx}"
+            else:
+                layer_key = f"megakernel:layer_{layer.layer_idx}"
+            _MEGAKERNEL_LAYER_REGISTRY[layer_key] = types.MethodType(forward, layer)
+            layer._megakernel_layer_key = layer_key
+            is_final = layer.layer_idx == layer.num_hidden_layers - 1
+
+            def custom_op_forward(
+                this: Any, positions: Any, hidden_states: Any, residual: Any = None, post: Any = None, comb: Any = None
+            ):
+                import torch
+
+                out_hidden = torch.empty_like(hidden_states)
+                if is_final:
+                    torch.ops.vllm.glm5next_megakernel_final_layer_forward_with_output(
+                        positions,
+                        hidden_states,
+                        residual,
+                        post,
+                        comb,
+                        out_hidden,
+                        layer_key,
+                    )
+                    return out_hidden, None, None, None
+                n = int(getattr(this, "n", 4))
+                out_residual = hidden_states.new_empty((hidden_states.shape[0], n, hidden_states.shape[1]))
+                out_post = torch.empty((hidden_states.shape[0], n, 1), dtype=torch.float32, device=hidden_states.device)
+                out_comb = torch.empty((hidden_states.shape[0], n, n), dtype=torch.float32, device=hidden_states.device)
+                torch.ops.vllm.glm5next_megakernel_layer_forward_with_output(
+                    positions,
+                    hidden_states,
+                    residual,
+                    post,
+                    comb,
+                    out_hidden,
+                    out_residual,
+                    out_post,
+                    out_comb,
+                    layer_key,
+                )
+                return out_hidden, out_residual, out_post, out_comb
+
+            layer.forward = types.MethodType(custom_op_forward, layer)
+        else:
+            layer.forward = types.MethodType(forward, layer)
 
 
 def _copy_live_kda_slots(cache: Any, state_indices: Any) -> tuple[Any, Any]:
@@ -733,14 +1478,17 @@ def _validate_internal_router(layer: Any, router: Any) -> None:
         raise UnsupportedDecode("MC2 internal routing requires a correction bias")
 
 
-def _finish_final_layer(layer: Any, result: tuple[Any, Any, Any, Any], device: Any) -> tuple[Any, Any, Any, Any]:
-    """Apply final-layer mHC post/contract and ensure device stream completion before returning logits input."""
+def _finish_final_layer(
+    layer: Any, result: tuple[Any, Any, Any, Any], device: Any, *, sync_stream: bool = True
+) -> tuple[Any, Any, Any, Any]:
+    """Apply final-layer mHC post/contract and optionally ensure device stream completion."""
     import torch
+
     from vllm_ascend.models.glm5next.ops.mhc_ops import hc_contract
 
     output, ffn_residual, ffn_post, ffn_comb = result
     output = hc_contract(layer.hc_post(output, ffn_residual, ffn_post, ffn_comb), layer.n)
-    if hasattr(torch, "npu"):
+    if sync_stream and hasattr(torch, "npu"):
         stream = torch.npu.current_stream(device)
         sync = getattr(stream, "synchronize", None)
         if callable(sync):
@@ -807,16 +1555,18 @@ class MegaKernelModelBackend:
         from vllm.distributed.kv_transfer import has_kv_transfer_group
 
         rows = decode.rows
-        if rows < 1:
+        tokens_per_req = getattr(decode, "tokens_per_req", 1)
+        if rows < 1 or tokens_per_req < 1:
             raise UnsupportedDecode("MC2 active rows are unavailable")
+        expected_tokens = rows * tokens_per_req
         self.validate_static_once(layer)
-        if tuple(hidden_states.shape) != (rows, 4096):
+        if tuple(hidden_states.shape) != (expected_tokens, 4096):
             raise UnsupportedDecode("hidden state does not match the MC2 ABI")
         first = layer.layer_idx == 0 and post is None
         if not first:
-            if tuple(residual.shape) != (rows, 4, 4096):
+            if tuple(residual.shape) != (expected_tokens, 4, 4096):
                 raise UnsupportedDecode("mHC residual does not match the MC2 ABI")
-            if tuple(post.shape) != (rows, 4, 1) or tuple(comb.shape) != (rows, 4, 4):
+            if tuple(post.shape) != (expected_tokens, 4, 1) or tuple(comb.shape) != (expected_tokens, 4, 4):
                 raise UnsupportedDecode("incoming mHC mixing tensors do not match the model contract")
         if has_kv_transfer_group():
             raise UnsupportedDecode("MC2 adapter does not support a KV transfer connector")
@@ -850,21 +1600,30 @@ class MegaKernelModelBackend:
                 if decode.recurrent_slots_i64 is not None
                 else decode.state_indices[:, 1].to(dtype=torch.int64)
             )
-            result = self.session.forward_layer(
-                hidden_states=hidden_states,
-                residual=residual,
-                post=post,
-                comb=comb,
-                conv_state=decode.conv_state,
-                recurrent_state=decode.recurrent_state,
-                conv_slots_i64=conv_slots_i64,
-                rec_slots_i64=rec_slots_i64,
-                is_first_layer=(layer.layer_idx == 0 and post is None),
-                conv_writeback=decode.conv_writeback,
-                capture_routes=capture_routes,
-                defer_commit=defer_commit,
-                clone_outputs=clone_outputs,
-            )
+            forward_kwargs: dict[str, Any] = {
+                "hidden_states": hidden_states,
+                "residual": residual,
+                "post": post,
+                "comb": comb,
+                "conv_state": decode.conv_state,
+                "recurrent_state": decode.recurrent_state,
+                "conv_slots_i64": conv_slots_i64,
+                "rec_slots_i64": rec_slots_i64,
+                "is_first_layer": (layer.layer_idx == 0 and post is None),
+                "conv_writeback": decode.conv_writeback,
+                "capture_routes": capture_routes,
+                "defer_commit": defer_commit,
+                "clone_outputs": clone_outputs,
+            }
+            actual_rows = getattr(decode, "actual_rows", 0) or decode.rows
+            tokens_per_req = getattr(decode, "tokens_per_req", 1)
+            if actual_rows != decode.rows or tokens_per_req > 1:
+                forward_kwargs["active_rows"] = actual_rows
+            if tokens_per_req > 1:
+                forward_kwargs["tokens_per_req"] = tokens_per_req
+                forward_kwargs["conv_offsets_i64"] = decode.conv_offsets_i64
+                forward_kwargs["spec_rec_slots_i64"] = decode.spec_rec_slots_i64
+            result = self.session.forward_layer(**forward_kwargs)
             if layer.layer_idx == layer.num_hidden_layers - 1 and not defer_final_contract:
                 final_error: Exception | None = None
                 try:
@@ -881,6 +1640,9 @@ class MegaKernelModelBackend:
                     raise final_error
                 return result
             return result
+
+        if getattr(decode, "tokens_per_req", 1) > 1 or getattr(decode, "actual_rows", 0) not in (0, decode.rows):
+            raise UnsupportedDecode("legacy forward session does not support padded or speculative steps")
 
         rows = decode.rows
         error = None

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""vLLM-Ascend ebaaeeec5 V2 scheduler evidence, opt-in per worker.
+"""vLLM-Ascend V2 scheduler evidence for MegaKernel (eager, graph modes, and MTP).
 
 Usage, after imports and BEFORE worker/model initialization on every worker::
 
@@ -12,9 +12,9 @@ Usage, after imports and BEFORE worker/model initialization on every worker::
     adapter = DecodeLayerAdapter(backend, coordinate, gate.execution_mode, gate.is_pure_decode)
     # Install adapter on each supported actual layer, before execution.
 
-This Python integration is eager-only, off by default, and has not been tested
-on NPU; it does not implement MC2, ensure cross-rank agreement, or guarantee
-that the model-layer adapter is executed. Hook once in every worker process.
+This Python integration is off by default; it classifies pure non-speculative
+decode and uniform MTP verification steps across eager, PIECEWISE, and FULL
+graph modes using host metadata only. Hook once in every worker process.
 Exact TP/EP admission and job-wide failure handling remain mandatory.
 """
 
@@ -32,9 +32,26 @@ from typing import Any
 
 import numpy as np
 
+_SUPPORTED_CONFIGURED_CG_MODES = frozenset({"NONE", "PIECEWISE", "FULL", "FULL_DECODE_ONLY", "FULL_AND_PIECEWISE"})
+_RUNTIME_CG_TO_EXEC_MODE = {
+    "NONE": "eager",
+    "PIECEWISE": "piecewise_graph",
+    "FULL": "full_graph",
+}
+
 
 class EvidenceUnavailable(ValueError):
     pass
+
+
+@dataclass(frozen=True)
+class _StepClassification:
+    logical_step_id: str
+    execution_mode: str
+    actual_rows: int
+    physical_rows: int
+    tokens_per_req: int
+    padded_tokens: int
 
 
 @dataclass
@@ -47,8 +64,14 @@ class _Frame:
     prepare_calls: int = 0
     pure: bool = False
     reason: str = "unprepared"
+    execution_mode: str = "unsupported"
     logical_step_id: str | None = None
     rows: int = 0
+    actual_rows: int = 0
+    tokens_per_req: int = 0
+    padded_tokens: int = 0
+    batch_desc: Any = None
+    input_batch: Any = None
     step_metadata_cache: dict[Any, Any] = field(default_factory=dict)
     step_preflight_verdict: str | None = None
     step_abort_hooks: list[Callable[[bool], None]] = field(default_factory=list)
@@ -80,26 +103,53 @@ def _int(obj: Any, name: str) -> int:
     return int(x)
 
 
-def _classify(runner: Any, scheduler_output: Any, req_state: Any, desc: Any, batch: Any) -> str:
-    """Return an opaque deterministic step key, or reject without inference.
+def _classify_step(
+    runner: Any,
+    scheduler_output: Any,
+    req_state: Any,
+    desc: Any,
+    batch: Any,
+    *,
+    max_rows_per_source: int | None = None,
+) -> _StepClassification:
+    """Classify a real V2 step into eager/graph decode or uniform MTP verification.
 
-    The key permits matching only after confirming TP/EP peers receive identical
-    request IDs and computed-token counters; it is not a cross-rank handshake.
-    NumPy fields are host metadata; no NPU tensor reads or synchronization.
+    The returned digest permits matching only after confirming TP/EP peers
+    receive identical request IDs, mode, padding, and token counters; it is not
+    a cross-rank handshake. NumPy fields are host metadata; no NPU tensor reads
+    or synchronization.
     """
-    if getattr(getattr(desc, "cg_mode", None), "name", None) != "NONE":
-        raise EvidenceUnavailable("graph replay/capture is unsupported")
+    runtime_cg_name = getattr(getattr(desc, "cg_mode", None), "name", None)
+    if runtime_cg_name not in _RUNTIME_CG_TO_EXEC_MODE:
+        raise EvidenceUnavailable(f"unsupported runtime graph mode: {runtime_cg_name}")
     config = getattr(runner, "vllm_config", None)
     model_config = getattr(config, "model_config", None)
     compilation = getattr(config, "compilation_config", None)
-    if getattr(model_config, "enforce_eager", None) is not True:
-        raise EvidenceUnavailable("service is not configured enforce_eager")
-    if getattr(getattr(compilation, "cudagraph_mode", None), "name", None) != "NONE":
-        raise EvidenceUnavailable("configured graph mode is not NONE")
+    enforce_eager = getattr(model_config, "enforce_eager", None)
+    if type(enforce_eager) is not bool:
+        raise EvidenceUnavailable("model enforce_eager configuration is unavailable")
+    configured_cg_name = getattr(getattr(compilation, "cudagraph_mode", None), "name", None)
+    if configured_cg_name not in _SUPPORTED_CONFIGURED_CG_MODES:
+        raise EvidenceUnavailable(f"unsupported configured graph mode: {configured_cg_name}")
+    if enforce_eager:
+        if configured_cg_name != "NONE" or runtime_cg_name != "NONE":
+            raise EvidenceUnavailable("graph replay/capture disagrees with enforce_eager configuration")
+    else:
+        if runtime_cg_name == "PIECEWISE" and configured_cg_name not in ("PIECEWISE", "FULL_AND_PIECEWISE"):
+            raise EvidenceUnavailable("PIECEWISE runtime replay disagrees with configured graph mode")
+        if runtime_cg_name == "FULL" and configured_cg_name not in ("FULL", "FULL_DECODE_ONLY", "FULL_AND_PIECEWISE"):
+            raise EvidenceUnavailable("FULL runtime replay disagrees with configured graph mode")
     if getattr(runner, "pcp_manager", None) is not None:
         raise EvidenceUnavailable("PCP partition is unsupported")
     if getattr(batch, "is_dummy", None) is not False:
         raise EvidenceUnavailable("dummy or unknown batch")
+    num_ubatches = getattr(desc, "num_ubatches", 1)
+    if num_ubatches is not None and int(num_ubatches) != 1:
+        raise EvidenceUnavailable("microbatching is unsupported")
+    num_active_loras = getattr(desc, "num_active_loras", 0)
+    if num_active_loras is not None and int(num_active_loras) != 0:
+        raise EvidenceUnavailable("LoRA execution is unsupported")
+
     ids = getattr(req_state, "req_ids", None)
     batch_ids = getattr(batch, "req_ids", None)
     if not isinstance(ids, (list, tuple)) or not isinstance(batch_ids, (list, tuple)):
@@ -109,21 +159,82 @@ def _classify(runner: Any, scheduler_output: Any, req_state: Any, desc: Any, bat
         raise EvidenceUnavailable("empty, invalid or duplicate request IDs")
     if list(batch_ids) != list(ids) or _int(batch, "num_reqs") != n:
         raise EvidenceUnavailable("batch request mapping changed")
-    if _int(batch, "num_tokens") != n or _int(batch, "num_tokens_after_padding") != n:
-        raise EvidenceUnavailable("padded or non-unit token count")
+
     counts = _cpu_int_array(req_state, "num_scheduled_tokens", n)
-    if not np.all(counts == 1):
-        raise EvidenceUnavailable("not exactly one scheduled token per active request")
+    tokens_per_req = int(counts[0])
+    if tokens_per_req < 1 or not np.all(counts == tokens_per_req):
+        raise EvidenceUnavailable("not uniform scheduled token count per active request")
     scheduled = getattr(scheduler_output, "num_scheduled_tokens", None)
-    if not isinstance(scheduled, dict) or any(scheduled.get(rid) != 1 for rid in ids):
+    if not isinstance(scheduled, dict) or any(scheduled.get(rid) != tokens_per_req for rid in ids):
         raise EvidenceUnavailable("scheduler request counts disagree")
+
+    actual_tokens = n * tokens_per_req
+    if _int(batch, "num_tokens") != actual_tokens:
+        raise EvidenceUnavailable("batch token count disagrees with scheduled requests")
+
     spec = getattr(scheduler_output, "scheduled_spec_decode_tokens", None)
-    if (
-        not isinstance(spec, dict)
-        or any(bool(tokens) for tokens in spec.values())
-        or _int(batch, "num_draft_tokens") != 0
-    ):
-        raise EvidenceUnavailable("speculative or unknown scheduled tokens")
+    if not isinstance(spec, dict):
+        raise EvidenceUnavailable("speculative scheduled tokens metadata unavailable")
+    num_draft_tokens = _int(batch, "num_draft_tokens")
+    if tokens_per_req == 1:
+        if any(bool(tokens) for tokens in spec.values()) or num_draft_tokens != 0:
+            raise EvidenceUnavailable("speculative or unknown scheduled tokens")
+    else:
+        drafts_per_req = tokens_per_req - 1
+        spec_config = getattr(config, "speculative_config", None)
+        if spec_config is not None:
+            if getattr(spec_config, "enable_adaptive_verification", False):
+                raise EvidenceUnavailable("adaptive speculative verification is unsupported")
+            max_spec = getattr(spec_config, "num_speculative_tokens", None)
+            if max_spec is not None and drafts_per_req > int(max_spec):
+                raise EvidenceUnavailable("draft tokens exceed configured num_speculative_tokens")
+        cache_config = getattr(config, "cache_config", None)
+        if getattr(cache_config, "use_replayssm", False):
+            raise EvidenceUnavailable("RecoverSSM speculative verification is unsupported")
+        if num_draft_tokens != n * drafts_per_req:
+            raise EvidenceUnavailable("non-uniform speculative draft token count")
+        id_set = set(ids)
+        total_spec_tokens = 0
+        for rid, tokens in spec.items():
+            if not isinstance(tokens, (list, tuple)):
+                raise EvidenceUnavailable("invalid speculative token sequence")
+            if rid not in id_set and tokens:
+                raise EvidenceUnavailable("unknown request in scheduled_spec_decode_tokens")
+            total_spec_tokens += len(tokens)
+        if total_spec_tokens != num_draft_tokens:
+            raise EvidenceUnavailable("scheduler speculative draft total disagrees")
+        for rid in ids:
+            if len(spec.get(rid, ())) != drafts_per_req:
+                raise EvidenceUnavailable("speculative draft count disagrees per request")
+
+    padded_tokens = _int(batch, "num_tokens_after_padding")
+    if runtime_cg_name == "NONE":
+        if padded_tokens != actual_tokens:
+            raise EvidenceUnavailable("padded token count in eager mode")
+        physical_rows = n
+    elif runtime_cg_name == "FULL":
+        if padded_tokens < actual_tokens or padded_tokens % tokens_per_req != 0:
+            raise EvidenceUnavailable("FULL graph padding is incompatible with uniform token count")
+        physical_rows = padded_tokens // tokens_per_req
+        desc_num_reqs = getattr(desc, "num_reqs", None)
+        if desc_num_reqs is not None and int(desc_num_reqs) != physical_rows:
+            raise EvidenceUnavailable("FULL graph descriptor request count disagrees with padded tokens")
+        desc_utc = getattr(desc, "uniform_token_count", None)
+        if desc_utc is not None and int(desc_utc) != tokens_per_req:
+            raise EvidenceUnavailable("FULL graph descriptor uniform_token_count disagrees")
+        batch_pad_reqs = getattr(batch, "num_reqs_after_padding", None)
+        if batch_pad_reqs is not None and int(batch_pad_reqs) != physical_rows:
+            raise EvidenceUnavailable("batch num_reqs_after_padding disagrees with FULL graph descriptor")
+    else:  # PIECEWISE
+        if padded_tokens < actual_tokens:
+            raise EvidenceUnavailable("PIECEWISE padded tokens smaller than actual tokens")
+        if padded_tokens % tokens_per_req == 0 and (
+            max_rows_per_source is None or padded_tokens // tokens_per_req <= max_rows_per_source
+        ):
+            physical_rows = padded_tokens // tokens_per_req
+        else:
+            physical_rows = n
+
     # Do not trust GDN num_prefills: its builder can rewrite a final one-token
     # prefill as decode for scheduling purposes.
     if np.any(_cpu_bool_array(req_state, "is_prefilling_np", n)):
@@ -137,8 +248,30 @@ def _classify(runner: Any, scheduler_output: Any, req_state: Any, desc: Any, bat
     computed = _cpu_int_array(batch, "num_computed_tokens_np", n)
     if np.any(computed < 0):
         raise EvidenceUnavailable("invalid computed token count")
-    payload = [[rid, int(computed[i]), int(counts[i])] for i, rid in enumerate(ids)]
-    return hashlib.sha256(json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+
+    execution_mode = _RUNTIME_CG_TO_EXEC_MODE[runtime_cg_name]
+    payload = {
+        "mode": execution_mode,
+        "physical_rows": physical_rows,
+        "actual_rows": n,
+        "tokens_per_req": tokens_per_req,
+        "padded_tokens": padded_tokens,
+        "reqs": [[rid, int(computed[i]), int(counts[i])] for i, rid in enumerate(ids)],
+    }
+    digest = hashlib.sha256(json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+    return _StepClassification(
+        logical_step_id=digest,
+        execution_mode=execution_mode,
+        actual_rows=n,
+        physical_rows=physical_rows,
+        tokens_per_req=tokens_per_req,
+        padded_tokens=padded_tokens,
+    )
+
+
+def _classify(runner: Any, scheduler_output: Any, req_state: Any, desc: Any, batch: Any) -> str:
+    """Return an opaque deterministic step key, or reject without inference."""
+    return _classify_step(runner, scheduler_output, req_state, desc, batch).logical_step_id
 
 
 def _default_capture_guard() -> bool:
@@ -166,7 +299,13 @@ class V2SchedulerEvidence:
         self._step_agreement = None
         self._step_agreement_arity = 0
         self._step_agreement_third_is_error = False
+        self._max_rows_per_source: int | None = None
         self._execute_lock = threading.Lock()
+
+    def set_max_rows_per_source(self, max_rows: int | None) -> None:
+        if max_rows is not None and (type(max_rows) is not int or max_rows < 1):
+            raise ValueError("max_rows_per_source must be a positive integer or None")
+        self._max_rows_per_source = max_rows
 
     def set_step_agreement(self, agreement: Callable[..., bool]) -> None:
         if self._step_agreement is not None or not callable(agreement):
@@ -180,14 +319,15 @@ class V2SchedulerEvidence:
         self._step_agreement_arity = len(params)
         self._step_agreement_third_is_error = len(params) == 3 and "error" in params[2].name.lower()
 
-    def _current(self) -> _Frame | None:
+    def _active_frame(self) -> _Frame | None:
         frame = _frame.get()
-        if (
-            not isinstance(frame, _Frame)
-            or frame.owner is not self
-            or frame.thread_id != threading.get_ident()
-            or not frame.pure
-        ):
+        if not isinstance(frame, _Frame) or frame.owner is not self or frame.thread_id != threading.get_ident():
+            return None
+        return frame
+
+    def _current(self) -> _Frame | None:
+        frame = self._active_frame()
+        if frame is None or not frame.pure:
             return None
         # Capture status was checked before the group step agreement; do not
         # let an independent per-rank recheck change an agreed decision.
@@ -198,7 +338,8 @@ class V2SchedulerEvidence:
         return self._current() is not None
 
     def execution_mode(self) -> str:
-        return "eager" if self._current() is not None else "unsupported"
+        frame = self._current()
+        return frame.execution_mode if frame is not None else "unsupported"
 
     def current_step_digest(self) -> str:
         frame = self._current()
@@ -211,6 +352,49 @@ class V2SchedulerEvidence:
         if frame is None or frame.rows <= 0:
             raise EvidenceUnavailable("step rows requested outside a verified Decode execution")
         return frame.rows
+
+    def current_step_actual_rows(self) -> int:
+        frame = self._current()
+        if frame is None or frame.actual_rows <= 0:
+            raise EvidenceUnavailable("step actual rows requested outside a verified Decode execution")
+        return frame.actual_rows
+
+    def current_step_tokens_per_req(self) -> int:
+        frame = self._current()
+        if frame is None or frame.tokens_per_req <= 0:
+            raise EvidenceUnavailable("step tokens_per_req requested outside a verified Decode execution")
+        return frame.tokens_per_req
+
+    def current_step_padded_tokens(self) -> int:
+        frame = self._current()
+        if frame is None or frame.padded_tokens <= 0:
+            raise EvidenceUnavailable("step padded_tokens requested outside a verified Decode execution")
+        return frame.padded_tokens
+
+    def current_step_batch(self) -> Any:
+        frame = self._active_frame()
+        return None if frame is None else frame.input_batch
+
+    def current_step_batch_desc(self) -> Any:
+        frame = self._active_frame()
+        return None if frame is None else frame.batch_desc
+
+    def is_step_permitted(self) -> bool:
+        frame = self._active_frame()
+        return False if frame is None else bool(frame.permitted_execute)
+
+    def current_step_reason(self) -> str:
+        frame = self._active_frame()
+        return "outside_execute" if frame is None else frame.reason
+
+    def force_step_fallback(self, reason: str = "forced_fallback") -> None:
+        frame = self._active_frame()
+        if frame is None:
+            return
+        frame.pure = False
+        frame.execution_mode = "unsupported"
+        frame.reason = reason
+        frame.step_preflight_verdict = "fallback"
 
     def current_step_cache(self) -> dict[Any, Any] | None:
         frame = self._current()
@@ -227,8 +411,8 @@ class V2SchedulerEvidence:
         frame.step_preflight_verdict = verdict
 
     def register_step_cleanup(self, hook: Callable[[bool], None]) -> None:
-        frame = _frame.get()
-        if not isinstance(frame, _Frame) or frame.owner is not self or frame.thread_id != threading.get_ident():
+        frame = self._active_frame()
+        if frame is None:
             raise EvidenceUnavailable("cannot register step cleanup outside execute_model")
         if hook not in frame.step_abort_hooks:
             frame.step_abort_hooks.append(hook)
@@ -287,6 +471,8 @@ class V2SchedulerEvidence:
                 frame.step_abort_hooks.clear()
                 frame.step_preflight_verdict = None
                 frame.step_metadata_cache.clear()
+                frame.input_batch = None
+                frame.batch_desc = None
                 _frame.reset(token)
                 gate._execute_lock.release()
                 if cleanup_error is not None and not failed:
@@ -304,7 +490,13 @@ class V2SchedulerEvidence:
                 return prepare(runner, *args, **kwargs)
             frame.prepare_calls += 1
             frame.pure = False
+            frame.execution_mode = "unsupported"
             frame.rows = 0
+            frame.actual_rows = 0
+            frame.tokens_per_req = 0
+            frame.padded_tokens = 0
+            frame.batch_desc = None
+            frame.input_batch = None
             if not frame.permitted_execute:
                 frame.reason = "dummy or profile"
                 return prepare(runner, *args, **kwargs)
@@ -314,7 +506,9 @@ class V2SchedulerEvidence:
             try:
                 bound = prepare_sig.bind(runner, *args, **kwargs)
                 bound.apply_defaults()
+                frame.batch_desc = bound.arguments["batch_desc"]
                 batch = prepare(runner, *args, **kwargs)
+                frame.input_batch = batch
                 if frame.prepare_calls != 1:
                     raise RuntimeError("multiple prepare calls in one execution are unsupported")
             except Exception as exc:
@@ -327,16 +521,28 @@ class V2SchedulerEvidence:
                         frame.reason = "scheduler object changed"
                     else:
                         req_state = bound.arguments["batch_req_state"]
-                        frame.logical_step_id = _classify(
+                        classified = _classify_step(
                             runner,
                             frame.scheduler_output,
                             req_state,
                             bound.arguments["batch_desc"],
                             batch,
+                            max_rows_per_source=gate._max_rows_per_source,
                         )
-                        frame.rows = len(req_state.req_ids)
+                        frame.logical_step_id = classified.logical_step_id
+                        frame.execution_mode = classified.execution_mode
+                        frame.rows = classified.physical_rows
+                        frame.actual_rows = classified.actual_rows
+                        frame.tokens_per_req = classified.tokens_per_req
+                        frame.padded_tokens = classified.padded_tokens
                         frame.pure = gate.capture_guard() is True
-                        frame.reason = "pure_decode" if frame.pure else "capture_guard_failed"
+                        if not frame.pure:
+                            frame.execution_mode = "unsupported"
+                            frame.reason = "capture_guard_failed"
+                        elif classified.tokens_per_req > 1:
+                            frame.reason = f"uniform_mtp_verify:{classified.execution_mode}"
+                        else:
+                            frame.reason = f"pure_decode:{classified.execution_mode}"
                 except EvidenceUnavailable as exc:
                     frame.reason = str(exc)
                 except Exception as exc:
@@ -358,7 +564,11 @@ class V2SchedulerEvidence:
                 frame.pure = frame.pure and accepted
                 if not accepted:
                     frame.reason = "group_decode_contract_not_met"
+                    frame.execution_mode = "unsupported"
                     frame.rows = 0
+                    frame.actual_rows = 0
+                    frame.tokens_per_req = 0
+                    frame.padded_tokens = 0
             if local_error is not None:
                 raise local_error
             return batch

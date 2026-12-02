@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import torch
 
+
 def _load_adapter_module():
     glm5next_dir = Path(__file__).resolve().parents[3] / "vllm_ascend/models/glm5next"
     if importlib.util.find_spec("vllm") is not None:
@@ -807,7 +808,9 @@ class StepDecodeCoordinatorTests(unittest.TestCase):
             session = NS(
                 forward=lambda *a, **k: None,
                 ensure_geometry=lambda rows, stream, idx=layer.layer_idx: ensure_calls.append((idx, rows)),
-                forward_layer=lambda **kw: (pool._pending.append(1) or forward_calls.append(kw["is_first_layer"]) or (hidden, res, post, comb)),
+                forward_layer=lambda **kw: (
+                    pool._pending.append(1) or forward_calls.append(kw["is_first_layer"]) or (hidden, res, post, comb)
+                ),
             )
             backend = module.MegaKernelModelBackend(session, {"static": 1}, {"stage_limit": 28}, lambda *a: "id")
             backend.session.bridge = NS(stage_limit=28)
@@ -830,12 +833,17 @@ class StepDecodeCoordinatorTests(unittest.TestCase):
 
         orig_calls = []
         for layer, backend in entries:
-            layer.forward = lambda p, h, r=None, po=None, c=None, idx=layer.layer_idx: orig_calls.append(idx) or (h, r, po, c)
+            layer.forward = lambda p, h, r=None, po=None, c=None, idx=layer.layer_idx: orig_calls.append(idx) or (
+                h,
+                r,
+                po,
+                c,
+            )
             module.DecodeLayerAdapter(
                 backend,
-                lambda l, e: True,
+                lambda layer_obj, e: True,
                 lambda: "eager",
-                lambda l: True,
+                lambda layer_obj: True,
                 coordinator=coord,
             ).install(layer)
 
@@ -888,9 +896,14 @@ class StepDecodeCoordinatorTests(unittest.TestCase):
             defer_state_commit=True,
         )
         for layer, backend in entries2:
-            layer.forward = lambda p, h, r=None, po=None, c=None, idx=layer.layer_idx: orig_calls.append(idx) or (h, r, po, c)
+            layer.forward = lambda p, h, r=None, po=None, c=None, idx=layer.layer_idx: orig_calls.append(idx) or (
+                h,
+                r,
+                po,
+                c,
+            )
             module.DecodeLayerAdapter(
-                backend, lambda l, e: False, lambda: "eager", lambda l: True, coordinator=coord2
+                backend, lambda layer_obj, e: False, lambda: "eager", lambda layer_obj: True, coordinator=coord2
             ).install(layer)
         with (
             patch.dict(sys.modules, self._external_stubs(ctx2)),
@@ -957,7 +970,7 @@ class StepDecodeCoordinatorTests(unittest.TestCase):
             defer_state_commit=False,
         )
         module.DecodeLayerAdapter(
-            backend, lambda l, e: True, lambda: "eager", lambda l: True, coordinator=coord
+            backend, lambda layer_obj, e: True, lambda: "eager", lambda layer_obj: True, coordinator=coord
         ).install(layer)
         stubs = self._external_stubs(ctx)
         stubs["vllm_ascend.models.glm5next.ops.mhc_ops"] = mhc_mod
@@ -975,7 +988,9 @@ class StepDecodeCoordinatorTests(unittest.TestCase):
         self.assertEqual(agree_calls[0][1:], ("cpu", "ctrl", "model final layer contraction"))
 
     def test_hccl_domain_inspector_supports_two_and_three_groups(self):
-        collectives_path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/glm5next/mega_kernel_collectives.py"
+        collectives_path = (
+            Path(__file__).resolve().parents[3] / "vllm_ascend/models/glm5next/mega_kernel_collectives.py"
+        )
         collectives_spec = importlib.util.spec_from_file_location("inspector_collectives_test", collectives_path)
         collectives = importlib.util.module_from_spec(collectives_spec)
         collectives_spec.loader.exec_module(collectives)
@@ -1033,10 +1048,518 @@ class StepDecodeCoordinatorTests(unittest.TestCase):
             inspector = collectives.HcclDomainInspector()
             names = inspector.inspect((make_group("tp_comm"), make_group("ep_comm")), "cpu", 2, 8)
             self.assertEqual(names, ("tp_comm", "ep_comm"))
-            names3 = inspector.inspect((make_group("ctrl_comm"), make_group("tp_comm"), make_group("ep_comm")), "cpu", 2, 8)
+            names3 = inspector.inspect(
+                (make_group("ctrl_comm"), make_group("tp_comm"), make_group("ep_comm")), "cpu", 2, 8
+            )
             self.assertEqual(names3, ("ctrl_comm", "tp_comm", "ep_comm"))
             with self.assertRaisesRegex(ValueError, "distinct"):
                 inspector.inspect((make_group("tp_comm"), make_group("tp_comm")), "cpu", 2, 8)
+
+
+class GraphAndMtpAdapterTests(unittest.TestCase):
+    def _make_mtp_layers(self, count=3, *, state_len=5, dim_first=False):
+        conv_slots = torch.tensor([1, 3, -1, -1], dtype=torch.int32)
+        spec_states = torch.tensor([[2, 4, 6], [0, 5, 7], [-1, -1, -1], [-1, -1, -1]], dtype=torch.int32)
+        accepted = torch.tensor([1, 3, 1, 1], dtype=torch.int32)
+        spec_query = torch.tensor([0, 3, 6, 6, 6], dtype=torch.int32)
+        spec_token_indx = torch.arange(6, dtype=torch.int32)
+        non_spec_token_indx = torch.empty(0, dtype=torch.int32)
+        bias = torch.zeros(288)
+        router = type("AscendFusedTopKRouter", (), {})()
+        router.top_k = 8
+        router.scoring_func = "sigmoid"
+        router.renormalize = True
+        router.routed_scaling_factor = 2.5
+        router.num_expert_group = 1
+        router.topk_group = 1
+        router.e_score_correction_bias = bias
+        routed = NS(
+            router=router,
+            log2phy=None,
+            mix_placement=False,
+            _select_experts=lambda *a: None,
+            moe_config=NS(swiglu_limit=10.0),
+        )
+        attn_map = {}
+        layers = []
+        for idx in range(count):
+            prefix = f"layer.{idx}.kda"
+            attn_map[prefix] = NS(
+                num_prefills=0,
+                num_decodes=0,
+                num_spec_decodes=2,
+                num_actual_tokens=6,
+                num_spec_decode_tokens=6,
+                spec_query_start_loc=spec_query,
+                spec_state_indices_tensor=spec_states,
+                spec_token_indx=spec_token_indx,
+                non_spec_token_indx=non_spec_token_indx,
+                num_accepted_tokens=accepted,
+                spec_decode_metadata=NS(spec_causal_conv1d=NS(cache_indices=conv_slots, num_accepted_tokens=accepted)),
+                pcp_context=None,
+            )
+            conv_tensor = (
+                torch.zeros(8, 384, state_len, dtype=torch.bfloat16)
+                if dim_first
+                else torch.zeros(8, state_len, 384, dtype=torch.bfloat16)
+            )
+            layers.append(
+                NS(
+                    layer_kind="kda",
+                    _mlp_is_moe=True,
+                    mhc=True,
+                    is_mtp_layer=False,
+                    is_sequence_parallel=False,
+                    layer_idx=idx,
+                    num_hidden_layers=45,
+                    self_attn=NS(
+                        prefix=prefix,
+                        pcp_size=1,
+                        projection_tp=None,
+                        use_recoverssm=False,
+                        local_num_heads=1,
+                        kv_cache=(conv_tensor, torch.zeros(8, 1, 128, 128)),
+                        _conv_state_dim_first=dim_first,
+                    ),
+                    mlp=NS(
+                        enable_eplb=False,
+                        routed_scaling_factor=2.5,
+                        experts=NS(
+                            routed_experts=routed, is_internal_router=True, _compute_router_logits=lambda *a: None
+                        ),
+                        shared_experts=NS(swiglu_limit=10.0),
+                        gate=NS(e_score_correction_bias=bias),
+                    ),
+                )
+            )
+        return layers, NS(attn_metadata=attn_map)
+
+    def test_prepare_decode_inputs_padded_non_spec_and_mtp_single_d2h(self):
+        # Padded non-spec graph with conv width 3 + K (5)
+        conv_slots = torch.tensor([2, 0, -1, -1], dtype=torch.int32)
+        rec_slots = torch.tensor([3, 1, -1, -1], dtype=torch.int32)
+        meta = NS(
+            num_prefills=0,
+            num_spec_decodes=0,
+            num_decodes=2,
+            num_actual_tokens=2,
+            num_decode_tokens=2,
+            non_spec_query_start_loc=torch.tensor([0, 1, 2, 2, 2], dtype=torch.int32),
+            non_spec_state_indices_tensor=rec_slots,
+            non_spec_decode_metadata=NS(causal_conv1d=NS(cache_indices=conv_slots)),
+            pcp_context=None,
+        )
+        layer = NS(
+            layer_kind="kda",
+            _mlp_is_moe=True,
+            mhc=True,
+            is_mtp_layer=False,
+            is_sequence_parallel=False,
+            layer_idx=0,
+            num_hidden_layers=45,
+            self_attn=NS(
+                prefix="l0",
+                pcp_size=1,
+                projection_tp=None,
+                use_recoverssm=False,
+                local_num_heads=1,
+                kv_cache=(torch.zeros(4, 5, 384, dtype=torch.bfloat16), torch.zeros(4, 1, 128, 128)),
+                _conv_state_dim_first=False,
+            ),
+            mlp=NS(enable_eplb=False),
+        )
+        decoded = prepare_decode_inputs(
+            layer,
+            NS(attn_metadata={"l0": meta}),
+            torch.zeros(4, 4096, dtype=torch.bfloat16),
+            None,
+            None,
+            None,
+            execution_mode="full_graph",
+            scheduler_pure_decode=True,
+            expected_physical_rows=4,
+            expected_actual_rows=2,
+            expected_tokens_per_req=1,
+        )
+        self.assertEqual((decoded.actual_rows, decoded.rows, decoded.tokens_per_req), (2, 4, 1))
+        torch.testing.assert_close(
+            decoded.state_indices,
+            torch.tensor([[2, 3], [0, 1], [-1, -1], [-1, -1]], dtype=torch.int32),
+        )
+        torch.testing.assert_close(decoded.conv_slots_i64, torch.tensor([2, 0, 0, 0], dtype=torch.int64))
+        torch.testing.assert_close(decoded.recurrent_slots_i64, torch.tensor([3, 1, 0, 0], dtype=torch.int64))
+
+        # MTP spec verify collapses across layers to 1 packed D2H read and rejects invalid offsets/duplicates
+        layers, ctx = self._make_mtp_layers(count=6, state_len=5)
+        step_cache = {}
+        transfers = []
+        orig_cpu = torch.Tensor.cpu
+
+        def track_cpu(tensor, *args, **kwargs):
+            transfers.append(tuple(tensor.shape))
+            return orig_cpu(tensor, *args, **kwargs)
+
+        hidden = torch.zeros(12, 4096, dtype=torch.bfloat16)
+        res = torch.zeros(12, 4, 4096, dtype=torch.bfloat16)
+        post = torch.zeros(12, 4, 1)
+        comb = torch.zeros(12, 4, 4)
+        with patch.object(torch.Tensor, "cpu", track_cpu):
+            outs = [
+                prepare_decode_inputs(
+                    layer_obj,
+                    ctx,
+                    hidden,
+                    None if layer_obj.layer_idx == 0 else res,
+                    None if layer_obj.layer_idx == 0 else post,
+                    None if layer_obj.layer_idx == 0 else comb,
+                    execution_mode="full_graph",
+                    scheduler_pure_decode=True,
+                    step_cache=step_cache,
+                    compact_strided_conv=True,
+                    expected_physical_rows=4,
+                    expected_actual_rows=2,
+                    expected_tokens_per_req=3,
+                )
+                for layer_obj in layers
+            ]
+        self.assertEqual(len(transfers), 1)
+        d0 = outs[0]
+        self.assertTrue(d0.is_spec_decode)
+        self.assertEqual((d0.actual_rows, d0.rows, d0.tokens_per_req), (2, 4, 3))
+        torch.testing.assert_close(d0.conv_offsets_i64, torch.tensor([0, 2, 0, 0], dtype=torch.int64))
+        torch.testing.assert_close(d0.recurrent_slots_i64, torch.tensor([2, 7, 0, 0], dtype=torch.int64))
+        torch.testing.assert_close(
+            d0.state_indices,
+            torch.tensor([[1, 2], [3, 7], [-1, -1], [-1, -1]], dtype=torch.int32),
+        )
+
+        # Out-of-range accepted tokens rejected
+        ctx.attn_metadata["layer.0.kda"].num_accepted_tokens = torch.tensor([4, 1, 1, 1], dtype=torch.int32)
+        ctx.attn_metadata[
+            "layer.0.kda"
+        ].spec_decode_metadata.spec_causal_conv1d.num_accepted_tokens = ctx.attn_metadata[
+            "layer.0.kda"
+        ].num_accepted_tokens
+        with self.assertRaises(UnsupportedDecode):
+            prepare_decode_inputs(
+                layers[0],
+                ctx,
+                hidden,
+                None,
+                None,
+                None,
+                execution_mode="full_graph",
+                scheduler_pure_decode=True,
+            )
+
+        # Duplicate column slot across requests rejected
+        ctx.attn_metadata["layer.0.kda"].num_accepted_tokens = torch.tensor([1, 2, 1, 1], dtype=torch.int32)
+        ctx.attn_metadata[
+            "layer.0.kda"
+        ].spec_decode_metadata.spec_causal_conv1d.num_accepted_tokens = ctx.attn_metadata[
+            "layer.0.kda"
+        ].num_accepted_tokens
+        ctx.attn_metadata["layer.0.kda"].spec_state_indices_tensor[1, 1] = 4
+        with self.assertRaises(UnsupportedDecode):
+            prepare_decode_inputs(
+                layers[0],
+                ctx,
+                hidden,
+                None,
+                None,
+                None,
+                execution_mode="full_graph",
+                scheduler_pure_decode=True,
+            )
+
+    def test_custom_op_traces_fullgraph_and_piecewise_non_multiple_slicing(self):
+        import torch.nn as nn
+
+        module._ensure_custom_ops_registered()
+
+        class FakeLayer(nn.Module):
+            def __init__(self, idx, total):
+                super().__init__()
+                self.layer_idx = idx
+                self.num_hidden_layers = total
+                self.n = 4
+                self.layer_kind = "kda"
+                self._mlp_is_moe = True
+                self.mhc = True
+                self.is_mtp_layer = False
+                self.is_sequence_parallel = False
+                self.self_attn = NS(
+                    prefix=f"layer.{idx}.kda",
+                    pcp_size=1,
+                    projection_tp=None,
+                    use_recoverssm=False,
+                    local_num_heads=1,
+                    kv_cache=(torch.zeros(4, 5, 384, dtype=torch.bfloat16), torch.zeros(4, 1, 128, 128)),
+                    _conv_state_dim_first=False,
+                )
+                bias = torch.zeros(288)
+                router = type("AscendFusedTopKRouter", (), {})()
+                router.top_k = 8
+                router.scoring_func = "sigmoid"
+                router.renormalize = True
+                router.routed_scaling_factor = 2.5
+                router.num_expert_group = 1
+                router.topk_group = 1
+                router.e_score_correction_bias = bias
+                routed = NS(
+                    router=router,
+                    log2phy=None,
+                    mix_placement=False,
+                    _select_experts=lambda *a: None,
+                    moe_config=NS(swiglu_limit=10.0),
+                )
+                self.mlp = NS(
+                    enable_eplb=False,
+                    routed_scaling_factor=2.5,
+                    experts=NS(routed_experts=routed, is_internal_router=True, _compute_router_logits=lambda *a: None),
+                    shared_experts=NS(swiglu_limit=10.0),
+                    gate=NS(e_score_correction_bias=bias),
+                )
+
+            def hc_post(self, x, res, post, comb):
+                return res + x.unsqueeze(1)
+
+            def forward(self, positions, hidden_states, residual=None, post=None, comb=None):
+                if self.layer_idx == self.num_hidden_layers - 1:
+                    return hidden_states + 10.0, None, None, None
+                r = hidden_states.unsqueeze(1).expand(-1, 4, -1).contiguous() if residual is None else residual
+                p = torch.zeros(hidden_states.shape[0], 4, 1)
+                c = torch.zeros(hidden_states.shape[0], 4, 4)
+                return hidden_states + 10.0, r, p, c
+
+        class FakeModel(nn.Module):
+            def __init__(self, layers):
+                super().__init__()
+                self.layers = nn.ModuleList(layers)
+
+            def forward(self, positions, hidden_states):
+                r = p = c = None
+                for layer in self.layers:
+                    hidden_states, r, p, c = layer(positions, hidden_states, r, p, c)
+                return hidden_states
+
+        layers = [FakeLayer(0, 2), FakeLayer(1, 2)]
+        model = FakeModel(layers)
+
+        seen_backend_rows = []
+        mode_state = {
+            "pure": False,
+            "exec_mode": "unsupported",
+            "verdict": None,
+            "cache": {},
+            "rows": 1,
+            "actual": 1,
+            "tpr": 3,
+        }
+
+        class FakeGate:
+            def is_pure_decode(self, layer_obj=None):
+                return mode_state["pure"]
+
+            def execution_mode(self):
+                return mode_state["exec_mode"]
+
+            def current_step_cache(self):
+                return mode_state["cache"]
+
+            def get_step_preflight(self):
+                return mode_state["verdict"]
+
+            def set_step_preflight(self, v):
+                mode_state["verdict"] = v
+
+            def register_step_cleanup(self, cb):
+                pass
+
+            def current_step_rows(self):
+                return mode_state["rows"]
+
+            def current_step_actual_rows(self):
+                return mode_state["actual"]
+
+            def current_step_tokens_per_req(self):
+                return mode_state["tpr"]
+
+        gate = FakeGate()
+
+        class FakePool:
+            def __init__(self):
+                self._pending = []
+
+            def get_preflight_scratch(self):
+                return torch.zeros(1, dtype=torch.int32)
+
+            def has_pending(self):
+                return bool(self._pending)
+
+            def finalize_step(self, dev, grp, local_error=None):
+                self._pending.clear()
+
+            def abort_step(self, mark_failed=True):
+                self._pending.clear()
+
+        pool = FakePool()
+        entries = []
+        for layer in layers:
+
+            def fake_fwd_layer(**kw):
+                h = kw["hidden_states"]
+                seen_backend_rows.append(int(h.shape[0]))
+                n = h.shape[0]
+                return h + 1.0, h.unsqueeze(1).expand(n, 4, 4096).contiguous(), torch.ones(n, 4, 1), torch.ones(n, 4, 4)
+
+            sess = NS(
+                forward=lambda *a, **k: None,
+                ensure_geometry=lambda rows, stream: None,
+                ensure_spec_buffers=lambda b, tpr: None,
+                forward_layer=fake_fwd_layer,
+                bridge=NS(stage_limit=28),
+                config=NS(control_device="cpu", control_group=None),
+            )
+            backend = module.MegaKernelModelBackend(sess, {"static": 1}, {"stage_limit": 28}, lambda *a: "id")
+            entries.append((layer, backend))
+
+        coord = module.StepDecodeCoordinator(
+            gate=gate,
+            pool=pool,
+            control_device="cpu",
+            control_group=None,
+            layer_entries=entries,
+            defer_state_commit=True,
+        )
+        for layer, backend in entries:
+            module.DecodeLayerAdapter(
+                backend,
+                lambda layer_obj, e: e is None,
+                gate.execution_mode,
+                gate.is_pure_decode,
+                coordinator=coord,
+            ).install(layer, use_custom_op=True)
+
+        mhc_mod = ModuleType("vllm_ascend.models.glm5next.ops.mhc_ops")
+        mhc_mod.hc_contract = lambda x, n: x[:, 0, :]
+
+        # Build MTP T=3, B=1 metadata while graph pads input hidden_states to 4 tokens (4 % 3 != 0)
+        spec_meta = {
+            f"layer.{idx}.kda": NS(
+                num_prefills=0,
+                num_decodes=0,
+                num_spec_decodes=1,
+                num_actual_tokens=3,
+                num_spec_decode_tokens=3,
+                spec_query_start_loc=torch.tensor([0, 3], dtype=torch.int32),
+                spec_state_indices_tensor=torch.tensor([[0, 1, 2]], dtype=torch.int32),
+                spec_token_indx=torch.arange(3, dtype=torch.int32),
+                non_spec_token_indx=torch.empty(0, dtype=torch.int32),
+                num_accepted_tokens=torch.tensor([1], dtype=torch.int32),
+                spec_decode_metadata=NS(
+                    spec_causal_conv1d=NS(
+                        cache_indices=torch.tensor([0], dtype=torch.int32),
+                        num_accepted_tokens=torch.tensor([1], dtype=torch.int32),
+                    )
+                ),
+                pcp_context=None,
+            )
+            for idx in range(2)
+        }
+        ctx = NS(attn_metadata=spec_meta)
+        stubs = StepDecodeCoordinatorTests()._external_stubs(ctx)
+        stubs["vllm_ascend.models.glm5next.ops.mhc_ops"] = mhc_mod
+        fake_npu = NS(current_stream=lambda d: NS(npu_stream=1, synchronize=lambda: None))
+
+        torch._dynamo.reset()
+        compiled = torch.compile(model, fullgraph=True, backend="eager")
+        pos = torch.zeros(4, dtype=torch.int64)
+        inp = torch.ones(4, 4096, dtype=torch.bfloat16)
+        with (
+            patch.dict(sys.modules, stubs),
+            patch.object(module, "coordinate_layer_preflight", lambda err, pure, *a, **k: err is None and pure),
+            patch.object(module, "agree_or_abort", lambda *a, **k: None),
+            patch.object(torch, "npu", fake_npu, create=True),
+        ):
+            # Prefill / nondecode under compiled custom op runs original (+10 per layer = +20)
+            y_prefill = compiled(pos, inp)
+            torch.testing.assert_close(y_prefill, inp + 20.0)
+
+            # PIECEWISE non-multiple slicing runs MegaKernel on 3 tokens
+            # (L0: 1+1=2, r=1; L1: 2+1=3, r=2 -> 2+3=5) and zeros token 3.
+            mode_state.update(pure=True, exec_mode="piecewise_graph", verdict=None, cache={}, rows=1, actual=1, tpr=3)
+            y_pw = compiled(pos, inp)
+        self.assertEqual(seen_backend_rows, [3, 3])
+        self.assertEqual(layers[0]._megakernel_stats["hits"], 1)
+        self.assertEqual(layers[0]._megakernel_stats["nondecode"], 1)
+        torch.testing.assert_close(y_pw[:3], torch.full((3, 4096), 5.0, dtype=torch.bfloat16))
+        self.assertEqual(y_pw[3:].count_nonzero().item(), 0)
+
+    def test_deterministic_custom_op_layer_key_survives_cached_graph_reinstall(self):
+        module._ensure_custom_ops_registered()
+
+        def make_layer(delta: float, prefix: str | None = "model.layers.4.kda"):
+            layer = NS(
+                layer_idx=4,
+                num_hidden_layers=8,
+                n=4,
+                self_attn=NS(prefix=prefix) if prefix is not None else NS(),
+            )
+            layer.forward = lambda pos, h, r=None, p=None, c=None: (
+                h + delta,
+                torch.zeros(h.shape[0], 4, h.shape[1]),
+                torch.zeros(h.shape[0], 4, 1),
+                torch.zeros(h.shape[0], 4, 4),
+            )
+            return layer
+
+        def dummy_backend(*a, **k):
+            raise AssertionError("nondecode path should invoke original layer forward")
+
+        stubs = StepDecodeCoordinatorTests()._external_stubs(NS(attn_metadata={}))
+        pos = torch.zeros(2, dtype=torch.int64)
+        h = torch.ones(2, 16, dtype=torch.bfloat16)
+        out_h = torch.empty_like(h)
+        out_r = torch.empty(2, 4, 16, dtype=torch.bfloat16)
+        out_p = torch.empty(2, 4, 1, dtype=torch.float32)
+        out_c = torch.empty(2, 4, 4, dtype=torch.float32)
+
+        with patch.dict(sys.modules, stubs):
+            layer_a = make_layer(10.0)
+            module.DecodeLayerAdapter(
+                dummy_backend,
+                lambda layer_obj, e: True,
+                lambda: "eager",
+                lambda layer_obj: False,
+            ).install(layer_a, use_custom_op=True)
+            key_a = layer_a._megakernel_layer_key
+            self.assertEqual(key_a, "megakernel:model.layers.4.kda:4")
+
+            layer_no_prefix = make_layer(5.0, prefix=None)
+            module.DecodeLayerAdapter(
+                dummy_backend,
+                lambda layer_obj, e: True,
+                lambda: "eager",
+                lambda layer_obj: False,
+            ).install(layer_no_prefix, use_custom_op=True)
+            self.assertEqual(layer_no_prefix._megakernel_layer_key, "megakernel:layer_4")
+
+            # Simulate new process constructing fresh layer at different id() loading cached key_a.
+            layer_b = make_layer(20.0)
+            self.assertNotEqual(id(layer_a), id(layer_b))
+            module.DecodeLayerAdapter(
+                dummy_backend,
+                lambda layer_obj, e: True,
+                lambda: "eager",
+                lambda layer_obj: False,
+            ).install(layer_b, use_custom_op=True)
+            self.assertEqual(layer_b._megakernel_layer_key, key_a)
+
+            torch.ops.vllm.glm5next_megakernel_layer_forward_with_output(
+                pos, h, None, None, None, out_h, out_r, out_p, out_c, key_a
+            )
+            torch.testing.assert_close(out_h, h + 20.0)
 
 
 if __name__ == "__main__":

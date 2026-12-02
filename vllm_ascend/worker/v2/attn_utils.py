@@ -19,6 +19,7 @@
 
 
 import math
+import os
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -1583,6 +1584,21 @@ def allocate_kv_cache_main(
     )
 
 
+def _aligned_mamba_state_zeros(
+    shape: tuple[int, ...],
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    elem_bytes = torch.empty((), dtype=dtype).element_size()
+    count = math.prod(shape)
+    reserve = (512 + 32) // elem_bytes
+    buf = torch.zeros(count + reserve, dtype=dtype, device=device)
+    delta = (-buf.data_ptr()) % 512
+    if delta % elem_bytes:
+        raise RuntimeError("allocator returned unsupported pointer alignment for Mamba state")
+    return buf.narrow(0, delta // elem_bytes, count).view(shape)
+
+
 def _reshape_mamba_kv_cache(
     raw_cache: torch.Tensor,
     kv_cache_spec: MambaSpec,
@@ -1595,6 +1611,14 @@ def _reshape_mamba_kv_cache(
         raise ValueError("Mamba cache allocation is not a whole number of physical pages.")
     num_blocks = raw_cache.numel() // physical_page_size
     cache_shapes = [(num_blocks, *shape) for shape in kv_cache_spec.shapes]
+    vllm_config = get_current_vllm_config_or_none()
+    if os.environ.get("VLLM_MK_CONTIGUOUS_MAMBA_STATE") == "1" and (
+        vllm_config is None or vllm_config.kv_transfer_config is None
+    ):
+        return [
+            _aligned_mamba_state_zeros(shape, dtype, raw_cache.device)
+            for shape, dtype in zip(cache_shapes, kv_cache_spec.dtypes)
+        ]
     return create_cache_component_views(
         raw_cache,
         cache_shapes,

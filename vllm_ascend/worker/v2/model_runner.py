@@ -692,6 +692,16 @@ class NPUModelRunner(GPUModelRunner):
                 logger.exception("Failed to remove Decode step timing hook")
             self._decode_step_trace = None
 
+        graph_controller = getattr(self, "_megakernel_graph_controller", None)
+        if graph_controller is not None:
+            try:
+                graph_controller.close()
+            except Exception as exc:
+                if shutdown_error is None:
+                    shutdown_error = exc
+                logger.exception("MegaKernel graph controller teardown failed")
+            self._megakernel_graph_controller = None
+
         for session in getattr(self, "_megakernel_sessions", ()):
             try:
                 session.close()

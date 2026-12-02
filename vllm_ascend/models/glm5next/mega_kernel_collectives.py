@@ -29,9 +29,14 @@ def enable_diagnostic_route_capture(session):
     return previous
 
 
+def _usable_scratch(scratch):
+    """Return True if scratch exists and can be mutated under the active inference mode."""
+    return scratch is not None and not (scratch.is_inference() and not torch.is_inference_mode_enabled())
+
+
 def agree_or_abort(local_error, device, group, phase, *, scratch=None):
     """Complete a rank-consistent phase decision before downstream HCCL work."""
-    flag = scratch if scratch is not None else torch.empty(1, dtype=torch.int32, device=device)
+    flag = scratch if _usable_scratch(scratch) else torch.empty(1, dtype=torch.int32, device=device)
     flag[0] = int(local_error is not None)
     dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=group)
     if bool(flag.item()):
@@ -44,7 +49,7 @@ def agree_preflight(error, pure_decode, device, group, *, scratch=None, unsuppor
     """Agree on accept (True), group fallback (False), or abort in one reduction."""
     is_unsupported = unsupported_exc is not None and isinstance(error, unsupported_exc)
     status = 2 if (error is not None and not is_unsupported) else int(error is not None or not pure_decode)
-    decision = scratch if scratch is not None else torch.empty(1, dtype=torch.int32, device=device)
+    decision = scratch if _usable_scratch(scratch) else torch.empty(1, dtype=torch.int32, device=device)
     decision[0] = status
     dist.all_reduce(decision, op=dist.ReduceOp.MAX, group=group)
     result = int(decision.item())
@@ -77,7 +82,7 @@ def agree_decode_step(accepted, digest, device, group, *, scratch=None, local_er
     # instead of turning into an ordinary fallback on peers.
     status = 2 if local_error is not None else int(not valid)
     payload = [status, *words, *(-word for word in words)]
-    if scratch is not None:
+    if _usable_scratch(scratch):
         values = scratch
         values.copy_(torch.tensor(payload, dtype=torch.int32))
     else:
@@ -130,7 +135,7 @@ def agree_decode_step_contract(
         row_val = 0
         words = [0] * _DIGEST_WORDS
     payload = [status, row_val, -row_val, *words, *(-word for word in words)]
-    if scratch is not None:
+    if _usable_scratch(scratch):
         values = scratch
         values.copy_(torch.tensor(payload, dtype=torch.int32))
     else:

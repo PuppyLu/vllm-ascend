@@ -23,8 +23,16 @@ def install_decode_step_trace(runner, gate, config, *, group_agreed):
 
     if not config.decode_step_output_join_attested:
         raise ValueError("Decode timing requires verified output/communication stream joining")
-    if runner.vllm_config.model_config.enforce_eager is not True:
-        raise ValueError("Decode timing integration currently requires --enforce-eager")
+    enforce_eager = getattr(runner.vllm_config.model_config, "enforce_eager", None)
+    cg_mode_name = getattr(
+        getattr(getattr(runner.vllm_config, "compilation_config", None), "cudagraph_mode", None),
+        "name",
+        "NONE",
+    )
+    if cg_mode_name not in ("NONE", "PIECEWISE", "FULL", "FULL_DECODE_ONLY", "FULL_AND_PIECEWISE"):
+        raise ValueError(f"unsupported cudagraph_mode for Decode timing integration: {cg_mode_name}")
+    if enforce_eager is True and cg_mode_name != "NONE":
+        raise ValueError("inconsistent enforce_eager and cudagraph_mode for Decode timing integration")
     if not dist.is_initialized():
         raise RuntimeError("distributed group is required for Decode step matching")
     world = dist.get_world_size()

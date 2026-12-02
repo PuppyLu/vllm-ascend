@@ -1712,6 +1712,13 @@ def _setup_compile_backend(
                 "vllm::step5_sparse_attention_forward",
             ]
         )
+        if additional_config.get("decode_layer_kernel_config_path") is not None:
+            compilation_config.splitting_ops.extend(
+                [
+                    "vllm::glm5next_megakernel_layer_forward_with_output",
+                    "vllm::glm5next_megakernel_final_layer_forward_with_output",
+                ]
+            )
         # npugraph_ex compiles each piece (force_eager) and runs the static/
         # super kernel passes per piece; keep the user's
         # ascend_compilation_config flags untouched for PIECEWISE.

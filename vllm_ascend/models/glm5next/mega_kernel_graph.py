@@ -1,0 +1,1052 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+"""FULL ACLGraph capture/replay coordination for GLM5Next MegaKernel."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from contextlib import ExitStack, contextmanager
+import contextvars
+from dataclasses import dataclass, field
+import functools
+import inspect
+import logging
+import threading
+from types import SimpleNamespace
+from typing import Any
+
+import torch
+import torch.distributed as dist
+
+from vllm_ascend.models.glm5next.mega_kernel_abi import aligned_empty
+from vllm_ascend.models.glm5next.mega_kernel_adapter import (
+    UnsupportedDecode,
+    coordinate_layer_preflight,
+    prepare_decode_inputs,
+    validate_batched_non_spec_host_checks,
+)
+from vllm_ascend.models.glm5next.mega_kernel_collectives import (
+    MegaKernelCollectiveError,
+    agree_or_abort,
+    agree_preflight,
+)
+from vllm_ascend.models.glm5next.mega_kernel_torch_session import (
+    _contiguous_status_slab_view,
+    _PendingCommit,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def _cg_mode_name(cg_mode: Any) -> str | None:
+    return getattr(cg_mode, "name", None)
+
+
+def _has_kv_transfer_group() -> bool:
+    try:
+        from vllm.distributed.kv_transfer import has_kv_transfer_group
+
+        return bool(has_kv_transfer_group())
+    except ImportError:
+        return False
+
+
+def _current_stream(device: Any) -> Any:
+    if hasattr(torch, "npu") and hasattr(torch.npu, "current_stream"):
+        return torch.npu.current_stream(device)
+    raise RuntimeError("NPU stream provider is unavailable")
+
+
+def _default_manager_cls() -> type:
+    from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
+
+    return ModelAclGraphManager
+
+
+def _find_base_capture_cls(manager_cls: type) -> type | None:
+    """Locate the ancestor class implementing ``capture(self, create_forward_fn, ...)``."""
+    for base in manager_cls.__mro__[1:]:
+        if "capture" not in base.__dict__:
+            continue
+        fn = base.__dict__["capture"]
+        if not callable(fn):
+            continue
+        params = list(inspect.signature(fn).parameters)
+        if len(params) >= 2 and params[1] == "create_forward_fn":
+            return base
+    return None
+
+
+@dataclass
+class SlotGroupBuffers:
+    """Static staging buffers shared by target layers in one KV cache group."""
+
+    conv_slots_i64: torch.Tensor
+    rec_init_slots_i64: torch.Tensor
+    conv_offsets_i64: torch.Tensor | None
+    spec_rec_slots_i64: torch.Tensor | None
+    state_indices_i32: torch.Tensor | None = None
+
+
+@dataclass
+class FullGraphPlan:
+    """Pinned geometry bindings and static staging buffers for one captured FULL graph."""
+
+    desc: Any
+    padded_rows: int
+    tokens_per_req: int
+    padded_tokens: int
+    stream_ptr: int
+    bucket_key: tuple[int, int]
+    bucket: Any
+    layer_bindings: dict[int, Any]
+    conv_slots_i64: torch.Tensor
+    rec_init_slots_i64: torch.Tensor
+    conv_offsets_i64: torch.Tensor | None
+    spec_rec_slots_i64: torch.Tensor | None
+    layer_slot_groups: dict[int, Any] = field(default_factory=dict)
+    slot_groups: dict[Any, SlotGroupBuffers] = field(default_factory=dict)
+    status_slab_view: torch.Tensor | None = None
+    direct_live_ssm: bool = False
+    verified_once: bool = False
+    replay_count: int = 0
+    last_active_rows: int = 0
+    group_rep_layers: list[tuple[Any, Any]] = field(default_factory=list)
+
+    def set_inactive_capture_rows(self) -> None:
+        self.bucket.set_active_rows(0)
+        for slot_bufs in self.slot_groups.values():
+            if slot_bufs.state_indices_i32 is not None:
+                slot_bufs.state_indices_i32.fill_(-1)
+        self.last_active_rows = 0
+
+    def slot_buffers_for(self, layer_idx: int) -> SlotGroupBuffers:
+        if layer_idx in self.layer_slot_groups:
+            return self.slot_groups[self.layer_slot_groups[layer_idx]]
+        return SlotGroupBuffers(
+            conv_slots_i64=self.conv_slots_i64,
+            rec_init_slots_i64=self.rec_init_slots_i64,
+            conv_offsets_i64=self.conv_offsets_i64,
+            spec_rec_slots_i64=self.spec_rec_slots_i64,
+        )
+
+
+class MegaKernelGraphController:
+    """Coordinate FULL ACLGraph capture, static buffer staging, replay validation, and fallback."""
+
+    def __init__(
+        self,
+        *,
+        runner: Any,
+        gate: Any,
+        coordinator: Any,
+        pool: Any,
+        layer_entries: list[tuple[Any, Any]],
+        abi: Any,
+        world: int,
+        control_device: Any,
+        control_group: Any,
+        manager_cls: type | None = None,
+        direct_live_ssm: bool = False,
+        fast_full_graph_replay: bool = False,
+        status_check_interval: int = 0,
+    ) -> None:
+        self.runner = runner
+        self.gate = gate
+        self.coordinator = coordinator
+        self.pool = pool
+        self.layer_entries = list(layer_entries)
+        self._layer_backends: dict[int, Any] = {layer.layer_idx: backend for layer, backend in self.layer_entries}
+        self.abi = abi
+        self.world = int(world)
+        self.control_device = torch.device(control_device)
+        self.control_group = control_group
+        self.manager_cls = manager_cls if manager_cls is not None else _default_manager_cls()
+        self.direct_live_ssm = bool(direct_live_ssm)
+        self.fast_full_graph_replay = bool(fast_full_graph_replay)
+        self.status_check_interval = int(status_check_interval)
+        if self.status_check_interval < 0:
+            raise ValueError("status_check_interval must be >= 0")
+
+        self._plans: dict[Any, FullGraphPlan] = {}
+        self._active_capture_plan: contextvars.ContextVar[FullGraphPlan | None] = contextvars.ContextVar(
+            "megakernel_active_full_capture_plan", default=None
+        )
+        self._installed = False
+        self._closed = False
+        self._capture_lock = threading.Lock()
+        self._originals: dict[str, Any] = {}
+        self._wrappers: dict[str, Any] = {}
+
+    def active_capture_plan(self) -> FullGraphPlan | None:
+        return self._active_capture_plan.get()
+
+    def _is_target_manager(self, manager: Any) -> bool:
+        if getattr(manager, "model_runner", None) is not self.runner:
+            return False
+        runner_mgr = getattr(self.runner, "cudagraph_manager", None)
+        return runner_mgr is None or runner_mgr is manager
+
+    def is_desc_eligible(self, desc: Any) -> tuple[bool, int, int, str]:
+        if _cg_mode_name(getattr(desc, "cg_mode", None)) != "FULL":
+            return False, 0, 0, "descriptor is not FULL mode"
+        if getattr(desc, "num_ubatches", 1) not in (None, 1):
+            return False, 0, 0, "microbatching is unsupported"
+        if getattr(desc, "num_active_loras", 0) not in (None, 0):
+            return False, 0, 0, "LoRA graph capture is unsupported"
+        tokens_per_req = getattr(desc, "uniform_token_count", None)
+        padded_rows = getattr(desc, "num_reqs", None)
+        num_tokens = getattr(desc, "num_tokens", None)
+        if (
+            type(tokens_per_req) is not int
+            or tokens_per_req < 1
+            or type(padded_rows) is not int
+            or padded_rows < 1
+            or type(num_tokens) is not int
+            or padded_rows * tokens_per_req != num_tokens
+        ):
+            return False, 0, 0, "descriptor is not a uniform (num_reqs, uniform_token_count) graph"
+        if padded_rows > self.abi.max_rows_per_source or padded_rows * self.world > self.abi.max_total_rows:
+            return False, 0, 0, "descriptor rows exceed reviewed ABI capacity"
+        if _has_kv_transfer_group():
+            return False, 0, 0, "KV transfer connector is unsupported"
+        if tokens_per_req > 1:
+            spec_cfg = getattr(getattr(self.runner, "vllm_config", None), "speculative_config", None)
+            if spec_cfg is not None and getattr(spec_cfg, "enable_adaptive_verification", False):
+                return False, 0, 0, "adaptive verification is unsupported"
+            cache_cfg = getattr(getattr(self.runner, "vllm_config", None), "cache_config", None)
+            if getattr(cache_cfg, "use_replayssm", False):
+                return False, 0, 0, "RecoverSSM speculative verification is unsupported"
+        for layer, backend in self.layer_entries:
+            if (
+                getattr(layer, "layer_kind", None) != "kda"
+                or getattr(layer, "_mlp_is_moe", False) is not True
+                or getattr(layer, "mhc", False) is not True
+                or getattr(layer, "is_mtp_layer", True) is not False
+                or getattr(layer, "is_sequence_parallel", True) is not False
+            ):
+                return False, 0, 0, f"layer {getattr(layer, 'layer_idx', '?')} is unsupported"
+            attn = layer.self_attn
+            if getattr(attn, "pcp_size", None) != 1 or getattr(attn, "projection_tp", None) is not None:
+                return False, 0, 0, "PCP and projection TP are unsupported"
+            if getattr(attn, "use_recoverssm", False):
+                return False, 0, 0, "RecoverSSM is unsupported"
+            if getattr(layer.mlp, "enable_eplb", False):
+                return False, 0, 0, "dynamic EPLB is unsupported"
+            if not hasattr(backend.session, "forward_layer_graph"):
+                return False, 0, 0, "session lacks forward_layer_graph"
+        return True, padded_rows, tokens_per_req, "eligible"
+
+    def _reserve_capture_pools(self, manager: Any) -> None:
+        capture_descs = getattr(manager, "_capture_descs", None)
+        if not isinstance(capture_descs, dict):
+            return
+        max_full_rows = 0
+        max_spec_rows = 0
+        max_tokens_per_req = 1
+        for mode, descs in capture_descs.items():
+            if _cg_mode_name(mode) != "FULL":
+                continue
+            for desc in descs:
+                eligible, padded_rows, tokens_per_req, _ = self.is_desc_eligible(desc)
+                if not eligible:
+                    continue
+                max_full_rows = max(max_full_rows, padded_rows)
+                if tokens_per_req > 1:
+                    max_spec_rows = max(max_spec_rows, padded_rows)
+                    max_tokens_per_req = max(max_tokens_per_req, tokens_per_req)
+        if max_full_rows > 0:
+            for _, backend in self.layer_entries:
+                if hasattr(backend.session, "reserve_state_pools"):
+                    backend.session.reserve_state_pools(max_full_rows)
+        if max_tokens_per_req > 1 and max_spec_rows > 0:
+            for _, backend in self.layer_entries:
+                if hasattr(backend.session, "reserve_spec_rec_pool"):
+                    backend.session.reserve_spec_rec_pool(max_spec_rows, max_tokens_per_req)
+
+    _reserve_spec_pools = _reserve_capture_pools
+
+    def _validate_capture_layers(self, padded_rows: int, tokens_per_req: int) -> None:
+        del padded_rows
+        for layer, backend in self.layer_entries:
+            backend.validate_static_once(layer)
+            cache = getattr(layer.self_attn, "kv_cache", None)
+            if not isinstance(cache, (tuple, list)) or len(cache) != 2:
+                raise UnsupportedDecode("KDA KV state pair is unavailable during graph capture")
+            conv_state, recurrent_state = cache
+            if getattr(layer.self_attn, "_conv_state_dim_first", False):
+                conv_state = conv_state.transpose(-1, -2)
+            heads = int(layer.self_attn.local_num_heads)
+            if (
+                not isinstance(conv_state, torch.Tensor)
+                or not isinstance(recurrent_state, torch.Tensor)
+                or conv_state.dtype != torch.bfloat16
+                or recurrent_state.dtype != torch.float32
+                or conv_state.ndim != 3
+                or int(conv_state.shape[1]) < 3
+                or int(conv_state.shape[2]) != heads * 384
+                or (tokens_per_req > 1 and int(conv_state.shape[1]) < 2 + tokens_per_req)
+                or recurrent_state.ndim != 4
+                or tuple(recurrent_state.shape[1:]) != (heads, 128, 128)
+            ):
+                raise UnsupportedDecode("KDA KV state shape or dtype incompatible with MC2 graph capture")
+
+    def _resolve_layer_slot_groups(self) -> tuple[dict[int, Any], list[Any]]:
+        kv_cache_config = getattr(self.runner, "kv_cache_config", None)
+        groups = getattr(kv_cache_config, "kv_cache_groups", None)
+        prefix_to_group: dict[str, int] = {}
+        if groups is not None:
+            try:
+                for group_id, group in enumerate(groups):
+                    for layer_name in getattr(group, "layer_names", ()) or ():
+                        if isinstance(layer_name, str) and layer_name:
+                            prefix_to_group[layer_name] = group_id
+            except TypeError:
+                pass
+        layer_slot_groups: dict[int, Any] = {}
+        group_keys: list[Any] = []
+        seen_keys: set[Any] = set()
+        for layer, _ in self.layer_entries:
+            prefix = getattr(getattr(layer, "self_attn", None), "prefix", None)
+            if isinstance(prefix, str) and prefix in prefix_to_group:
+                group_key: Any = ("kv_group", prefix_to_group[prefix])
+            else:
+                group_key = ("layer", layer.layer_idx)
+            layer_slot_groups[layer.layer_idx] = group_key
+            if group_key not in seen_keys:
+                seen_keys.add(group_key)
+                group_keys.append(group_key)
+        return layer_slot_groups, group_keys
+
+    def prepare_capture_plan(self, desc: Any, stream: Any) -> FullGraphPlan | None:
+        """Agree across ranks and prepare/pin geometry before FULL ACLGraph warmup & capture."""
+        existing = self._plans.get(desc)
+        if existing is not None:
+            existing.set_inactive_capture_rows()
+            return existing
+
+        eligible, padded_rows, tokens_per_req, reason = self.is_desc_eligible(desc)
+        local_error: Exception | None = None
+        if eligible:
+            try:
+                self._validate_capture_layers(padded_rows, tokens_per_req)
+            except Exception as exc:
+                local_error = exc
+        else:
+            local_error = UnsupportedDecode(reason)
+
+        scratch = self.pool.get_preflight_scratch()
+        accepted = agree_preflight(
+            local_error,
+            eligible,
+            self.control_device,
+            self.control_group,
+            scratch=scratch,
+            unsupported_exc=UnsupportedDecode,
+        )
+        if not accepted:
+            return None
+        if local_error is not None:
+            raise MegaKernelCollectiveError("group accepted an ineligible FULL graph descriptor")
+
+        # Confirm every rank captures identical (padded_rows, tokens_per_req) before entering HCCL work.
+        shape_bounds = torch.tensor(
+            [padded_rows, -padded_rows, tokens_per_req, -tokens_per_req],
+            dtype=torch.int32,
+            device=self.control_device,
+        )
+        dist.all_reduce(shape_bounds, op=dist.ReduceOp.MAX, group=self.control_group)
+        if int(shape_bounds[0].item()) != -int(shape_bounds[1].item()) or int(shape_bounds[2].item()) != -int(
+            shape_bounds[3].item()
+        ):
+            raise MegaKernelCollectiveError("FULL graph capture geometry disagrees across ranks; abort job")
+
+        local_direct = False
+        direct_reject_reason: str | None = None
+        if self.direct_live_ssm and tokens_per_req == 1:
+            local_direct = True
+            for layer, backend in self.layer_entries:
+                if getattr(layer.self_attn, "_conv_state_dim_first", False):
+                    local_direct = False
+                    direct_reject_reason = f"layer={layer.layer_idx} conv_state_dim_first=True"
+                    break
+                kv = getattr(layer.self_attn, "kv_cache", None)
+                if not isinstance(kv, (tuple, list)) or len(kv) != 2:
+                    local_direct = False
+                    direct_reject_reason = f"layer={layer.layer_idx} kv_cache={type(kv).__name__}"
+                    break
+                cs, rs = kv
+                heads = backend.session.heads_per_shard
+                if (
+                    not isinstance(cs, torch.Tensor)
+                    or not isinstance(rs, torch.Tensor)
+                    or cs.dtype != torch.bfloat16
+                    or cs.ndim != 3
+                    or int(cs.shape[1]) != 3
+                    or int(cs.shape[2]) != heads * 384
+                    or not cs.is_contiguous()
+                    or cs.device != self.pool.device
+                    or rs.dtype != torch.float32
+                    or rs.ndim != 4
+                    or tuple(rs.shape[1:]) != (heads, 128, 128)
+                    or not rs.is_contiguous()
+                    or rs.device != self.pool.device
+                ):
+                    local_direct = False
+                    direct_reject_reason = (
+                        f"layer={layer.layer_idx} heads={heads} "
+                        f"cs=({getattr(cs, 'shape', None)}, {getattr(cs, 'stride', lambda: None)()}, "
+                        f"contig={getattr(cs, 'is_contiguous', lambda: None)()}, dtype={getattr(cs, 'dtype', None)}) "
+                        f"rs=({getattr(rs, 'shape', None)}, {getattr(rs, 'stride', lambda: None)()}, "
+                        f"contig={getattr(rs, 'is_contiguous', lambda: None)()}, dtype={getattr(rs, 'dtype', None)})"
+                    )
+                    break
+            if not local_direct and direct_reject_reason is not None:
+                logger.warning("MegaKernel direct_live_ssm rejected: %s", direct_reject_reason)
+        direct_flag = torch.tensor([1 if local_direct else 0], dtype=torch.int32, device=self.control_device)
+        dist.all_reduce(direct_flag, op=dist.ReduceOp.MIN, group=self.control_group)
+        use_direct = bool(direct_flag.item())
+
+        prep_error: Exception | None = None
+        plan: FullGraphPlan | None = None
+        try:
+            stream_ptr = int(stream.npu_stream)
+            bucket_key = (padded_rows, stream_ptr)
+            dev = self.pool.device
+            layer_slot_groups, group_keys = self._resolve_layer_slot_groups()
+            slot_groups: dict[Any, SlotGroupBuffers] = {}
+            for gkey in group_keys:
+                slot_groups[gkey] = SlotGroupBuffers(
+                    conv_slots_i64=torch.zeros(padded_rows, dtype=torch.int64, device=dev),
+                    rec_init_slots_i64=torch.zeros(padded_rows, dtype=torch.int64, device=dev),
+                    conv_offsets_i64=(
+                        torch.zeros(padded_rows, dtype=torch.int64, device=dev) if tokens_per_req > 1 else None
+                    ),
+                    spec_rec_slots_i64=(
+                        torch.zeros((padded_rows, tokens_per_req), dtype=torch.int64, device=dev)
+                        if tokens_per_req > 1
+                        else None
+                    ),
+                    state_indices_i32=(
+                        aligned_empty((padded_rows, 2), torch.int32, dev).fill_(-1) if use_direct else None
+                    ),
+                )
+            seen_rep_groups: set[Any] = set()
+            group_rep_layers: list[tuple[Any, Any]] = []
+            for layer, backend in self.layer_entries:
+                gkey = layer_slot_groups[layer.layer_idx]
+                if gkey not in seen_rep_groups:
+                    seen_rep_groups.add(gkey)
+                    group_rep_layers.append((layer, backend))
+
+            layer_bindings: dict[int, Any] = {}
+            bucket = None
+            for layer, backend in self.layer_entries:
+                gkey = layer_slot_groups[layer.layer_idx]
+                conv_state = layer.self_attn.kv_cache[0]
+                if getattr(layer.self_attn, "_conv_state_dim_first", False):
+                    conv_state = conv_state.transpose(-1, -2)
+                recurrent_state = layer.self_attn.kv_cache[1]
+                if use_direct:
+                    binding = backend.session.ensure_geometry(
+                        padded_rows,
+                        stream,
+                        live_conv_state=conv_state,
+                        live_recurrent_state=recurrent_state,
+                        state_indices=slot_groups[gkey].state_indices_i32,
+                    )
+                else:
+                    binding = backend.session.ensure_geometry(padded_rows, stream)
+                    binding.bucket.get_conv_gather_indices(int(conv_state.shape[1]))
+                bucket = binding.bucket
+                if tokens_per_req > 1:
+                    backend.session.ensure_spec_buffers(binding, tokens_per_req)
+                layer_bindings[layer.layer_idx] = binding
+            assert bucket is not None
+            self.pool.pin_geometry(bucket_key)
+            first_bufs = slot_groups[group_keys[0]]
+            status_slab_view = (
+                _contiguous_status_slab_view(
+                    [getattr(layer_bindings[layer.layer_idx], "status_slab_slice", None) for layer, _ in self.layer_entries],
+                    [getattr(layer_bindings[layer.layer_idx], "status_slab_owner", None) for layer, _ in self.layer_entries],
+                )
+                if tokens_per_req == 1
+                else None
+            )
+            if status_slab_view is not None:
+                status_slab_view.fill_(-(2**31))
+            plan = FullGraphPlan(
+                desc=desc,
+                padded_rows=padded_rows,
+                tokens_per_req=tokens_per_req,
+                padded_tokens=padded_rows * tokens_per_req,
+                stream_ptr=stream_ptr,
+                bucket_key=bucket_key,
+                bucket=bucket,
+                layer_bindings=layer_bindings,
+                conv_slots_i64=first_bufs.conv_slots_i64,
+                rec_init_slots_i64=first_bufs.rec_init_slots_i64,
+                conv_offsets_i64=first_bufs.conv_offsets_i64,
+                spec_rec_slots_i64=first_bufs.spec_rec_slots_i64,
+                layer_slot_groups=layer_slot_groups,
+                slot_groups=slot_groups,
+                status_slab_view=status_slab_view,
+                direct_live_ssm=use_direct,
+                group_rep_layers=group_rep_layers,
+            )
+            # Warmup and capture run on padding rows (-1, -1) so dummy batches never mutate KV cache.
+            plan.set_inactive_capture_rows()
+            logger.info(
+                "MegaKernel prepared FULL graph plan rows=%s direct_live_ssm=%s fast_replay=%s",
+                padded_rows,
+                use_direct,
+                self.fast_full_graph_replay,
+            )
+        except Exception as exc:
+            prep_error = exc
+        agree_or_abort(
+            prep_error,
+            self.control_device,
+            self.control_group,
+            "FULL graph geometry preparation",
+            scratch=self.pool.get_agree_scratch(),
+        )
+        assert plan is not None
+        self._plans[desc] = plan
+        return plan
+
+    @contextmanager
+    def _intercept_capture_factory(self, manager: Any):
+        base_cls = _find_base_capture_cls(type(manager))
+        if base_cls is None:
+            yield False
+            return
+        orig_base_capture = base_cls.capture
+        controller = self
+
+        @functools.wraps(orig_base_capture)
+        def wrapped_base_capture(mgr_self: Any, create_forward_fn: Callable[..., Any], *args: Any, **kwargs: Any):
+            if mgr_self is not manager:
+                return orig_base_capture(mgr_self, create_forward_fn, *args, **kwargs)
+            wrapped_factory = controller._wrap_create_forward_fn(mgr_self, create_forward_fn)
+            return orig_base_capture(mgr_self, wrapped_factory, *args, **kwargs)
+
+        base_cls.capture = wrapped_base_capture
+        try:
+            yield True
+        finally:
+            if getattr(base_cls, "capture", None) is wrapped_base_capture:
+                base_cls.capture = orig_base_capture
+
+    def _wrap_create_forward_fn(
+        self, manager: Any, create_forward_fn: Callable[[Any, bool], Callable[..., Any]]
+    ) -> Callable[[Any, bool], Callable[..., Any]]:
+        controller = self
+
+        def wrapped_factory(desc: Any, warmup: bool) -> Callable[..., Any]:
+            forward_fn = create_forward_fn(desc, warmup)
+            plan: FullGraphPlan | None = None
+            if _cg_mode_name(getattr(desc, "cg_mode", None)) == "FULL":
+                if warmup:
+                    stream_fn = getattr(manager, "_capture_stream", None)
+                    stream = stream_fn(desc) if callable(stream_fn) else _current_stream(controller.pool.device)
+                    plan = controller.prepare_capture_plan(desc, stream)
+                else:
+                    plan = controller._plans.get(desc)
+                    if plan is not None:
+                        plan.set_inactive_capture_rows()
+
+            def wrapped_forward_fn(*fn_args: Any, **fn_kwargs: Any) -> Any:
+                active_plan = plan if _cg_mode_name(getattr(desc, "cg_mode", None)) == "FULL" else None
+                token = controller._active_capture_plan.set(active_plan)
+                try:
+                    return forward_fn(*fn_args, **fn_kwargs)
+                finally:
+                    controller._active_capture_plan.reset(token)
+
+            return wrapped_forward_fn
+
+        return wrapped_factory
+
+    def _preflight_replay(self, plan: FullGraphPlan) -> tuple[bool, Any, list[tuple[Any, Any]], Exception | None]:
+        fast_path = bool(self.fast_full_graph_replay and plan.direct_live_ssm and plan.verified_once)
+        local_error: Exception | None = None
+        per_layer_decoded: list[tuple[Any, Any]] = []
+        scheduler_pure = bool(self.gate.is_pure_decode())
+        try:
+            if not scheduler_pure:
+                raise UnsupportedDecode(f"scheduler did not verify FULL replay step: {self.gate.current_step_reason()}")
+            if self.gate.execution_mode() != "full_graph":
+                raise UnsupportedDecode(f"unexpected execution mode during FULL replay: {self.gate.execution_mode()}")
+            actual_rows = int(self.gate.current_step_actual_rows())
+            physical_rows = int(self.gate.current_step_rows())
+            tokens_per_req = int(self.gate.current_step_tokens_per_req())
+            if physical_rows != plan.padded_rows or tokens_per_req != plan.tokens_per_req:
+                raise UnsupportedDecode("step geometry differs from captured FULL graph plan")
+            if not 1 <= actual_rows <= plan.padded_rows:
+                raise UnsupportedDecode("invalid active rows for captured FULL graph plan")
+            if _has_kv_transfer_group():
+                raise UnsupportedDecode("MC2 adapter does not support a KV transfer connector")
+            attn_metadata = getattr(getattr(self.runner, "model_state", None), "attn_metadata", None)
+            if not isinstance(attn_metadata, dict):
+                raise UnsupportedDecode("missing runtime attention metadata for FULL graph replay")
+            step_ctx = SimpleNamespace(attn_metadata=attn_metadata)
+            step_cache = self.gate.current_step_cache()
+            target_layers = plan.group_rep_layers if (fast_path and plan.group_rep_layers) else self.layer_entries
+            group_refs: dict[Any, Any] = {}
+            # Pass a list so prepare_decode_inputs defers host validation (avoiding .cpu() sync on fast path).
+            pending_host_checks: list[dict[str, Any]] | None = [] if tokens_per_req == 1 else None
+            for layer, backend in target_layers:
+                decoded = prepare_decode_inputs(
+                    layer,
+                    step_ctx,
+                    None,
+                    None,
+                    None,
+                    None,
+                    execution_mode="full_graph",
+                    scheduler_pure_decode=True,
+                    step_cache=step_cache,
+                    compact_strided_conv=True,
+                    expected_physical_rows=plan.padded_rows,
+                    expected_actual_rows=actual_rows,
+                    expected_tokens_per_req=plan.tokens_per_req,
+                    device=self.pool.device,
+                    pending_host_checks=pending_host_checks,
+                )
+                if fast_path:
+                    if decoded.conv_writeback is not None or not decoded.conv_state.is_contiguous() or not decoded.recurrent_state.is_contiguous():
+                        raise UnsupportedDecode("live SSM cache layout changed during fast FULL graph replay")
+                    per_layer_decoded.append((layer, decoded))
+                    continue
+                backend.validate_static_once(layer)
+                if tokens_per_req > 1 and int(decoded.conv_state.shape[1]) < 2 + tokens_per_req:
+                    raise UnsupportedDecode("conv_state width is insufficient for MTP WriteBackStateSpec")
+                group_key = plan.layer_slot_groups.get(layer.layer_idx, ("layer", layer.layer_idx))
+                ref = group_refs.get(group_key)
+                if ref is None:
+                    group_refs[group_key] = decoded
+                else:
+                    slot_pairs = [
+                        (decoded.conv_slots_i64, ref.conv_slots_i64),
+                        (decoded.recurrent_slots_i64, ref.recurrent_slots_i64),
+                    ]
+                    if tokens_per_req > 1:
+                        slot_pairs.extend(
+                            [
+                                (decoded.conv_offsets_i64, ref.conv_offsets_i64),
+                                (decoded.spec_rec_slots_i64, ref.spec_rec_slots_i64),
+                            ]
+                        )
+                    for cur_t, ref_t in slot_pairs:
+                        if cur_t is not ref_t:
+                            if (
+                                cur_t is None
+                                or ref_t is None
+                                or not torch.equal(
+                                    cur_t if cur_t.dtype == ref_t.dtype else cur_t.to(ref_t.dtype),
+                                    ref_t,
+                                )
+                            ):
+                                raise UnsupportedDecode(
+                                    "target layers in the same KV cache group have differing KDA slot mappings during FULL graph replay"
+                                )
+                per_layer_decoded.append((layer, decoded))
+            if not fast_path and pending_host_checks:
+                validate_batched_non_spec_host_checks(pending_host_checks)
+        except Exception as exc:
+            local_error = exc
+
+        if fast_path:
+            if local_error is not None or not per_layer_decoded:
+                return False, None, [], local_error
+            return True, per_layer_decoded[0][1], per_layer_decoded, None
+
+        accepted = coordinate_layer_preflight(
+            local_error,
+            bool(scheduler_pure and local_error is None),
+            self.control_device,
+            self.control_group,
+            scratch=self.pool.get_preflight_scratch(),
+        )
+        if not accepted:
+            return False, None, [], local_error
+        if local_error is not None or not per_layer_decoded:
+            raise MegaKernelCollectiveError("coordinator accepted an unsupported FULL graph replay step; abort job")
+        return True, per_layer_decoded[0][1], per_layer_decoded, None
+
+    def _stage_replay_buffers(self, plan: FullGraphPlan, per_layer_decoded: list[tuple[Any, Any]] | Any) -> None:
+        if isinstance(per_layer_decoded, list):
+            first_decoded = per_layer_decoded[0][1]
+            decoded_entries = per_layer_decoded
+        else:
+            first_decoded = per_layer_decoded
+            decoded_entries = [(layer, first_decoded) for layer, _ in self.layer_entries]
+        actual_rows = first_decoded.actual_rows or first_decoded.rows
+        need_status_check = (
+            (not plan.verified_once)
+            or (not self.fast_full_graph_replay)
+            or (self.status_check_interval > 0 and (plan.replay_count + 1) % self.status_check_interval == 0)
+        )
+        if plan.direct_live_ssm:
+            if need_status_check and plan.tokens_per_req == 1 and plan.status_slab_view is not None:
+                plan.status_slab_view.fill_(-(2**31))
+            staged_groups: set[Any] = set()
+            for layer, decoded in decoded_entries:
+                group_key = plan.layer_slot_groups.get(layer.layer_idx, ("layer", layer.layer_idx))
+                if group_key in staged_groups:
+                    continue
+                staged_groups.add(group_key)
+                slot_bufs = plan.slot_buffers_for(layer.layer_idx)
+                assert slot_bufs.state_indices_i32 is not None
+                pair_i32 = torch.stack(
+                    (decoded.conv_slots_i64[:actual_rows], decoded.recurrent_slots_i64[:actual_rows]),
+                    dim=1,
+                ).to(dtype=torch.int32)
+                slot_bufs.state_indices_i32[:actual_rows].copy_(pair_i32)
+                if actual_rows < plan.padded_rows:
+                    slot_bufs.state_indices_i32[actual_rows:].fill_(-1)
+            plan.last_active_rows = actual_rows
+            return
+        plan.bucket.set_active_rows(actual_rows)
+        if plan.tokens_per_req == 1 and plan.status_slab_view is not None:
+            plan.status_slab_view.fill_(-(2**31))
+        staged_groups = set()
+        for layer, decoded in decoded_entries:
+            group_key = plan.layer_slot_groups.get(layer.layer_idx, ("layer", layer.layer_idx))
+            if group_key in staged_groups:
+                continue
+            staged_groups.add(group_key)
+            slot_bufs = plan.slot_buffers_for(layer.layer_idx)
+            slot_bufs.conv_slots_i64[:actual_rows].copy_(decoded.conv_slots_i64[:actual_rows])
+            slot_bufs.rec_init_slots_i64[:actual_rows].copy_(decoded.recurrent_slots_i64[:actual_rows])
+            if actual_rows < plan.padded_rows:
+                slot_bufs.conv_slots_i64[actual_rows:].zero_()
+                slot_bufs.rec_init_slots_i64[actual_rows:].zero_()
+            if plan.tokens_per_req > 1:
+                assert slot_bufs.conv_offsets_i64 is not None and slot_bufs.spec_rec_slots_i64 is not None
+                assert decoded.conv_offsets_i64 is not None and decoded.spec_rec_slots_i64 is not None
+                slot_bufs.conv_offsets_i64[:actual_rows].copy_(decoded.conv_offsets_i64[:actual_rows])
+                slot_bufs.spec_rec_slots_i64[:actual_rows].copy_(decoded.spec_rec_slots_i64[:actual_rows])
+                if actual_rows < plan.padded_rows:
+                    slot_bufs.conv_offsets_i64[actual_rows:].zero_()
+                    slot_bufs.spec_rec_slots_i64[actual_rows:].zero_()
+
+    def _commit_replay(self, plan: FullGraphPlan, per_layer_decoded: list[tuple[Any, Any]]) -> None:
+        plan.replay_count += 1
+        if plan.direct_live_ssm:
+            need_status_check = (
+                (not plan.verified_once)
+                or (not self.fast_full_graph_replay)
+                or (self.status_check_interval > 0 and plan.replay_count % self.status_check_interval == 0)
+            )
+            if need_status_check:
+                scratch = self.pool.get_agree_scratch()
+                local_bad = 0
+                if plan.tokens_per_req == 1 and plan.status_slab_view is not None:
+                    local_bad = int(bool(torch.any(plan.status_slab_view != 0).item()))
+                else:
+                    checks = []
+                    for layer, _ in self.layer_entries:
+                        binding = plan.layer_bindings[layer.layer_idx]
+                        for status_tensor in binding.status_buffers.values():
+                            checks.append(torch.any(status_tensor != 0))
+                    local_bad = int(bool(torch.any(torch.stack(checks)).item())) if checks else 0
+                flag = scratch if scratch is not None else torch.empty(1, dtype=torch.int32, device=self.control_device)
+                flag[0] = local_bad
+                dist.all_reduce(flag, op=torch.distributed.ReduceOp.MAX, group=self.control_group)
+                if bool(flag.item()):
+                    self.pool._mark_sessions_failed()
+                    raise MegaKernelCollectiveError(
+                        "MC2 FULL graph status check failed on at least one rank; abort job"
+                    )
+                if not plan.verified_once:
+                    plan.verified_once = True
+                    logger.info(
+                        "MegaKernel FULL graph replay step-1 status check PASSED (direct_live_ssm=True, fast_replay=%s)",
+                        self.fast_full_graph_replay,
+                    )
+            for layer, _ in self.layer_entries:
+                stats = getattr(layer, "_megakernel_stats", None)
+                if isinstance(stats, dict):
+                    stats["hits"] = stats.get("hits", 0) + 1
+                    if stats["hits"] == 1:
+                        logger.info("MegaKernel layer %s first successful FULL graph replay", layer.layer_idx)
+            return
+        first_decoded = per_layer_decoded[0][1]
+        actual_rows = first_decoded.actual_rows or first_decoded.rows
+        entries: list[_PendingCommit] = []
+        for layer, decoded in per_layer_decoded:
+            backend = self._layer_backends[layer.layer_idx]
+            binding = plan.layer_bindings[layer.layer_idx]
+            slot_bufs = plan.slot_buffers_for(layer.layer_idx)
+            if plan.tokens_per_req > 1:
+                assert binding.spec_buffers is not None and slot_bufs.spec_rec_slots_i64 is not None
+                spec_buf = binding.spec_buffers[plan.tokens_per_req]
+                entries.append(
+                    _PendingCommit(
+                        session=backend.session,
+                        prov_conv=spec_buf.prov_conv_spec,
+                        prov_rec=binding.prov_rec,
+                        dst_conv=decoded.conv_state,
+                        dst_rec=decoded.recurrent_state,
+                        conv_slots=slot_bufs.conv_slots_i64,
+                        rec_slots=slot_bufs.rec_init_slots_i64,
+                        conv_writeback=decoded.conv_writeback,
+                        status_buffers=spec_buf.all_status_buffers,
+                        active_rows=actual_rows,
+                        spec_rec_snapshots=(*spec_buf.prov_rec_snaps, binding.prov_rec),
+                        spec_rec_slots=slot_bufs.spec_rec_slots_i64,
+                    )
+                )
+            else:
+                entries.append(
+                    _PendingCommit(
+                        session=backend.session,
+                        prov_conv=binding.prov_conv,
+                        prov_rec=binding.prov_rec,
+                        dst_conv=decoded.conv_state,
+                        dst_rec=decoded.recurrent_state,
+                        conv_slots=slot_bufs.conv_slots_i64,
+                        rec_slots=slot_bufs.rec_init_slots_i64,
+                        conv_writeback=decoded.conv_writeback,
+                        status_buffers=tuple(binding.status_buffers.values()),
+                        active_rows=actual_rows,
+                        status_slab_slice=getattr(binding, "status_slab_slice", None),
+                        status_slab_owner=getattr(binding, "status_slab_owner", None),
+                    )
+                )
+        self.pool.finalize_entries(
+            entries,
+            self.control_device,
+            self.control_group,
+            status_slab_view=plan.status_slab_view if plan.tokens_per_req == 1 else None,
+        )
+        for layer, _ in per_layer_decoded:
+            stats = getattr(layer, "_megakernel_stats", None)
+            if isinstance(stats, dict):
+                stats["hits"] = stats.get("hits", 0) + 1
+                if stats["hits"] == 1:
+                    logger.info("MegaKernel layer %s first successful FULL graph replay", layer.layer_idx)
+
+    def _resolve_eager_fallback_embeds(self, model_state: Any, num_tokens: int) -> tuple[torch.Tensor | None, bool]:
+        if not (getattr(self.runner, "uses_inputs_embeds", False) and getattr(self.runner, "is_first_pp_rank", True)):
+            return None, False
+        embeds_buf = (
+            getattr(getattr(model_state, "encoder_runner", None), "inputs_embeds", None)
+            if getattr(model_state, "supports_mm_inputs", False)
+            else None
+        )
+        if embeds_buf is None:
+            embeds_buf = getattr(model_state, "inputs_embeds", None)
+        if embeds_buf is None:
+            return None, False
+        inputs_embeds = embeds_buf[:num_tokens]
+        try:
+            from vllm.model_executor.models.interfaces import requires_raw_input_tokens
+
+            drop_input_ids = not requires_raw_input_tokens(self.runner.model)
+        except ImportError:
+            drop_input_ids = not getattr(self.runner.model, "requires_raw_input_tokens", False)
+        return inputs_embeds, drop_input_ids
+
+    def _run_eager_fallback(
+        self, manager: Any, desc: Any, *, local_reason: Exception | None = None
+    ) -> Any:
+        step_reason = self.gate.current_step_reason()
+        self.gate.force_step_fallback("full_graph_eager_fallback")
+        for layer, _ in self.layer_entries:
+            stats = getattr(layer, "_megakernel_stats", None)
+            if isinstance(stats, dict):
+                stats["group_fallback"] = stats.get("group_fallback", 0) + 1
+                if stats["group_fallback"] == 1:
+                    logger.warning(
+                        "MegaKernel FULL graph fell back to eager path at layer %s "
+                        "(step_reason=%s, local_error=%s)",
+                        layer.layer_idx,
+                        step_reason,
+                        local_reason,
+                    )
+
+        num_tokens = int(desc.num_tokens)
+        num_reqs = getattr(desc, "num_reqs", None) or min(num_tokens, getattr(self.runner, "max_num_reqs", num_tokens))
+        model_state = self.runner.model_state
+        attn_metadata = getattr(model_state, "attn_metadata", None)
+        device_metadata = getattr(model_state, "device_metadata", None)
+        input_batch = self.gate.current_step_batch()
+        inputs_embeds, drop_input_ids = self._resolve_eager_fallback_embeds(model_state, num_tokens)
+
+        if input_batch is not None:
+            model_inputs = {
+                "input_ids": None if (inputs_embeds is not None and drop_input_ids) else input_batch.input_ids,
+                "positions": input_batch.positions,
+                "intermediate_tensors": None,
+                "inputs_embeds": inputs_embeds,
+                **model_state.prepare_inputs(input_batch, self.runner.req_states),
+            }
+        else:
+            input_buffers = self.runner.input_buffers
+            model_inputs = {
+                "input_ids": (
+                    None if (inputs_embeds is not None and drop_input_ids) else input_buffers.input_ids[:num_tokens]
+                ),
+                "positions": input_buffers.positions[:num_tokens],
+                "intermediate_tensors": None,
+                **model_state.prepare_dummy_inputs(num_reqs, num_tokens),
+            }
+            if inputs_embeds is not None:
+                model_inputs["inputs_embeds"] = inputs_embeds
+
+        with ExitStack() as stack:
+            try:
+                from vllm.config import set_current_vllm_config
+                from vllm.config.compilation import CUDAGraphMode
+                from vllm.forward_context import set_forward_context
+
+                try:
+                    from vllm.forward_context import BatchDescriptor
+
+                    batch_descriptor = BatchDescriptor(
+                        num_tokens=num_tokens,
+                        num_active_loras=int(getattr(desc, "num_active_loras", 0) or 0),
+                    )
+                except ImportError:
+                    batch_descriptor = None
+
+                dp_size = max(1, int(getattr(self.runner, "dp_size", 1)))
+                stack.enter_context(set_current_vllm_config(self.runner.vllm_config))
+                stack.enter_context(
+                    set_forward_context(
+                        attn_metadata,
+                        self.runner.vllm_config,
+                        num_tokens=num_tokens,
+                        cudagraph_runtime_mode=CUDAGraphMode.NONE,
+                        num_tokens_across_dp=torch.full([dp_size], num_tokens),
+                        batch_descriptor=batch_descriptor,
+                        slot_mapping=None,
+                        is_padding=getattr(input_batch, "is_padding", None),
+                    )
+                )
+            except ImportError:
+                pass
+
+            prepare_engram = getattr(model_state, "prepare_engram", None)
+            if callable(prepare_engram):
+                prepare_engram()
+            if device_metadata is not None and callable(getattr(device_metadata, "begin_forward", None)):
+                device_metadata.begin_forward()
+            try:
+                model_output = self.runner.model(**model_inputs)
+            finally:
+                if device_metadata is not None and callable(getattr(device_metadata, "finish", None)):
+                    device_metadata.finish()
+
+        if getattr(manager, "use_aux_hidden_state_outputs", False) and isinstance(model_output, tuple):
+            return model_output[0][:num_tokens], [x[:num_tokens] for x in model_output[1]]
+        if isinstance(model_output, torch.Tensor):
+            return model_output[:num_tokens]
+        return model_output
+
+    def install(self) -> None:
+        if self._installed:
+            raise RuntimeError("MegaKernelGraphController is already installed")
+        cls = self.manager_cls
+        orig_capture = getattr(cls, "capture", None)
+        orig_run = getattr(cls, "run_fullgraph", None)
+        orig_release = getattr(cls, "release_graphs", None)
+        if not callable(orig_capture) or not callable(orig_run):
+            raise RuntimeError("graph manager lacks capture / run_fullgraph methods")
+        controller = self
+
+        capture_params = list(inspect.signature(orig_capture).parameters)
+        direct_factory_capture = len(capture_params) >= 2 and capture_params[1] == "create_forward_fn"
+
+        @functools.wraps(orig_capture)
+        def wrapped_capture(mgr_self: Any, *args: Any, **kwargs: Any):
+            if not controller._is_target_manager(mgr_self):
+                return orig_capture(mgr_self, *args, **kwargs)
+            if not controller._capture_lock.acquire(blocking=False):
+                raise RuntimeError("concurrent FULL graph capture is unsupported; abort job")
+            try:
+                controller._reserve_capture_pools(mgr_self)
+                if direct_factory_capture:
+                    create_forward_fn = kwargs.pop("create_forward_fn", None)
+                    if create_forward_fn is None:
+                        create_forward_fn, *rest_args = args
+                        args = tuple(rest_args)
+                    wrapped_factory = controller._wrap_create_forward_fn(mgr_self, create_forward_fn)
+                    return orig_capture(mgr_self, wrapped_factory, *args, **kwargs)
+                with controller._intercept_capture_factory(mgr_self):
+                    return orig_capture(mgr_self, *args, **kwargs)
+            except BaseException:
+                # Discard any plan whose capture did not complete cleanly and unpin orphaned buckets.
+                graphs = getattr(mgr_self, "graphs", None)
+                if isinstance(graphs, dict):
+                    for desc in list(controller._plans):
+                        if desc not in graphs:
+                            removed = controller._plans.pop(desc, None)
+                            if (
+                                removed is not None
+                                and hasattr(controller.pool, "unpin_geometry")
+                                and not any(p.bucket_key == removed.bucket_key for p in controller._plans.values())
+                            ):
+                                controller.pool.unpin_geometry(removed.bucket_key)
+                raise
+            finally:
+                controller._capture_lock.release()
+
+        @functools.wraps(orig_run)
+        def wrapped_run_fullgraph(mgr_self: Any, desc: Any, *args: Any, **kwargs: Any):
+            if not controller._is_target_manager(mgr_self):
+                return orig_run(mgr_self, desc, *args, **kwargs)
+            plan = controller._plans.get(desc)
+            if plan is None:
+                return orig_run(mgr_self, desc, *args, **kwargs)
+            accepted, first_decoded, per_layer_decoded, local_reason = controller._preflight_replay(plan)
+            if not accepted:
+                return controller._run_eager_fallback(mgr_self, desc, local_reason=local_reason)
+            assert first_decoded is not None
+            controller._stage_replay_buffers(plan, per_layer_decoded)
+            ret = orig_run(mgr_self, desc, *args, **kwargs)
+            controller._commit_replay(plan, per_layer_decoded)
+            return ret
+
+        self._originals = {"capture": orig_capture, "run_fullgraph": orig_run}
+        self._wrappers = {"capture": wrapped_capture, "run_fullgraph": wrapped_run_fullgraph}
+        if callable(orig_release):
+
+            @functools.wraps(orig_release)
+            def wrapped_release(mgr_self: Any, *args: Any, **kwargs: Any):
+                if controller._is_target_manager(mgr_self):
+                    controller.release_plans()
+                return orig_release(mgr_self, *args, **kwargs)
+
+            self._originals["release_graphs"] = orig_release
+            self._wrappers["release_graphs"] = wrapped_release
+
+        for name, wrapper in self._wrappers.items():
+            setattr(cls, name, wrapper)
+        self._installed = True
+
+    def release_plans(self) -> None:
+        self._plans.clear()
+        if hasattr(self.pool, "unpin_all_geometries"):
+            self.pool.unpin_all_geometries()
+
+    def uninstall(self) -> None:
+        if not self._installed:
+            return
+        for name, wrapper in self._wrappers.items():
+            if getattr(self.manager_cls, name, None) is wrapper:
+                setattr(self.manager_cls, name, self._originals[name])
+        self._originals.clear()
+        self._wrappers.clear()
+        self._installed = False
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self.release_plans()
+        self.uninstall()

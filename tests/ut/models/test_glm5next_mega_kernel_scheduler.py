@@ -215,6 +215,133 @@ class SchedulerTests(unittest.TestCase):
         finally:
             gate.uninstall()
 
+    def test_graph_modes_padding_and_piecewise_slicing(self):
+        self.runner.vllm_config = NS(
+            model_config=NS(enforce_eager=False, speculative_config=None),
+            compilation_config=NS(cudagraph_mode=NS(name="FULL_AND_PIECEWISE")),
+            speculative_config=None,
+            cache_config=NS(use_replayssm=False),
+        )
+        # FULL mode with padded batch (2 active -> 4 physical rows)
+        self.desc = NS(cg_mode=NS(name="FULL"), num_reqs=4, uniform_token_count=1, num_ubatches=1, num_active_loras=0)
+        self.batch.num_tokens_after_padding = 4
+        self.batch.num_reqs_after_padding = 4
+        full_info = module._classify_step(self.runner, self.sched, self.req, self.desc, self.batch)
+        self.assertEqual(full_info.execution_mode, "full_graph")
+        self.assertEqual(full_info.actual_rows, 2)
+        self.assertEqual(full_info.physical_rows, 4)
+        self.assertEqual(full_info.tokens_per_req, 1)
+
+        # PIECEWISE multiple within max_rows_per_source keeps physical_rows=4
+        self.desc = NS(cg_mode=NS(name="PIECEWISE"), num_ubatches=1, num_active_loras=0)
+        pw_pad = module._classify_step(
+            self.runner, self.sched, self.req, self.desc, self.batch, max_rows_per_source=8
+        )
+        self.assertEqual(pw_pad.execution_mode, "piecewise_graph")
+        self.assertEqual(pw_pad.physical_rows, 4)
+        self.assertNotEqual(pw_pad.logical_step_id, full_info.logical_step_id)
+
+        # PIECEWISE exceeding max_rows_per_source slices back to actual_rows=2
+        pw_sliced = module._classify_step(
+            self.runner, self.sched, self.req, self.desc, self.batch, max_rows_per_source=3
+        )
+        self.assertEqual(pw_sliced.physical_rows, 2)
+
+        # PIECEWISE non-multiple padded_tokens with tokens_per_req=1 is divisible (5 % 1 == 0)
+        self.batch.num_tokens_after_padding = 5
+        pw_pad5 = module._classify_step(
+            self.runner, self.sched, self.req, self.desc, self.batch, max_rows_per_source=8
+        )
+        self.assertEqual(pw_pad5.physical_rows, 5)
+
+        # PIECEWISE uniform MTP with non-multiple padded_tokens (5 % 3 != 0) slices back to actual_rows=1
+        mtp_ids = ["r0"]
+        mtp_req = NS(
+            req_ids=mtp_ids,
+            num_scheduled_tokens=np.array([3]),
+            is_prefilling_np=np.zeros(1, dtype=bool),
+            prefill_runs_as_decode_np=None,
+            prefill_len_np=np.array([5]),
+            num_computed_prefill_tokens_np=np.array([5]),
+        )
+        mtp_batch = NS(
+            req_ids=mtp_ids,
+            is_dummy=False,
+            num_reqs=1,
+            num_tokens=3,
+            num_tokens_after_padding=5,
+            num_draft_tokens=2,
+            num_computed_tokens_np=np.array([9]),
+        )
+        mtp_sched = NS(
+            num_scheduled_tokens={"r0": 3},
+            scheduled_spec_decode_tokens={"r0": [11, 12]},
+        )
+        mtp_runner = NS(
+            pcp_manager=None,
+            vllm_config=NS(
+                model_config=NS(enforce_eager=False),
+                compilation_config=NS(cudagraph_mode=NS(name="FULL_AND_PIECEWISE")),
+                speculative_config=NS(num_speculative_tokens=3, enable_adaptive_verification=False),
+                cache_config=NS(use_replayssm=False),
+            ),
+        )
+        pw_non_mult = module._classify_step(
+            mtp_runner, mtp_sched, mtp_req, self.desc, mtp_batch, max_rows_per_source=8
+        )
+        self.assertEqual(pw_non_mult.execution_mode, "piecewise_graph")
+        self.assertEqual(pw_non_mult.physical_rows, 1)
+        self.assertEqual(pw_non_mult.tokens_per_req, 3)
+
+        # FULL rejects prefill_runs_as_decode
+        self.desc = NS(cg_mode=NS(name="FULL"), num_reqs=4, uniform_token_count=1)
+        self.batch.num_tokens_after_padding = 4
+        self.req.prefill_runs_as_decode_np = np.array([False, True])
+        with self.assertRaises(module.EvidenceUnavailable):
+            self.classify()
+
+    def test_uniform_mtp_verify_and_invalid_spec_rejections(self):
+        self.runner.vllm_config = NS(
+            model_config=NS(enforce_eager=False),
+            compilation_config=NS(cudagraph_mode=NS(name="FULL_DECODE_ONLY")),
+            speculative_config=NS(num_speculative_tokens=3, enable_adaptive_verification=False),
+            cache_config=NS(use_replayssm=False),
+        )
+        # 2 reqs x (1 + 2 draft = 3 tokens) = 6 actual tokens, FULL padded to 4 reqs x 3 = 12 tokens
+        self.req.num_scheduled_tokens = np.array([3, 3])
+        self.sched.num_scheduled_tokens = dict.fromkeys(self.ids, 3)
+        self.sched.scheduled_spec_decode_tokens = {"request-a": [11, 12], "request-b": [21, 22]}
+        self.batch.num_tokens = 6
+        self.batch.num_tokens_after_padding = 12
+        self.batch.num_reqs_after_padding = 4
+        self.batch.num_draft_tokens = 4
+        self.desc = NS(cg_mode=NS(name="FULL"), num_reqs=4, uniform_token_count=3)
+
+        info = module._classify_step(self.runner, self.sched, self.req, self.desc, self.batch)
+        self.assertEqual(info.execution_mode, "full_graph")
+        self.assertEqual(info.actual_rows, 2)
+        self.assertEqual(info.physical_rows, 4)
+        self.assertEqual(info.tokens_per_req, 3)
+
+        # Non-uniform drafts rejected
+        self.sched.scheduled_spec_decode_tokens["request-b"] = [21]
+        self.batch.num_draft_tokens = 3
+        with self.assertRaises(module.EvidenceUnavailable):
+            self.classify()
+
+        # Adaptive verification rejected
+        self.sched.scheduled_spec_decode_tokens["request-b"] = [21, 22]
+        self.batch.num_draft_tokens = 4
+        self.runner.vllm_config.speculative_config.enable_adaptive_verification = True
+        with self.assertRaises(module.EvidenceUnavailable):
+            self.classify()
+
+        # RecoverSSM rejected on MTP verify
+        self.runner.vllm_config.speculative_config.enable_adaptive_verification = False
+        self.runner.vllm_config.cache_config.use_replayssm = True
+        with self.assertRaises(module.EvidenceUnavailable):
+            self.classify()
+
 
 if __name__ == "__main__":
     unittest.main()

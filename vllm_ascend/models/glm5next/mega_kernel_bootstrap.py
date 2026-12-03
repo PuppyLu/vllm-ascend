@@ -233,6 +233,7 @@ def bootstrap(runner: Any, config_path: str):
         max_cached_geometries = _opt_pos_int(cfg, "max_cached_geometries", 8)
         direct_live_ssm = _opt_bool(cfg, "direct_live_ssm", False)
         fast_full_graph_replay = _opt_bool(cfg, "fast_full_graph_replay", False)
+        skip_steady_state_step_agreement = _opt_bool(cfg, "skip_steady_state_step_agreement", fast_full_graph_replay)
         status_check_interval = cfg.get("status_check_interval", 0)
         if type(status_check_interval) is not int or status_check_interval < 0:
             raise ValueError("status_check_interval must be a non-negative integer")
@@ -561,6 +562,8 @@ def bootstrap(runner: Any, config_path: str):
             status_check_interval=status_check_interval,
         )
         controller.install()
+        if skip_steady_state_step_agreement:
+            _gate.set_steady_state_predicate(controller.is_verified_fast_replay)
 
     for layer, adapter in adapters:
         adapter.install(layer, use_custom_op=use_custom_op, graph_controller=controller)

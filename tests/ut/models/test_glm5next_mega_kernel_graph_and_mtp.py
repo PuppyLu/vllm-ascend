@@ -641,10 +641,22 @@ def _build_controller_harness(
         x_marker = tok[:, :384].to(torch.bfloat16)
         c_buf = in_list[idx_conv]
         r_buf = in_list[idx_rec]
-        c_buf[:, 0, :].copy_(c_buf[:, 1, :])
-        c_buf[:, 1, :].copy_(c_buf[:, 2, :])
-        c_buf[:, 2, :].copy_(x_marker)
-        r_buf.add_(tok[:, 0].to(torch.float32).view(-1, 1, 1, 1) + float(layer_idx + 1))
+        if c_buf.shape[0] == tok.shape[0]:
+            c_buf[:, 0, :].copy_(c_buf[:, 1, :])
+            c_buf[:, 1, :].copy_(c_buf[:, 2, :])
+            c_buf[:, 2, :].copy_(x_marker)
+            r_buf.add_(tok[:, 0].to(torch.float32).view(-1, 1, 1, 1) + float(layer_idx + 1))
+        else:
+            si = in_list[idx_state_indices]
+            for r in range(si.shape[0]):
+                c_slot = int(si[r, 0].item())
+                r_slot = int(si[r, 1].item())
+                if c_slot >= 0:
+                    c_buf[c_slot, 0, :].copy_(c_buf[c_slot, 1, :])
+                    c_buf[c_slot, 1, :].copy_(c_buf[c_slot, 2, :])
+                    c_buf[c_slot, 2, :].copy_(x_marker[r])
+                if r_slot >= 0:
+                    r_buf[r_slot].add_(float(tok[r, 0].item()) + float(layer_idx + 1))
         out_list[37].copy_(tok + 2.0)
         out_list[15].copy_((in_list[idx_res] + 0.5).reshape(out_list[15].shape))
         out_list[17][:, :4].fill_(0.5)
@@ -1874,6 +1886,554 @@ def test_full_graph_batched_preflight_single_d2h_and_slab_reset() -> None:
             accepted_bad, _, _, err_bad = h.controller._preflight_replay(plan_t1)
             assert accepted_bad is False
             assert "duplicate" in str(err_bad)
+        finally:
+            h.controller.close()
+            for sess in h.sessions:
+                sess.close()
+
+
+def test_full_graph_zero_copy_consecutive_layers_and_mla_boundary() -> None:
+    """Verify zero-copy ping-pong direct-link across consecutive MK layers and MLA boundary materialization."""
+    abi_mod = MODS["mega_kernel_abi"]
+    adapter_mod = MODS["mega_kernel_adapter"]
+    graph_mod = MODS["mega_kernel_graph"]
+    session_mod = MODS["mega_kernel_torch_session"]
+
+    npu_env = _FakeNpuEnv(_RecordingStream(0xA100), _RecordingStream(0xB200))
+    # 6-layer topology: L0(MK) -> L1(MK) -> L2(MK) -> L3(MLA) -> L4(MK) -> L5(MK, final)
+    num_layers = 6
+    mk_indices = (0, 1, 2, 4, 5)
+    layers_by_idx: dict[int, Any] = {}
+    conv_states: dict[int, torch.Tensor] = {}
+    rec_states: dict[int, torch.Tensor] = {}
+    for idx in mk_indices:
+        cs = torch.zeros((16, 3, 384), dtype=torch.bfloat16)
+        rs = torch.zeros((16, 1, 128, 128), dtype=torch.float32)
+        conv_states[idx] = cs
+        rec_states[idx] = rs
+        layers_by_idx[idx] = _FakeKdaTargetLayer(idx, num_layers, cs, rs)
+    mla_layer = _FakeMlaLayer(3)
+    layers_by_idx[3] = mla_layer
+
+    class _SixLayerModel(nn.Module):
+        def __init__(self, ordered_layers: list[Any]) -> None:
+            super().__init__()
+            self.layers = nn.ModuleList(ordered_layers)
+            self.aux_hidden_state_layers: list[int] = []
+
+        def forward(
+            self,
+            input_ids: torch.Tensor | None = None,
+            positions: torch.Tensor | None = None,
+            hidden_states: torch.Tensor | None = None,
+            model_state: Any = None,
+        ) -> torch.Tensor:
+            del input_ids, model_state
+            assert positions is not None and hidden_states is not None
+            h, res, post, comb = hidden_states, None, None, None
+            for layer in self.layers:
+                h, res, post, comb = layer(positions, h, res, post, comb)
+            return h
+
+    model = _SixLayerModel([layers_by_idx[i] for i in range(num_layers)])
+    abi = abi_mod.ReviewedAbi("a" * 64, abi_mod.NATIVE_SHARED_PROTOCOL, 64, 64, True, True, 50)
+    static_weights = {
+        name: torch.zeros(4, dtype=torch.float32)
+        for name in abi_mod.MC2_INPUT_NAMES
+        if name
+        not in (
+            "x",
+            "post_h_res",
+            "post_h_out",
+            "post_h_post",
+            "conv_state",
+            "recurrent_state",
+            "cu_seqlens",
+            "state_indices",
+            "external_route_ids",
+            "external_route_weights",
+        )
+    }
+    attrs = {k: 1 for k in abi_mod.INT_ATTR_NAMES} | {k: 1e-5 for k in abi_mod.FLOAT_ATTR_NAMES}
+    attrs["stage_limit"] = 28
+
+    idx_x = abi_mod.MC2_INPUT_NAMES.index("x")
+    idx_h_res = abi_mod.MC2_INPUT_NAMES.index("post_h_res")
+    idx_h_out = abi_mod.MC2_INPUT_NAMES.index("post_h_out")
+    idx_h_post = abi_mod.MC2_INPUT_NAMES.index("post_h_post")
+    idx_conv = abi_mod.MC2_INPUT_NAMES.index("conv_state")
+    idx_rec = abi_mod.MC2_INPUT_NAMES.index("recurrent_state")
+    idx_si = abi_mod.MC2_INPUT_NAMES.index("state_indices")
+
+    pool = session_mod.SharedStepBufferPool("cpu", max_cached_geometries=8, control_device="cpu")
+    sessions: list[Any] = []
+    entries: list[tuple[Any, Any]] = []
+    shared_ws = torch.zeros(64, dtype=torch.uint8)
+
+    def _sim_direct_kernel(in_list: list[Any], out_list: list[torch.Tensor], layer_idx: int) -> None:
+        for sidx in abi_mod.STATUS_OUTPUT_INDICES:
+            out_list[sidx].zero_()
+        # Combine x[:, 0, :], post_h_out, post_h_post[:, 0], and post_h_res[:, 0] so any broken link changes outputs.
+        x_in = in_list[idx_x][:, 0, :]
+        h_in = x_in if layer_idx == 0 else in_list[idx_h_out]
+        post_bias = in_list[idx_h_post][:, 0:1].to(torch.bfloat16)
+        comb_bias = in_list[idx_h_res][:, 0:1].to(torch.bfloat16)
+        out_h = h_in + 1.0 + post_bias + comb_bias
+        out_list[37].copy_(out_h)
+        out_list[15].copy_((in_list[idx_x] + 0.5).reshape(out_list[15].shape))
+        out_list[17][:, :4].fill_(0.25)
+        out_list[18][:, :16].fill_(0.5)
+        si = in_list[idx_si]
+        c_live = in_list[idx_conv]
+        r_live = in_list[idx_rec]
+        for r in range(si.shape[0]):
+            c_slot = int(si[r, 0].item())
+            r_slot = int(si[r, 1].item())
+            if c_slot >= 0:
+                c_live[c_slot, 2].copy_(out_h[r, :384])
+            if r_slot >= 0:
+                r_live[r_slot].add_(float(layer_idx + 1))
+
+    for ordinal, idx in enumerate(mk_indices):
+        layer = layers_by_idx[idx]
+
+        def _make_prepare(l_idx: int):
+            def _prepare(input_list, outputs, *rest):
+                passed_ws = rest[-1]
+                ws_out = shared_ws if passed_ws is None else passed_ws
+                return _FakePreparedHandle(
+                    input_list,
+                    outputs,
+                    lambda il, ol: _sim_direct_kernel(il, ol, l_idx),
+                    workspace_obj=ws_out,
+                )
+
+            return _prepare
+
+        sc = session_mod.Mc2SessionConfig(
+            opapi_path="/fake/lib.so",
+            generated_header_path="/fake/hdr.h",
+            reviewed_abi=abi,
+            heads_per_shard=1,
+            model_num_heads=1,
+            local_head_range=(0, 1),
+            control_group=None,
+            tp_group=None,
+            ep_group=None,
+            control_device="cpu",
+            tp_algorithm="ring",
+            ep_algorithm="all2all",
+            expert_shard_digests=("d",),
+            head_shard_digests=("h",),
+            shared_shard_digests=("s",),
+            model_shared_intermediate=512,
+            repeatable_executor=True,
+            sync_per_layer=False,
+            defer_state_commit=True,
+            tp_group_name="tp0",
+            ep_group_name="ep0",
+            ep_rank=0,
+            generated_header_sha256="a" * 64,
+            compute_device="cpu",
+        )
+        sess = session_mod.MegaKernelTorchSession(
+            sc,
+            lambda l_idx=idx: f"epoch:{l_idx}",
+            op=None,
+            prepare_fn=_make_prepare(idx),
+            layer_idx=idx,
+            layer_ordinal=ordinal,
+            static_weights=static_weights,
+            attrs=attrs,
+            buffer_pool=pool,
+        )
+        sessions.append(sess)
+        backend = adapter_mod.MegaKernelModelBackend(
+            sess,
+            static_weights,
+            attrs,
+            lambda actual_l, decode: abi_mod.StepIdentity(actual_l.layer_idx, 1, "b" * 64, "c" * 64),
+        )
+        entries.append((layer, backend))
+
+    gate = _FakeGate()
+    coord = adapter_mod.StepDecodeCoordinator(
+        gate=gate, pool=pool, control_device="cpu", control_group=None, layer_entries=entries, defer_state_commit=True
+    )
+    input_buffers = NS(
+        hidden_states=torch.zeros((16, 4096), dtype=torch.bfloat16),
+        positions=torch.zeros(16, dtype=torch.int64),
+        input_ids=torch.ones(16, dtype=torch.int64),
+    )
+    runner = NS(
+        model=model,
+        vllm_config=NS(speculative_config=None, cache_config=NS(use_replayssm=False)),
+        kv_cache_config=NS(
+            kv_cache_groups=[NS(layer_names=[f"model.layers.{idx}.kda" for idx in mk_indices])],
+        ),
+        model_state=NS(attn_metadata={}),
+        input_buffers=input_buffers,
+        cudagraph_manager=None,
+        max_num_reqs=16,
+    )
+    controller = graph_mod.MegaKernelGraphController(
+        runner=runner,
+        gate=gate,
+        coordinator=coord,
+        pool=pool,
+        layer_entries=entries,
+        abi=abi,
+        world=1,
+        control_device="cpu",
+        control_group=None,
+        manager_cls=_FakeModelAclGraphManager,
+        direct_live_ssm=True,
+        fast_full_graph_replay=True,
+        status_check_interval=0,
+    )
+    controller.install()
+    for layer, backend in entries:
+        ad = adapter_mod.DecodeLayerAdapter(
+            backend,
+            lambda _l, _e: True,
+            gate.execution_mode,
+            gate.is_pure_decode,
+            coordinator=coord,
+        )
+        ad.install(layer, use_custom_op=True, graph_controller=controller)
+
+    desc_4 = _FakeGraphDesc(_FakeCUDAGraphMode.FULL, num_reqs=4, uniform_token_count=1, num_tokens=4)
+    mgr = _FakeModelAclGraphManager(
+        runner, npu_env, {_FakeCUDAGraphMode.FULL: [desc_4]}, capture_on_capture_stream=True
+    )
+    runner.cudagraph_manager = mgr
+    stubs = _runtime_stubs(mods=MODS)
+
+    with (
+        patch.dict(sys.modules, stubs),
+        patch.object(torch, "npu", npu_env, create=True),
+        patch.object(torch.distributed, "all_reduce", side_effect=lambda *a, **k: None),
+    ):
+        try:
+            mgr.capture(model, runner.model_state)
+            plan = controller._plans[desc_4]
+            assert plan.direct_live_ssm is True
+            assert plan.direct_prev_layers == frozenset({1, 2, 5})
+            assert plan.direct_next_layers == frozenset({0, 1, 4})
+
+            # Verify direct-linked bindings point directly to the preceding layer's disjoint output bank.
+            for prev_idx, cur_idx in ((0, 1), (1, 2), (4, 5)):
+                prev_b = plan.layer_bindings[prev_idx]
+                cur_b = plan.layer_bindings[cur_idx]
+                assert cur_b.direct_prev_bank is prev_b.bank
+                assert cur_b.direct_prev_bank is not cur_b.bank
+                assert cur_b.input_list[idx_x].data_ptr() == prev_b.bank.non_status[15].data_ptr()
+                assert cur_b.input_list[idx_h_out].data_ptr() == prev_b.bank.non_status[37].data_ptr()
+                assert cur_b.input_list[idx_h_post].data_ptr() == prev_b.bank.non_status[17].data_ptr()
+                assert cur_b.input_list[idx_h_res].data_ptr() == prev_b.bank.non_status[18].data_ptr()
+                # Padding lanes of non_status[17]/[18] remain clean zeros.
+                assert torch.all(prev_b.bank.non_status[17][:, 4:] == 0)
+                assert torch.all(prev_b.bank.non_status[18][:, 16:] == 0)
+
+            # Verify interior layer L1 executes ZERO wrapper/staging Tensor.copy_ calls during replay.
+            orig_copy = torch.Tensor.copy_
+            l1_copies = 0
+            in_l1 = False
+            orig_l1_flg = sessions[1].forward_layer_graph
+
+            def _counting_copy(self_t: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+                nonlocal l1_copies
+                if in_l1:
+                    l1_copies += 1
+                return orig_copy(self_t, *args, **kwargs)
+
+            def _wrap_l1_flg(*args: Any, **kwargs: Any):
+                nonlocal in_l1
+                in_l1 = True
+                try:
+                    return orig_l1_flg(*args, **kwargs)
+                finally:
+                    in_l1 = False
+
+            # Replay with active_rows=3 and verify exact math through MK->MK->MK->MLA->MK->MK(final).
+            slots_3 = torch.tensor([2, 5, 9], dtype=torch.int32)
+            runner.model_state.attn_metadata = {
+                f"model.layers.{idx}.kda": NS(
+                    num_prefills=0,
+                    num_spec_decodes=0,
+                    num_decodes=3,
+                    num_actual_tokens=3,
+                    num_decode_tokens=3,
+                    non_spec_query_start_loc=torch.arange(4, dtype=torch.int32),
+                    non_spec_state_indices_tensor=slots_3,
+                    non_spec_decode_metadata=NS(causal_conv1d=NS(cache_indices=slots_3)),
+                    pcp_context=None,
+                )
+                for idx in mk_indices
+            }
+            gate.pure = True
+            gate.exec_mode = "full_graph"
+            gate.actual_rows = 3
+            gate.physical_rows = 4
+            gate.tokens_per_req = 1
+            gate.step_cache = {}
+            input_buffers.hidden_states[:4].fill_(2.0)
+
+            with (
+                patch.object(sessions[1], "forward_layer_graph", side_effect=_wrap_l1_flg),
+                patch.object(torch.Tensor, "copy_", _counting_copy),
+            ):
+                out1 = mgr.run_fullgraph(desc_4)
+
+            # L1's only copies inside _sim_direct_kernel are out[37], out[15], and 3 live conv writes (5 copies);
+            # zero input copies, zero compact_post/compact_comb copies, and zero custom_op output copies!
+            assert l1_copies == 5
+            # Expected output value:
+            # L0: 2.0 + 1.0 + 0 + 1.0(eye[0,0]) = 4.0
+            # L1: 4.0 + 1.0 + 0.25 + 0.5 = 5.75
+            # L2: 5.75 + 1.0 + 0.25 + 0.5 = 7.5
+            # L3(MLA): 7.5 + 1.0 = 8.5
+            # L4: 8.5 + 1.0 + 0.25 + 0.5 = 10.25, residual -> 4.0
+            # L5(final): 10.25 + 1.0 + 0.25 + 0.5 = 12.0, residual -> 4.5; hc_post adds residual[:, 0] => 16.5
+            assert torch.allclose(out1[:3], torch.full((3, 4096), 16.5, dtype=torch.bfloat16))
+            assert plan.verified_once is True
+            # Verify live recurrent state updated only for active slots [2, 5, 9] across all 5 MK layers.
+            for idx in mk_indices:
+                for s in (2, 5, 9):
+                    assert torch.all(rec_states[idx][s] == float(idx + 1))
+                assert torch.all(rec_states[idx][0] == 0.0)
+
+            # Verify aux_hidden_state_layers=[2] disables direct_next on layer 1 while keeping layer 2 direct_prev.
+            model.aux_hidden_state_layers = [2]
+            desc_2 = _FakeGraphDesc(_FakeCUDAGraphMode.FULL, num_reqs=2, uniform_token_count=1, num_tokens=2)
+            plan_aux = controller.prepare_capture_plan(desc_2, npu_env.capture_stream)
+            assert plan_aux is not None
+            assert 1 not in plan_aux.direct_next_layers
+            assert 2 in plan_aux.direct_prev_layers
+        finally:
+            controller.close()
+            for sess in sessions:
+                sess.close()
+
+
+def test_fast_replay_skips_steady_state_gloo_and_lazy_pads_slots() -> None:
+    """Verify verified fast FULL replay skips per-step Gloo agreement, uses fast preflight, and lazy-pads -1."""
+    sched_mod = MODS["mega_kernel_scheduler"]
+    h = _build_controller_harness(
+        mods=MODS,
+        world=1,
+        control_group=None,
+        allow_prepared_capture=True,
+    )
+    h.layer0.self_attn.kv_cache = (h.conv0[:, :3, :].contiguous(), h.rec0)
+    h.layer2.self_attn.kv_cache = (h.conv2[:, :3, :].contiguous(), h.rec2)
+    h.controller.direct_live_ssm = True
+    h.controller.fast_full_graph_replay = True
+    h.controller.status_check_interval = 0
+    desc_4 = _FakeGraphDesc(_FakeCUDAGraphMode.FULL, num_reqs=4, uniform_token_count=1, num_tokens=4)
+    desc_2 = _FakeGraphDesc(_FakeCUDAGraphMode.FULL, num_reqs=2, uniform_token_count=1, num_tokens=2)
+    target_mgr = _FakeModelAclGraphManager(
+        h.runner,
+        h.npu_env,
+        {_FakeCUDAGraphMode.FULL: [desc_4, desc_2]},
+        capture_on_capture_stream=True,
+    )
+    h.runner.cudagraph_manager = target_mgr
+
+    class _StepRunner:
+        def __init__(self, vllm_config: Any) -> None:
+            self.vllm_config = vllm_config
+            self.pcp_manager = None
+
+        def prepare_inputs(self, scheduler_output: Any, batch_req_state: Any, batch_desc: Any) -> Any:
+            del scheduler_output, batch_req_state, batch_desc
+            return self._next_batch
+
+        def execute_model(self, scheduler_output: Any, dummy_run: bool = False, is_profile: bool = False) -> Any:
+            del dummy_run, is_profile
+            batch = self.prepare_inputs(scheduler_output, self._next_req_state, self._next_desc)
+            return batch
+
+    vllm_cfg = NS(
+        model_config=NS(enforce_eager=False),
+        compilation_config=NS(cudagraph_mode=_FakeCUDAGraphMode.FULL_DECODE_ONLY),
+        speculative_config=None,
+        cache_config=NS(use_replayssm=False),
+    )
+    step_runner = _StepRunner(vllm_cfg)
+    real_gate = sched_mod.V2SchedulerEvidence(_StepRunner, capture_guard=lambda: True)
+    real_gate.install()
+    agree_calls: list[tuple[bool, str | None, int]] = []
+
+    def _agree(accepted: bool, digest: str | None, rows: int, local_error: Exception | None = None) -> bool:
+        del local_error
+        agree_calls.append((accepted, digest, rows))
+        return bool(accepted)
+
+    real_gate.set_max_rows_per_source(64)
+    real_gate.set_step_agreement(_agree)
+    real_gate.set_steady_state_predicate(h.controller.is_verified_fast_replay)
+
+    def _run_sched_step(desc: _FakeGraphDesc, actual_rows: int) -> None:
+        import numpy as np
+
+        rids = [f"r{i}" for i in range(actual_rows)]
+        sched_out = NS(
+            num_scheduled_tokens={rid: 1 for rid in rids},
+            scheduled_spec_decode_tokens={rid: [] for rid in rids},
+        )
+        step_runner._next_req_state = NS(
+            req_ids=rids,
+            num_scheduled_tokens=np.ones(actual_rows, dtype=np.int32),
+            is_prefilling_np=np.zeros(actual_rows, dtype=np.bool_),
+            prefill_len_np=np.full(actual_rows, 4, dtype=np.int32),
+            num_computed_prefill_tokens_np=np.full(actual_rows, 4, dtype=np.int32),
+        )
+        step_runner._next_desc = desc
+        step_runner._next_batch = NS(
+            is_dummy=False,
+            req_ids=rids,
+            num_reqs=actual_rows,
+            num_tokens=actual_rows,
+            num_draft_tokens=0,
+            num_tokens_after_padding=desc.num_tokens,
+            num_reqs_after_padding=desc.num_reqs,
+            num_computed_tokens_np=np.full(actual_rows, 4, dtype=np.int32),
+        )
+        step_runner.execute_model(sched_out, dummy_run=False, is_profile=False)
+
+    stubs = _runtime_stubs(mods=MODS)
+    with (
+        patch.dict(sys.modules, stubs),
+        patch.object(torch, "npu", h.npu_env, create=True),
+        patch.object(torch.distributed, "all_reduce", side_effect=lambda *a, **k: None),
+    ):
+        try:
+            target_mgr.capture(h.model, h.runner.model_state)
+            plan_4 = h.controller._plans[desc_4]
+            plan_2 = h.controller._plans[desc_2]
+            assert plan_4.direct_live_ssm is True and plan_4.verified_once is False
+            assert h.controller.is_verified_fast_replay(desc_4) is False
+
+            # Step 1 on desc_4: unverified -> runs Gloo agreement + full preflight + step-1 status check.
+            _run_sched_step(desc_4, actual_rows=4)
+            assert len(agree_calls) == 1
+            assert agree_calls[0][0] is True and len(agree_calls[0][1] or "") == 64
+
+            _set_non_spec_metadata(h, active_rows=4, padded_rows=4, conv_slots=[1, 2, 3, 4], rec_slots=[1, 2, 3, 4])
+            target_mgr.run_fullgraph(desc_4)
+            assert plan_4.verified_once is True
+            assert h.controller.is_verified_fast_replay(desc_4) is True
+            si = plan_4.slot_buffers_for(0).state_indices_i32
+            assert si is not None
+            assert si.tolist() == [[1, 1], [2, 2], [3, 3], [4, 4]]
+
+            # Steps 2 & 3 on desc_4: verified -> ZERO Gloo agreement calls, fast preflight, lazy -1 padding.
+            _run_sched_step(desc_4, actual_rows=2)
+            assert len(agree_calls) == 1  # Skipped!
+
+            same_slots = torch.tensor([7, 9], dtype=torch.int32)
+            for idx in (0, 2):
+                h.runner.model_state.attn_metadata[f"model.layers.{idx}.kda"] = NS(
+                    num_prefills=0,
+                    num_spec_decodes=0,
+                    num_decodes=2,
+                    num_actual_tokens=2,
+                    num_decode_tokens=2,
+                    non_spec_query_start_loc=torch.arange(3, dtype=torch.int32),
+                    non_spec_state_indices_tensor=same_slots,
+                    non_spec_decode_metadata=NS(causal_conv1d=NS(cache_indices=same_slots)),
+                    pcp_context=None,
+                )
+            h.gate.actual_rows = 2
+            h.gate.physical_rows = 4
+            ok, _, decoded_fast, err = h.controller._preflight_replay(plan_4)
+            assert ok is True and err is None
+            h.controller._stage_replay_buffers(plan_4, decoded_fast)
+            assert si.tolist() == [[7, 7], [9, 9], [-1, -1], [-1, -1]]
+            assert plan_4.last_active_rows == 2
+
+            # Shrink further to 1 with distinct conv/rec slots -> lazy fills [1:2] only, [2:4] stays -1.
+            _set_non_spec_metadata(h, active_rows=1, padded_rows=4, conv_slots=[6], rec_slots=[11])
+            ok2, _, decoded_fast2, err2 = h.controller._preflight_replay(plan_4)
+            assert ok2 is True and err2 is None
+            h.controller._stage_replay_buffers(plan_4, decoded_fast2)
+            assert si.tolist() == [[6, 11], [-1, -1], [-1, -1], [-1, -1]]
+            assert plan_4.last_active_rows == 1
+
+            # Grow back to 3 -> overwrites [0:3], row 3 remains -1 without needing fill_(-1).
+            _set_non_spec_metadata(h, active_rows=3, padded_rows=4, conv_slots=[3, 4, 5], rec_slots=[3, 4, 5])
+            ok3, _, decoded_fast3, err3 = h.controller._preflight_replay(plan_4)
+            assert ok3 is True and err3 is None
+            h.controller._stage_replay_buffers(plan_4, decoded_fast3)
+            assert si.tolist() == [[3, 3], [4, 4], [5, 5], [-1, -1]]
+            assert plan_4.last_active_rows == 3
+
+            # Unverified desc_2 STILL triggers full Gloo step agreement!
+            assert plan_2.verified_once is False
+            _run_sched_step(desc_2, actual_rows=2)
+            assert len(agree_calls) == 2
+
+            # Live KV cache pointer mutation is caught immediately by _fast_preflight_replay.
+            h.layer0.self_attn.kv_cache = (h.conv0.clone(), h.rec0)
+            ok_bad, _, _, err_bad = h.controller._preflight_replay(plan_4)
+            assert ok_bad is False and err_bad is not None
+        finally:
+            real_gate.uninstall()
+            h.controller.close()
+            for sess in h.sessions:
+                sess.close()
+
+
+def test_capture_stream_resolution_from_manager_attribute() -> None:
+    """Verify _resolve_capture_stream reads manager.capture_stream when _capture_stream method is absent."""
+    h = _build_controller_harness(mods=MODS, world=1, control_group=None, allow_prepared_capture=True)
+    desc_4 = _FakeGraphDesc(_FakeCUDAGraphMode.FULL, num_reqs=4, uniform_token_count=1, num_tokens=4)
+
+    class _AttrStreamManager(_FakeModelAclGraphManager):
+        _capture_stream = None  # type: ignore[assignment]
+
+        def __init__(self, runner: Any, npu_env: _FakeNpuEnv, capture_descs: dict[Any, list[_FakeGraphDesc]]) -> None:
+            super().__init__(runner, npu_env, capture_descs, capture_on_capture_stream=False)
+            self.capture_stream = npu_env.capture_stream
+
+        def capture(self, model: nn.Module, model_state: Any, *args: Any, **kwargs: Any) -> None:
+            del args, kwargs
+
+            def create_forward_fn(desc: _FakeGraphDesc, warmup: bool):
+                del warmup
+                h_in = self.model_runner.input_buffers.hidden_states[: desc.num_tokens]
+                p_in = self.model_runner.input_buffers.positions[: desc.num_tokens]
+                return lambda cg_mode: model(positions=p_in, hidden_states=h_in, model_state=model_state)
+
+            for mode, descs in self._capture_descs.items():
+                for desc in descs:
+                    self._npu_env.active_stream = self._npu_env.default_stream
+                    self._npu_env.capturing = False
+                    create_forward_fn(desc, True)(mode)
+                    self._npu_env.active_stream = self.capture_stream
+                    self._npu_env.capturing = True
+                    try:
+                        out = create_forward_fn(desc, False)(mode)
+                    finally:
+                        self._npu_env.capturing = False
+                        self._npu_env.active_stream = self._npu_env.default_stream
+                    self.graphs[desc] = _FakeGraphEntry(aclgraph=lambda res=out: res, output=out)
+
+    mgr = _AttrStreamManager(h.runner, h.npu_env, {_FakeCUDAGraphMode.FULL: [desc_4]})
+    h.runner.cudagraph_manager = mgr
+    stubs = _runtime_stubs(mods=MODS)
+    with (
+        patch.dict(sys.modules, stubs),
+        patch.object(torch, "npu", h.npu_env, create=True),
+        patch.object(torch.distributed, "all_reduce", side_effect=lambda *a, **k: None),
+    ):
+        try:
+            resolved = h.controller._resolve_capture_stream(mgr, desc_4)
+            assert resolved is h.npu_env.capture_stream
+            plan = h.controller.prepare_capture_plan(desc_4, resolved)
+            assert plan is not None
+            assert plan.stream_ptr == h.npu_env.capture_stream.npu_stream
         finally:
             h.controller.close()
             for sess in h.sessions:

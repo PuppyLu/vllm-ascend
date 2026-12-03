@@ -111,6 +111,7 @@ def _classify_step(
     batch: Any,
     *,
     max_rows_per_source: int | None = None,
+    compute_digest: bool = True,
 ) -> _StepClassification:
     """Classify a real V2 step into eager/graph decode or uniform MTP verification.
 
@@ -250,15 +251,20 @@ def _classify_step(
         raise EvidenceUnavailable("invalid computed token count")
 
     execution_mode = _RUNTIME_CG_TO_EXEC_MODE[runtime_cg_name]
-    payload = {
-        "mode": execution_mode,
-        "physical_rows": physical_rows,
-        "actual_rows": n,
-        "tokens_per_req": tokens_per_req,
-        "padded_tokens": padded_tokens,
-        "reqs": [[rid, int(computed[i]), int(counts[i])] for i, rid in enumerate(ids)],
-    }
-    digest = hashlib.sha256(json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+    if compute_digest:
+        payload = {
+            "mode": execution_mode,
+            "physical_rows": physical_rows,
+            "actual_rows": n,
+            "tokens_per_req": tokens_per_req,
+            "padded_tokens": padded_tokens,
+            "reqs": [[rid, int(computed[i]), int(counts[i])] for i, rid in enumerate(ids)],
+        }
+        digest = hashlib.sha256(
+            json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+    else:
+        digest = ""
     return _StepClassification(
         logical_step_id=digest,
         execution_mode=execution_mode,
@@ -299,8 +305,14 @@ class V2SchedulerEvidence:
         self._step_agreement = None
         self._step_agreement_arity = 0
         self._step_agreement_third_is_error = False
+        self._steady_state_predicate: Callable[[Any], bool] | None = None
         self._max_rows_per_source: int | None = None
         self._execute_lock = threading.Lock()
+
+    def set_steady_state_predicate(self, predicate: Callable[[Any], bool] | None) -> None:
+        if predicate is not None and not callable(predicate):
+            raise TypeError("steady_state_predicate must be callable or None")
+        self._steady_state_predicate = predicate
 
     def set_max_rows_per_source(self, max_rows: int | None) -> None:
         if max_rows is not None and (type(max_rows) is not int or max_rows < 1):
@@ -514,6 +526,7 @@ class V2SchedulerEvidence:
             except Exception as exc:
                 local_error = exc
                 frame.reason = "step_preparation_failed"
+            skip_agreement_candidate = False
             if local_error is None:
                 try:
                     assert bound is not None
@@ -521,6 +534,8 @@ class V2SchedulerEvidence:
                         frame.reason = "scheduler object changed"
                     else:
                         req_state = bound.arguments["batch_req_state"]
+                        if gate._steady_state_predicate is not None:
+                            skip_agreement_candidate = bool(gate._steady_state_predicate(frame.batch_desc))
                         classified = _classify_step(
                             runner,
                             frame.scheduler_output,
@@ -528,6 +543,7 @@ class V2SchedulerEvidence:
                             bound.arguments["batch_desc"],
                             batch,
                             max_rows_per_source=gate._max_rows_per_source,
+                            compute_digest=not skip_agreement_candidate,
                         )
                         frame.logical_step_id = classified.logical_step_id
                         frame.execution_mode = classified.execution_mode
@@ -548,7 +564,16 @@ class V2SchedulerEvidence:
                 except Exception as exc:
                     local_error = exc
                     frame.reason = "step_preparation_failed"
-            if gate._step_agreement is not None:
+            skip_step_agreement = (
+                skip_agreement_candidate
+                and local_error is None
+                and frame.pure
+                and frame.execution_mode == "full_graph"
+                and (gate._max_rows_per_source is None or 1 <= frame.rows <= gate._max_rows_per_source)
+            )
+            if skip_agreement_candidate and local_error is not None:
+                raise local_error
+            if gate._step_agreement is not None and not skip_step_agreement:
                 # All ranks must execute the same ordinary model step here.
                 # Dummy/profile runs never enter this collective. A transport
                 # failure must be handled by the distributed job watchdog.

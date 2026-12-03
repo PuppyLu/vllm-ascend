@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import logging
 import math
 import threading
 from collections import OrderedDict
@@ -47,6 +48,8 @@ from vllm_ascend.models.glm5next.mega_kernel_collectives import (
 
 _INT_ATTRIBUTES = INT_ATTR_NAMES
 _FLOAT_ATTRIBUTES = FLOAT_ATTR_NAMES
+
+logger = logging.getLogger(__name__)
 
 # Failed asynchronous launches may still own device work. Keep their tensors,
 # stream, prepared executors, and process groups alive until job termination.
@@ -474,6 +477,9 @@ class _OutputBank:
         self.non_status: dict[int, torch.Tensor] = {
             idx: aligned_empty(specs[idx][0], specs[idx][1], device) for idx in NON_STATUS_OUTPUT_INDICES
         }
+        # Zero padding lanes [4:128] / [16:128] once so direct-linked next layers see clean mHC inputs.
+        self.non_status[17].zero_()
+        self.non_status[18].zero_()
         self.compact_post = torch.empty((rows, 4, 1), dtype=torch.float32, device=device)
         self.compact_comb = torch.empty((rows, 4, 4), dtype=torch.float32, device=device)
         self._spec_outputs: dict[int, _SpecOutputBuffers] = {}
@@ -1079,6 +1085,7 @@ class _LayerGeometryBinding:
     status_slab_slice: torch.Tensor | None = None
     status_slab_owner: torch.Tensor | None = None
     direct_live_ssm: bool = False
+    direct_prev_bank: _OutputBank | None = None
 
     def close(self) -> None:
         self.runner.close()
@@ -1236,6 +1243,7 @@ class MegaKernelTorchSession:
         live_conv_state: torch.Tensor | None = None,
         live_recurrent_state: torch.Tensor | None = None,
         state_indices: torch.Tensor | None = None,
+        direct_prev_bank: _OutputBank | None = None,
     ) -> _LayerGeometryBinding:
         """Allocate or bind per-layer inputs, outputs, and repeatable runner for a fixed row geometry and stream."""
         if self._static_weights is None or self._attrs is None or self._int_attrs is None or self._float_attrs is None:
@@ -1255,6 +1263,12 @@ class MegaKernelTorchSession:
             raise ValueError("current NPU stream is unavailable")
         bucket = self.pool.get_or_create_bucket(rows, stream_ptr)
         bank = bucket.get_bank(self.heads_per_shard, self.layer_ordinal & 1)
+        if direct_prev_bank is not None:
+            if direct_prev_bank is bank:
+                raise ValueError("direct_prev_bank must be disjoint from the target layer's output bank")
+            if direct_prev_bank.rows != rows or direct_prev_bank.device != self.device:
+                raise ValueError("direct_prev_bank geometry or device mismatch")
+        direct_prev_ptr = int(direct_prev_bank.non_status[15].data_ptr()) if direct_prev_bank is not None else 0
         if use_direct:
             assert live_conv_state is not None and live_recurrent_state is not None and state_indices is not None
             prov_conv = live_conv_state
@@ -1266,6 +1280,7 @@ class MegaKernelTorchSession:
                 int(live_conv_state.data_ptr()),
                 int(live_recurrent_state.data_ptr()),
                 int(state_indices.data_ptr()),
+                direct_prev_ptr,
             )
         else:
             if self._prov_conv_pool is not None and self._prov_rec_pool is not None and rows <= self._prov_pool_rows:
@@ -1275,7 +1290,7 @@ class MegaKernelTorchSession:
                 prov_conv = aligned_empty((rows, 3, self.heads_per_shard * 384), torch.bfloat16, self.device)
                 prov_rec = aligned_empty((rows, self.heads_per_shard, 128, 128), torch.float32, self.device)
             bound_state_indices = bucket.shared_inputs["state_indices"]
-            cache_key = (rows, stream_ptr)
+            cache_key = (rows, stream_ptr, direct_prev_ptr) if direct_prev_ptr else (rows, stream_ptr)
         specs = stage28_output_specs(self.heads_per_shard, rows)
         del specs
         status_buffers, status_slab_slice, status_slab_owner = bucket.alloc_status_buffers(
@@ -1284,11 +1299,21 @@ class MegaKernelTorchSession:
         outputs = bank.build_outputs_list(status_buffers)
         inputs: dict[str, Any] = {name: None for name in MC2_INPUT_NAMES}
         inputs.update(self._static_weights)
+        if direct_prev_bank is not None:
+            in_x = direct_prev_bank.non_status[15].view(rows, 4, 4096)
+            in_post_h_out = direct_prev_bank.non_status[37]
+            in_post_h_post = direct_prev_bank.non_status[17]
+            in_post_h_res = direct_prev_bank.non_status[18]
+        else:
+            in_x = bucket.shared_inputs["x"]
+            in_post_h_out = bucket.shared_inputs["post_h_out"]
+            in_post_h_post = bucket.shared_inputs["post_h_post"]
+            in_post_h_res = bucket.shared_inputs["post_h_res"]
         inputs.update(
-            x=bucket.shared_inputs["x"],
-            post_h_out=bucket.shared_inputs["post_h_out"],
-            post_h_post=bucket.shared_inputs["post_h_post"],
-            post_h_res=bucket.shared_inputs["post_h_res"],
+            x=in_x,
+            post_h_out=in_post_h_out,
+            post_h_post=in_post_h_post,
+            post_h_res=in_post_h_res,
             cu_seqlens=bucket.shared_inputs["cu_seqlens"],
             state_indices=bound_state_indices,
             conv_state=prov_conv,
@@ -1343,6 +1368,7 @@ class MegaKernelTorchSession:
             status_slab_slice=status_slab_slice,
             status_slab_owner=status_slab_owner,
             direct_live_ssm=use_direct,
+            direct_prev_bank=direct_prev_bank,
         )
         self._bindings[cache_key] = binding
         return binding
@@ -1355,12 +1381,14 @@ class MegaKernelTorchSession:
         live_conv_state: torch.Tensor | None = None,
         live_recurrent_state: torch.Tensor | None = None,
         state_indices: torch.Tensor | None = None,
+        direct_prev_bank: _OutputBank | None = None,
     ) -> _LayerGeometryBinding:
         self._check_epoch_and_groups()
         if stream is None:
             stream = torch.npu.current_stream(self.device)
         stream_ptr = int(stream.npu_stream)
         bucket_key = (rows, stream_ptr)
+        direct_prev_ptr = int(direct_prev_bank.non_status[15].data_ptr()) if direct_prev_bank is not None else 0
         if live_conv_state is not None or live_recurrent_state is not None or state_indices is not None:
             if live_conv_state is None or live_recurrent_state is None or state_indices is None:
                 raise ValueError(
@@ -1372,9 +1400,10 @@ class MegaKernelTorchSession:
                 int(live_conv_state.data_ptr()),
                 int(live_recurrent_state.data_ptr()),
                 int(state_indices.data_ptr()),
+                direct_prev_ptr,
             )
         else:
-            key = bucket_key
+            key = (rows, stream_ptr, direct_prev_ptr) if direct_prev_ptr else bucket_key
         binding = self._bindings.get(key)
         if binding is not None:
             self._bindings.move_to_end(key)
@@ -1386,6 +1415,7 @@ class MegaKernelTorchSession:
             live_conv_state=live_conv_state,
             live_recurrent_state=live_recurrent_state,
             state_indices=state_indices,
+            direct_prev_bank=direct_prev_bank,
         )
 
     def reserve_state_pools(self, max_rows: int) -> None:
@@ -1490,6 +1520,15 @@ class MegaKernelTorchSession:
         if allow_dynamic_stream_op and callable(self._op):
             _, cur_ptr = _current_npu_stream_ptr(self.device)
             if cur_ptr is not None and cur_ptr != binding.bucket.stream_ptr:
+                if not getattr(self, "_logged_dynamic_stream_fallback", False):
+                    self._logged_dynamic_stream_fallback = True
+                    logger.warning(
+                        "MegaKernel layer %s capture/run stream mismatch (bound=%s, current=%s); "
+                        "using dynamic op fallback",
+                        self.layer_idx,
+                        binding.bucket.stream_ptr,
+                        cur_ptr,
+                    )
                 assert self._int_attrs is not None and self._float_attrs is not None
                 result = self._op(
                     binding.input_list,
@@ -1523,6 +1562,7 @@ class MegaKernelTorchSession:
         readback: bool = False,
         allow_dynamic_stream_op: bool = False,
         reset_status: bool = True,
+        skip_output_compact: bool = False,
     ) -> tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], _LayerSpecBuffers | None]:
         """Run one bound MC2 decode step (single-token or uniform MTP verify) on pre-allocated geometry buffers."""
         rows = binding.bucket.rows
@@ -1530,20 +1570,21 @@ class MegaKernelTorchSession:
         bank = binding.bank
 
         if tokens_per_req == 1:
-            if is_first_layer:
-                shared["x"].copy_(hidden_states.unsqueeze(1).expand(-1, 4, -1))
-                shared["post_h_out"].zero_()
-                shared["post_h_post"][:, :4].zero_()
-                shared["post_h_res"][:, :16].copy_(binding.bucket.eye_flat)
-            else:
-                if residual is None or post is None or comb is None:
-                    raise ValueError("non-first layer requires residual, post, and comb")
-                if shared["x"].data_ptr() != residual.data_ptr():
-                    shared["x"].copy_(residual)
-                if shared["post_h_out"].data_ptr() != hidden_states.data_ptr():
-                    shared["post_h_out"].copy_(hidden_states)
-                shared["post_h_post"][:, :4].copy_(post.reshape(rows, 4))
-                shared["post_h_res"][:, :16].copy_(comb.reshape(rows, 16))
+            if binding.direct_prev_bank is None:
+                if is_first_layer:
+                    shared["x"].copy_(hidden_states.unsqueeze(1).expand(-1, 4, -1))
+                    shared["post_h_out"].zero_()
+                    shared["post_h_post"][:, :4].zero_()
+                    shared["post_h_res"][:, :16].copy_(binding.bucket.eye_flat)
+                else:
+                    if residual is None or post is None or comb is None:
+                        raise ValueError("non-first layer requires residual, post, and comb")
+                    if shared["x"].data_ptr() != residual.data_ptr():
+                        shared["x"].copy_(residual)
+                    if shared["post_h_out"].data_ptr() != hidden_states.data_ptr():
+                        shared["post_h_out"].copy_(hidden_states)
+                    shared["post_h_post"][:, :4].copy_(post.reshape(rows, 4))
+                    shared["post_h_res"][:, :16].copy_(comb.reshape(rows, 16))
             if not binding.direct_live_ssm:
                 if conv_offsets_i64 is not None:
                     arange_rows_stride, arange_3 = binding.bucket.get_conv_gather_indices(int(conv_state.shape[1]))
@@ -1564,12 +1605,18 @@ class MegaKernelTorchSession:
                 _ = out[48].detach().cpu()
             output = out[37]
             ffn_residual = out[15].view(rows, 4, 4096)
-            bank.compact_post.reshape(rows, 4).copy_(out[17][:, :4])
-            bank.compact_comb.reshape(rows, 16).copy_(out[18][:, :16])
+            if skip_output_compact:
+                out_post = out[17][:, :4].unsqueeze(-1)
+                out_comb = out[18][:, :16].unflatten(1, (4, 4))
+            else:
+                bank.compact_post.reshape(rows, 4).copy_(out[17][:, :4])
+                bank.compact_comb.reshape(rows, 16).copy_(out[18][:, :16])
+                out_post = bank.compact_post
+                out_comb = bank.compact_comb
             if do_capture:
                 self.last_route_ids = out[22][:, :8].clone()
                 self.last_route_weights = out[21][:, :8].clone()
-            return (output, ffn_residual, bank.compact_post, bank.compact_comb), None
+            return (output, ffn_residual, out_post, out_comb), None
 
         if do_capture:
             raise ValueError("diagnostic route capture requires tokens_per_req == 1")
@@ -1647,6 +1694,7 @@ class MegaKernelTorchSession:
         tokens_per_req: int = 1,
         conv_offsets_i64: torch.Tensor | None = None,
         reset_status: bool = True,
+        skip_output_compact: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Pure-device layer execution for FULL ACLGraph capture (no locks, sync, or host reads)."""
         outputs, _ = self._run_bound_step(
@@ -1667,6 +1715,7 @@ class MegaKernelTorchSession:
             readback=False,
             allow_dynamic_stream_op=True,
             reset_status=reset_status,
+            skip_output_compact=skip_output_compact,
         )
         return outputs
 

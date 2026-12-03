@@ -11,7 +11,7 @@ import inspect
 import logging
 import threading
 from collections.abc import Callable
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
@@ -113,6 +113,9 @@ class FullGraphPlan:
     replay_count: int = 0
     last_active_rows: int = 0
     group_rep_layers: list[tuple[Any, Any]] = field(default_factory=list)
+    direct_prev_layers: frozenset[int] = frozenset()
+    direct_next_layers: frozenset[int] = frozenset()
+    rep_live_ptrs: dict[int, tuple[int, int]] = field(default_factory=dict)
 
     def set_inactive_capture_rows(self) -> None:
         self.bucket.set_active_rows(0)
@@ -181,6 +184,24 @@ class MegaKernelGraphController:
 
     def active_capture_plan(self) -> FullGraphPlan | None:
         return self._active_capture_plan.get()
+
+    def is_verified_fast_replay(self, desc: Any) -> bool:
+        """Return True when desc is a verified direct-live FULL graph step eligible to skip per-step Gloo barrier."""
+        if not self.fast_full_graph_replay or desc is None:
+            return False
+        plan = self._plans.get(desc)
+        if plan is None or not plan.direct_live_ssm or not plan.verified_once or plan.tokens_per_req != 1:
+            return False
+        return not (self.status_check_interval > 0 and (plan.replay_count + 1) % self.status_check_interval == 0)
+
+    def _resolve_capture_stream(self, manager: Any, desc: Any) -> Any:
+        stream_fn = getattr(manager, "_capture_stream", None)
+        if callable(stream_fn):
+            return stream_fn(desc)
+        capture_stream = getattr(manager, "capture_stream", None)
+        if capture_stream is not None and hasattr(capture_stream, "npu_stream"):
+            return capture_stream
+        return _current_stream(self.pool.device)
 
     def _is_target_manager(self, manager: Any) -> bool:
         if getattr(manager, "model_runner", None) is not self.runner:
@@ -291,6 +312,16 @@ class MegaKernelGraphController:
                 or tuple(recurrent_state.shape[1:]) != (heads, 128, 128)
             ):
                 raise UnsupportedDecode("KDA KV state shape or dtype incompatible with MC2 graph capture")
+
+    def _aux_hidden_state_layers(self) -> set[int]:
+        layers: set[int] = set()
+        model = getattr(self.runner, "model", None)
+        for obj in (model, getattr(model, "model", None)):
+            aux = getattr(obj, "aux_hidden_state_layers", None)
+            if aux is not None:
+                with suppress(TypeError):
+                    layers.update(int(x) for x in aux)
+        return layers
 
     def _resolve_layer_slot_groups(self) -> tuple[dict[int, Any], list[Any]]:
         kv_cache_config = getattr(self.runner, "kv_cache_config", None)
@@ -442,12 +473,33 @@ class MegaKernelGraphController:
 
             layer_bindings: dict[int, Any] = {}
             bucket = None
+            aux_layers = self._aux_hidden_state_layers()
+            direct_prev_layers: set[int] = set()
+            direct_next_layers: set[int] = set()
+            prev_entry: tuple[Any, Any, Any] | None = None
             for layer, backend in self.layer_entries:
                 gkey = layer_slot_groups[layer.layer_idx]
                 conv_state = layer.self_attn.kv_cache[0]
                 if getattr(layer.self_attn, "_conv_state_dim_first", False):
                     conv_state = conv_state.transpose(-1, -2)
                 recurrent_state = layer.self_attn.kv_cache[1]
+                direct_prev_bank = None
+                if (
+                    tokens_per_req == 1
+                    and prev_entry is not None
+                    and layer.layer_idx > 0
+                    and layer.layer_idx == prev_entry[0].layer_idx + 1
+                    and prev_entry[0].layer_idx != getattr(prev_entry[0], "num_hidden_layers", -1) - 1
+                    and getattr(backend.session, "heads_per_shard", None)
+                    == getattr(prev_entry[1].session, "heads_per_shard", None)
+                    and (getattr(backend.session, "layer_ordinal", 0) & 1)
+                    != (getattr(prev_entry[1].session, "layer_ordinal", 0) & 1)
+                    and getattr(prev_entry[2], "bank", None) is not None
+                ):
+                    direct_prev_bank = prev_entry[2].bank
+                ensure_kwargs: dict[str, Any] = {}
+                if direct_prev_bank is not None:
+                    ensure_kwargs["direct_prev_bank"] = direct_prev_bank
                 if use_direct:
                     binding = backend.session.ensure_geometry(
                         padded_rows,
@@ -455,15 +507,26 @@ class MegaKernelGraphController:
                         live_conv_state=conv_state,
                         live_recurrent_state=recurrent_state,
                         state_indices=slot_groups[gkey].state_indices_i32,
+                        **ensure_kwargs,
                     )
                 else:
-                    binding = backend.session.ensure_geometry(padded_rows, stream)
+                    binding = backend.session.ensure_geometry(padded_rows, stream, **ensure_kwargs)
                     binding.bucket.get_conv_gather_indices(int(conv_state.shape[1]))
+                if direct_prev_bank is not None and prev_entry is not None:
+                    direct_prev_layers.add(layer.layer_idx)
+                    if layer.layer_idx not in aux_layers:
+                        direct_next_layers.add(prev_entry[0].layer_idx)
                 bucket = binding.bucket
                 if tokens_per_req > 1:
                     backend.session.ensure_spec_buffers(binding, tokens_per_req)
                 layer_bindings[layer.layer_idx] = binding
+                prev_entry = (layer, backend, binding)
             assert bucket is not None
+            rep_live_ptrs: dict[int, tuple[int, int]] = {}
+            if use_direct:
+                for layer, _ in group_rep_layers:
+                    cs, rs = layer.self_attn.kv_cache
+                    rep_live_ptrs[layer.layer_idx] = (int(cs.data_ptr()), int(rs.data_ptr()))
             self.pool.pin_geometry(bucket_key)
             first_bufs = slot_groups[group_keys[0]]
             status_slab_view = (
@@ -500,14 +563,18 @@ class MegaKernelGraphController:
                 status_slab_view=status_slab_view,
                 direct_live_ssm=use_direct,
                 group_rep_layers=group_rep_layers,
+                direct_prev_layers=frozenset(direct_prev_layers),
+                direct_next_layers=frozenset(direct_next_layers),
+                rep_live_ptrs=rep_live_ptrs,
             )
             # Warmup and capture run on padding rows (-1, -1) so dummy batches never mutate KV cache.
             plan.set_inactive_capture_rows()
             logger.info(
-                "MegaKernel prepared FULL graph plan rows=%s direct_live_ssm=%s fast_replay=%s",
+                "MegaKernel prepared FULL graph plan rows=%s direct_live_ssm=%s fast_replay=%s direct_links=%s",
                 padded_rows,
                 use_direct,
                 self.fast_full_graph_replay,
+                len(direct_prev_layers),
             )
         except Exception as exc:
             prep_error = exc
@@ -555,8 +622,7 @@ class MegaKernelGraphController:
             plan: FullGraphPlan | None = None
             if _cg_mode_name(getattr(desc, "cg_mode", None)) == "FULL":
                 if warmup:
-                    stream_fn = getattr(manager, "_capture_stream", None)
-                    stream = stream_fn(desc) if callable(stream_fn) else _current_stream(controller.pool.device)
+                    stream = controller._resolve_capture_stream(manager, desc)
                     plan = controller.prepare_capture_plan(desc, stream)
                 else:
                     plan = controller._plans.get(desc)
@@ -565,6 +631,19 @@ class MegaKernelGraphController:
 
             def wrapped_forward_fn(*fn_args: Any, **fn_kwargs: Any) -> Any:
                 active_plan = plan if _cg_mode_name(getattr(desc, "cg_mode", None)) == "FULL" else None
+                if active_plan is not None and not warmup:
+                    is_cap_fn = getattr(getattr(torch, "npu", None), "is_current_stream_capturing", None)
+                    if callable(is_cap_fn) and is_cap_fn():
+                        cur_stream = _current_stream(controller.pool.device)
+                        cur_ptr = int(cur_stream.npu_stream)
+                        if cur_ptr != active_plan.stream_ptr:
+                            logger.warning(
+                                "MegaKernel FULL graph capture stream mismatch (prepared=%s, capture=%s, rows=%s); "
+                                "falling back to dynamic stream op during capture",
+                                active_plan.stream_ptr,
+                                cur_ptr,
+                                active_plan.padded_rows,
+                            )
                 token = controller._active_capture_plan.set(active_plan)
                 try:
                     return forward_fn(*fn_args, **fn_kwargs)
@@ -575,8 +654,95 @@ class MegaKernelGraphController:
 
         return wrapped_factory
 
+    def _fast_preflight_replay(self, plan: FullGraphPlan) -> tuple[bool, Any, list[tuple[Any, Any]], Exception | None]:
+        """Minimal-overhead replay preflight for verified direct-live FULL graphs (no D2H or collectives)."""
+        if not self.gate.is_pure_decode():
+            return (
+                False,
+                None,
+                [],
+                UnsupportedDecode(f"scheduler did not verify FULL replay step: {self.gate.current_step_reason()}"),
+            )
+        if self.gate.execution_mode() != "full_graph":
+            return (
+                False,
+                None,
+                [],
+                UnsupportedDecode(f"unexpected execution mode during FULL replay: {self.gate.execution_mode()}"),
+            )
+        actual_rows = int(self.gate.current_step_actual_rows())
+        physical_rows = int(self.gate.current_step_rows())
+        tokens_per_req = int(self.gate.current_step_tokens_per_req())
+        if physical_rows != plan.padded_rows or tokens_per_req != 1 or not 1 <= actual_rows <= plan.padded_rows:
+            return False, None, [], UnsupportedDecode("step geometry differs from captured FULL graph plan")
+        if _has_kv_transfer_group():
+            return False, None, [], UnsupportedDecode("MC2 adapter does not support a KV transfer connector")
+        attn_metadata = getattr(getattr(self.runner, "model_state", None), "attn_metadata", None)
+        if not isinstance(attn_metadata, dict):
+            return False, None, [], UnsupportedDecode("missing runtime attention metadata for FULL graph replay")
+        dev = self.pool.device
+        target_layers = plan.group_rep_layers if plan.group_rep_layers else self.layer_entries
+        per_layer_decoded: list[tuple[Any, Any]] = []
+        for layer, _ in target_layers:
+            attn = layer.self_attn
+            meta = attn_metadata.get(attn.prefix)
+            if (
+                meta is None
+                or getattr(meta, "pcp_context", None) is not None
+                or getattr(meta, "num_prefills", -1) != 0
+                or getattr(meta, "num_spec_decodes", -1) != 0
+                or getattr(meta, "num_decodes", -1) != actual_rows
+                or getattr(meta, "num_actual_tokens", -1) != actual_rows
+                or getattr(meta, "num_decode_tokens", -1) != actual_rows
+            ):
+                return False, None, [], UnsupportedDecode("runtime KDA metadata incompatible with fast FULL replay")
+            kv = getattr(attn, "kv_cache", None)
+            expected_ptrs = plan.rep_live_ptrs.get(layer.layer_idx)
+            if (
+                not isinstance(kv, (tuple, list))
+                or len(kv) != 2
+                or (
+                    expected_ptrs is not None
+                    and (int(kv[0].data_ptr()) != expected_ptrs[0] or int(kv[1].data_ptr()) != expected_ptrs[1])
+                )
+            ):
+                return False, None, [], UnsupportedDecode("live SSM cache pointer changed during fast FULL replay")
+            decode = getattr(meta, "non_spec_decode_metadata", None)
+            conv_meta = getattr(decode, "causal_conv1d", None)
+            conv_slots = getattr(conv_meta, "cache_indices", None)
+            rec_slots = getattr(meta, "non_spec_state_indices_tensor", None)
+            if (
+                not isinstance(conv_slots, torch.Tensor)
+                or not isinstance(rec_slots, torch.Tensor)
+                or conv_slots.ndim != 1
+                or rec_slots.ndim != 1
+                or conv_slots.numel() < actual_rows
+                or rec_slots.numel() < actual_rows
+                or conv_slots.device != dev
+                or rec_slots.device != dev
+            ):
+                return False, None, [], UnsupportedDecode("invalid state slots during fast FULL replay")
+            per_layer_decoded.append(
+                (
+                    layer,
+                    SimpleNamespace(
+                        conv_slots_i64=conv_slots,
+                        recurrent_slots_i64=rec_slots,
+                        actual_rows=actual_rows,
+                        rows=plan.padded_rows,
+                    ),
+                )
+            )
+        if not per_layer_decoded:
+            return False, None, [], UnsupportedDecode("no target layers for fast FULL replay")
+        return True, per_layer_decoded[0][1], per_layer_decoded, None
+
     def _preflight_replay(self, plan: FullGraphPlan) -> tuple[bool, Any, list[tuple[Any, Any]], Exception | None]:
-        fast_path = bool(self.fast_full_graph_replay and plan.direct_live_ssm and plan.verified_once)
+        fast_path = bool(
+            self.fast_full_graph_replay and plan.direct_live_ssm and plan.verified_once and plan.tokens_per_req == 1
+        )
+        if fast_path:
+            return self._fast_preflight_replay(plan)
         local_error: Exception | None = None
         per_layer_decoded: list[tuple[Any, Any]] = []
         scheduler_pure = bool(self.gate.is_pure_decode())
@@ -704,6 +870,7 @@ class MegaKernelGraphController:
             if need_status_check and plan.tokens_per_req == 1 and plan.status_slab_view is not None:
                 plan.status_slab_view.fill_(-(2**31))
             staged_groups: set[Any] = set()
+            prev_active = plan.last_active_rows
             for layer, decoded in decoded_entries:
                 group_key = plan.layer_slot_groups.get(layer.layer_idx, ("layer", layer.layer_idx))
                 if group_key in staged_groups:
@@ -711,13 +878,19 @@ class MegaKernelGraphController:
                 staged_groups.add(group_key)
                 slot_bufs = plan.slot_buffers_for(layer.layer_idx)
                 assert slot_bufs.state_indices_i32 is not None
-                pair_i32 = torch.stack(
-                    (decoded.conv_slots_i64[:actual_rows], decoded.recurrent_slots_i64[:actual_rows]),
-                    dim=1,
-                ).to(dtype=torch.int32)
-                slot_bufs.state_indices_i32[:actual_rows].copy_(pair_i32)
-                if actual_rows < plan.padded_rows:
-                    slot_bufs.state_indices_i32[actual_rows:].fill_(-1)
+                conv_src = decoded.conv_slots_i64[:actual_rows]
+                rec_src = decoded.recurrent_slots_i64[:actual_rows]
+                if (
+                    conv_src.data_ptr() == rec_src.data_ptr()
+                    and conv_src.dtype == rec_src.dtype
+                    and tuple(conv_src.stride()) == tuple(rec_src.stride())
+                ):
+                    slot_bufs.state_indices_i32[:actual_rows].copy_(conv_src.unsqueeze(1))
+                else:
+                    slot_bufs.state_indices_i32[:actual_rows, 0].copy_(conv_src)
+                    slot_bufs.state_indices_i32[:actual_rows, 1].copy_(rec_src)
+                if actual_rows < prev_active:
+                    slot_bufs.state_indices_i32[actual_rows:prev_active].fill_(-1)
             plan.last_active_rows = actual_rows
             return
         plan.bucket.set_active_rows(actual_rows)

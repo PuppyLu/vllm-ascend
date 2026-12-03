@@ -63,7 +63,8 @@ def _ensure_custom_ops_registered() -> None:
         ) -> None:
             fn = _MEGAKERNEL_LAYER_REGISTRY[layer_key]
             out_h, out_r, out_p, out_c = fn(positions, hidden_states, residual, post, comb)
-            out_hidden.copy_(out_h)
+            if out_h is not None:
+                out_hidden.copy_(out_h)
             if out_r is not None:
                 out_residual.copy_(out_r)
             if out_p is not None:
@@ -1101,25 +1102,38 @@ class DecodeLayerAdapter:
                 conv_state, recurrent_state = kv_cache
                 if getattr(this.self_attn, "_conv_state_dim_first", False):
                     conv_state = conv_state.transpose(-1, -2)
-                out = adapter.backend.session.forward_layer_graph(
-                    binding=binding,
-                    hidden_states=hidden_states,
-                    residual=residual,
-                    post=post,
-                    comb=comb,
-                    conv_state=conv_state,
-                    recurrent_state=recurrent_state,
-                    conv_slots_i64=slot_bufs.conv_slots_i64,
-                    rec_slots_i64=slot_bufs.rec_init_slots_i64,
-                    is_first_layer=(this.layer_idx == 0 and post is None),
-                    tokens_per_req=capture_plan.tokens_per_req,
-                    conv_offsets_i64=slot_bufs.conv_offsets_i64,
-                    reset_status=(
+                is_final_layer = this.layer_idx == this.num_hidden_layers - 1
+                direct_next_layers = getattr(capture_plan, "direct_next_layers", ())
+                produces_direct_next = (not is_final_layer) and (this.layer_idx in direct_next_layers)
+                skip_output_compact = (
+                    capture_plan.tokens_per_req == 1
+                    and (not is_final_layer)
+                    and (produces_direct_next or use_custom_op)
+                )
+                graph_kwargs: dict[str, Any] = {
+                    "binding": binding,
+                    "hidden_states": hidden_states,
+                    "residual": residual,
+                    "post": post,
+                    "comb": comb,
+                    "conv_state": conv_state,
+                    "recurrent_state": recurrent_state,
+                    "conv_slots_i64": slot_bufs.conv_slots_i64,
+                    "rec_slots_i64": slot_bufs.rec_init_slots_i64,
+                    "is_first_layer": (this.layer_idx == 0 and post is None),
+                    "tokens_per_req": capture_plan.tokens_per_req,
+                    "conv_offsets_i64": slot_bufs.conv_offsets_i64,
+                    "reset_status": (
                         getattr(capture_plan, "status_slab_view", None) is None or capture_plan.tokens_per_req > 1
                     ),
-                )
-                if this.layer_idx == this.num_hidden_layers - 1:
+                }
+                if skip_output_compact:
+                    graph_kwargs["skip_output_compact"] = True
+                out = adapter.backend.session.forward_layer_graph(**graph_kwargs)
+                if is_final_layer:
                     out = _finish_final_layer(this, out, hidden_states.device, sync_stream=False)
+                elif use_custom_op and produces_direct_next:
+                    return None, None, None, None
                 return out
 
             if not adapter.decode_evidence(this):

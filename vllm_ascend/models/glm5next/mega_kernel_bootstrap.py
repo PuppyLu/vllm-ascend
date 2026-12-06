@@ -30,10 +30,13 @@ from vllm_ascend.models.glm5next.mega_kernel_abi import (
 )
 from vllm_ascend.models.glm5next.mega_kernel_adapter import (
     DecodeLayerAdapter,
+    MegaKernelMlaBackend,
     MegaKernelModelBackend,
+    MlaDecodeLayerAdapter,
     StepDecodeCoordinator,
     benchmark_consumer_ready,
     coordinate_layer_preflight,
+    default_mla_metadata_provider,
     validate_model_path_config,
 )
 from vllm_ascend.models.glm5next.mega_kernel_collectives import (
@@ -46,11 +49,18 @@ from vllm_ascend.models.glm5next.mega_kernel_collectives import (
 from vllm_ascend.models.glm5next.mega_kernel_scheduler import V2SchedulerEvidence
 from vllm_ascend.models.glm5next.mega_kernel_torch_session import (
     Mc2SessionConfig,
+    MlaSessionConfig,
     SharedStepBufferPool,
+    create_mla_torch_session,
     create_torch_session,
     load_torch_mc2_extension,
+    load_torch_mla_extension,
 )
-from vllm_ascend.models.glm5next.mega_kernel_weights import _reuse_or_align_weights, map_static_weights
+from vllm_ascend.models.glm5next.mega_kernel_weights import (
+    _reuse_or_align_weights,
+    map_mla_static_weights,
+    map_static_weights,
+)
 
 _gate = None
 
@@ -97,6 +107,91 @@ def _layer_list(model):
     if not by_id or len(by_id) != len(found):
         raise ValueError("missing or duplicate KDA+MoE target layers")
     return [by_id[i] for i in sorted(by_id)]
+
+
+def _mla_layer_list(model):
+    from vllm_ascend.models.glm5next.model import Glm5NextDecoderLayer
+
+    found = [
+        m
+        for _, m in model.named_modules()
+        if isinstance(m, Glm5NextDecoderLayer)
+        and getattr(m, "layer_kind", None) == "mla"
+        and getattr(m, "_mlp_is_moe", False)
+        and getattr(m, "mhc", False)
+        and not getattr(m, "is_mtp_layer", True)
+    ]
+    by_id = {m.layer_idx: m for m in found}
+    if len(by_id) != len(found):
+        raise ValueError("duplicate MLA+MoE target layers")
+    return [by_id[i] for i in sorted(by_id)]
+
+
+def _mtp_block_list(mtp_model):
+    from vllm_ascend.models.glm5next.model import Glm5NextDecoderLayer
+
+    if mtp_model is None:
+        return []
+    found = [
+        m
+        for _, m in mtp_model.named_modules()
+        if isinstance(m, Glm5NextDecoderLayer)
+        and getattr(m, "layer_kind", None) == "mla"
+        and getattr(m, "_mlp_is_moe", False)
+        and getattr(m, "is_mtp_layer", False)
+    ]
+    by_id = {m.layer_idx: m for m in found}
+    if len(by_id) != len(found):
+        raise ValueError("duplicate MTP mtp_block layers")
+    return [by_id[i] for i in sorted(by_id)]
+
+
+def _build_mla_session_config(
+    layer: Any,
+    *,
+    tp_name: str,
+    ep_name: str,
+    tp_alg: str,
+    ep_alg: str,
+    ep_rank: int,
+    ep_world: int,
+    device: Any,
+    mla_mode: int = 1,
+    kda_heads_for_bank: int = 8,
+) -> MlaSessionConfig:
+    attn = layer.self_attn
+    indexer = getattr(attn, "indexer", None)
+    is_mtp = bool(getattr(layer, "is_mtp_layer", False))
+    enable_mhc = bool(getattr(layer, "mhc", False)) and not is_mtp
+    return MlaSessionConfig(
+        tp_group_name=tp_name,
+        ep_group_name=ep_name,
+        tp_algorithm=tp_alg,
+        ep_algorithm=ep_alg,
+        ep_rank=ep_rank,
+        ep_world=ep_world,
+        compute_device=device,
+        mla_mode=int(mla_mode),
+        enable_mhc=enable_mhc,
+        reduce_attn_tp=(ep_world > 1),
+        num_local_heads=int(attn.num_local_heads),
+        q_lora_rank=int(attn.q_lora_rank),
+        kv_lora_rank=int(attn.kv_lora_rank),
+        qk_nope_head_dim=int(attn.qk_nope_head_dim),
+        v_head_dim=int(attn.v_head_dim),
+        index_n_heads=int(getattr(indexer, "n_head", 32)),
+        index_head_dim=int(getattr(indexer, "head_dim", 128)),
+        index_kpool=int(getattr(indexer, "index_kpool", 4)),
+        index_topk=int(getattr(indexer, "topk_tokens", 2048)),
+        hc_mult=int(getattr(layer, "n", 4)),
+        sinkhorn_iters=int(getattr(layer, "mhc_sinkhorn_iterations", 20)),
+        rms_norm_eps=float(getattr(layer, "rms_norm_eps", 1e-6)),
+        hc_eps=float(getattr(layer, "hc_eps", 1e-6)),
+        mhc_post_mult=float(getattr(layer, "mhc_post_mult_value", 2.0)),
+        routed_scaling_factor=float(getattr(getattr(layer, "mlp", None), "routed_scaling_factor", 2.5)),
+        softmax_scale=float(getattr(attn, "scaling", 256**-0.5)),
+        kda_heads_for_bank=int(kda_heads_for_bank),
+    )
 
 
 def _check_attrs(layer, attrs, stage, world):
@@ -543,6 +638,142 @@ def bootstrap(runner: Any, config_path: str):
             )
         )
 
+    enable_mla = _opt_bool(cfg, "enable_mla", False)
+    enable_mtp = _opt_bool(cfg, "enable_mtp", False)
+    mla_mode_cfg = int(cfg.get("mla_mode", 1))
+    all_layer_backends = list(layer_backends)
+    mla_adapters: list[tuple[Any, Any]] = []
+    if enable_mla or enable_mtp:
+        mla_op, mla_prepare_fn = load_torch_mla_extension()
+        kda_heads_bank = int(layers[0].self_attn.local_num_heads) if layers else 8
+        if enable_mla:
+            mla_layers = _mla_layer_list(runner.model)
+            # Reassign layer_ordinal over sorted (KDA + MLA) backbone layers so alternating
+            # ping-pong _OutputBank slots enable zero-copy KDA <-> MLA direct_link!
+            combined_backbone = sorted(
+                [(layer.layer_idx, layer) for layer in layers] + [(layer.layer_idx, layer) for layer in mla_layers],
+                key=lambda item: item[0],
+            )
+            ordinal_by_idx = {idx: ord_i for ord_i, (idx, _) in enumerate(combined_backbone)}
+            for layer, backend in layer_backends:
+                backend.session.layer_ordinal = ordinal_by_idx[layer.layer_idx]
+            for mla_layer in mla_layers:
+                local_mla_error = None
+                try:
+                    m_weights = map_mla_static_weights(
+                        mla_layer,
+                        ep_rank=rank,
+                        ep_world=world,
+                        allow_nz=cfg.get("allow_nz") is True,
+                        expert_postprocessed=True,
+                        full_mla=(mla_mode_cfg == 1),
+                    )
+                    m_weights = _reuse_or_align_weights(m_weights, device, check_abi_tensor, aligned_copy)
+                    m_cfg = _build_mla_session_config(
+                        mla_layer,
+                        tp_name=tp_name,
+                        ep_name=ep_name,
+                        tp_alg=cfg["tp_algorithm"],
+                        ep_alg=cfg["ep_algorithm"],
+                        ep_rank=rank,
+                        ep_world=world,
+                        device=device,
+                        mla_mode=mla_mode_cfg,
+                        kda_heads_for_bank=kda_heads_bank,
+                    )
+                    m_session = create_mla_torch_session(
+                        m_cfg,
+                        layer_idx=mla_layer.layer_idx,
+                        layer_ordinal=ordinal_by_idx[mla_layer.layer_idx],
+                        static_weights=m_weights,
+                        buffer_pool=pool,
+                        op=mla_op,
+                        prepare_fn=mla_prepare_fn,
+                    )
+                    m_backend = MegaKernelMlaBackend(m_session, m_weights)
+                    m_backend.validate_static_once(mla_layer)
+                except Exception as exc:
+                    local_mla_error = exc
+                agree_or_abort(
+                    local_mla_error,
+                    control_device,
+                    control,
+                    f"MLA bootstrap layer {mla_layer.layer_idx}",
+                    scratch=pool.get_agree_scratch(),
+                )
+                if local_mla_error is not None:
+                    raise local_mla_error
+                sessions.append(m_session)
+                all_layer_backends.append((mla_layer, m_backend))
+                mla_adapters.append(
+                    (
+                        mla_layer,
+                        MlaDecodeLayerAdapter(
+                            m_backend, decode_evidence, metadata_provider=default_mla_metadata_provider
+                        ),
+                    )
+                )
+                ids.append(mla_layer.layer_idx)
+            all_layer_backends.sort(key=lambda pair: pair[0].layer_idx)
+            ids.sort()
+        if enable_mtp:
+            mtp_model = getattr(getattr(runner, "drafter", None), "model", None)
+            for mtp_block in _mtp_block_list(mtp_model):
+                local_mtp_error = None
+                try:
+                    mtp_weights = map_mla_static_weights(
+                        mtp_block,
+                        ep_rank=rank,
+                        ep_world=world,
+                        allow_nz=cfg.get("allow_nz") is True,
+                        expert_postprocessed=True,
+                        full_mla=(mla_mode_cfg == 1),
+                    )
+                    mtp_weights = _reuse_or_align_weights(mtp_weights, device, check_abi_tensor, aligned_copy)
+                    mtp_cfg = _build_mla_session_config(
+                        mtp_block,
+                        tp_name=tp_name,
+                        ep_name=ep_name,
+                        tp_alg=cfg["tp_algorithm"],
+                        ep_alg=cfg["ep_algorithm"],
+                        ep_rank=rank,
+                        ep_world=world,
+                        device=device,
+                        mla_mode=mla_mode_cfg,
+                        kda_heads_for_bank=kda_heads_bank,
+                    )
+                    mtp_session = create_mla_torch_session(
+                        mtp_cfg,
+                        layer_idx=mtp_block.layer_idx,
+                        layer_ordinal=0,
+                        static_weights=mtp_weights,
+                        buffer_pool=pool,
+                        op=mla_op,
+                        prepare_fn=mla_prepare_fn,
+                    )
+                    mtp_backend = MegaKernelMlaBackend(mtp_session, mtp_weights)
+                    mtp_backend.validate_static_once(mtp_block)
+                except Exception as exc:
+                    local_mtp_error = exc
+                agree_or_abort(
+                    local_mtp_error,
+                    control_device,
+                    control,
+                    f"MTP bootstrap layer {mtp_block.layer_idx}",
+                    scratch=pool.get_agree_scratch(),
+                )
+                if local_mtp_error is not None:
+                    raise local_mtp_error
+                sessions.append(mtp_session)
+                mla_adapters.append(
+                    (
+                        mtp_block,
+                        MlaDecodeLayerAdapter(
+                            mtp_backend, decode_evidence, metadata_provider=default_mla_metadata_provider
+                        ),
+                    )
+                )
+
     controller = None
     if use_full_graph:
         from vllm_ascend.models.glm5next.mega_kernel_graph import MegaKernelGraphController
@@ -552,7 +783,7 @@ def bootstrap(runner: Any, config_path: str):
             gate=_gate,
             coordinator=coordinator,
             pool=pool,
-            layer_entries=layer_backends,
+            layer_entries=all_layer_backends,
             abi=abi,
             world=world,
             control_device=control_device,
@@ -566,6 +797,8 @@ def bootstrap(runner: Any, config_path: str):
             _gate.set_steady_state_predicate(controller.is_verified_fast_replay)
 
     for layer, adapter in adapters:
+        adapter.install(layer, use_custom_op=use_custom_op, graph_controller=controller)
+    for layer, adapter in mla_adapters:
         adapter.install(layer, use_custom_op=use_custom_op, graph_controller=controller)
     runner._megakernel_graph_controller = controller
     runner._megakernel_sessions = sessions

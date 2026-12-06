@@ -108,14 +108,17 @@ class FullGraphPlan:
     layer_slot_groups: dict[int, Any] = field(default_factory=dict)
     slot_groups: dict[Any, SlotGroupBuffers] = field(default_factory=dict)
     status_slab_view: torch.Tensor | None = None
+    mla_status_slab_view: torch.Tensor | None = None
     direct_live_ssm: bool = False
     verified_once: bool = False
     replay_count: int = 0
     last_active_rows: int = 0
     group_rep_layers: list[tuple[Any, Any]] = field(default_factory=list)
+    mla_layers: list[tuple[Any, Any]] = field(default_factory=list)
     direct_prev_layers: frozenset[int] = frozenset()
     direct_next_layers: frozenset[int] = frozenset()
     rep_live_ptrs: dict[int, tuple[int, int]] = field(default_factory=dict)
+    mla_live_ptrs: dict[int, tuple[int, int, int]] = field(default_factory=dict)
 
     def set_inactive_capture_rows(self) -> None:
         self.bucket.set_active_rows(0)
@@ -240,8 +243,9 @@ class MegaKernelGraphController:
             if getattr(cache_cfg, "use_replayssm", False):
                 return False, 0, 0, "RecoverSSM speculative verification is unsupported"
         for layer, backend in self.layer_entries:
+            kind = getattr(layer, "layer_kind", None)
             if (
-                getattr(layer, "layer_kind", None) != "kda"
+                kind not in ("kda", "mla")
                 or getattr(layer, "_mlp_is_moe", False) is not True
                 or getattr(layer, "mhc", False) is not True
                 or getattr(layer, "is_mtp_layer", True) is not False
@@ -249,14 +253,20 @@ class MegaKernelGraphController:
             ):
                 return False, 0, 0, f"layer {getattr(layer, 'layer_idx', '?')} is unsupported"
             attn = layer.self_attn
-            if getattr(attn, "pcp_size", None) != 1 or getattr(attn, "projection_tp", None) is not None:
-                return False, 0, 0, "PCP and projection TP are unsupported"
-            if getattr(attn, "use_recoverssm", False):
-                return False, 0, 0, "RecoverSSM is unsupported"
+            if kind == "kda":
+                if getattr(attn, "pcp_size", None) != 1 or getattr(attn, "projection_tp", None) is not None:
+                    return False, 0, 0, "PCP and projection TP are unsupported"
+                if getattr(attn, "use_recoverssm", False):
+                    return False, 0, 0, "RecoverSSM is unsupported"
+                if not hasattr(backend.session, "forward_layer_graph"):
+                    return False, 0, 0, "session lacks forward_layer_graph"
+            else:
+                if int(getattr(attn, "qk_rope_head_dim", 0)) != 0:
+                    return False, 0, 0, "MLA FULL graph requires pure NoPE (qk_rope_head_dim == 0)"
+                if not hasattr(backend, "forward_layer_graph"):
+                    return False, 0, 0, "MLA backend lacks forward_layer_graph"
             if getattr(layer.mlp, "enable_eplb", False):
                 return False, 0, 0, "dynamic EPLB is unsupported"
-            if not hasattr(backend.session, "forward_layer_graph"):
-                return False, 0, 0, "session lacks forward_layer_graph"
         return True, padded_rows, tokens_per_req, "eligible"
 
     def _reserve_capture_pools(self, manager: Any) -> None:
@@ -292,6 +302,8 @@ class MegaKernelGraphController:
         del padded_rows
         for layer, backend in self.layer_entries:
             backend.validate_static_once(layer)
+            if getattr(layer, "layer_kind", None) == "mla":
+                continue
             cache = getattr(layer.self_attn, "kv_cache", None)
             if not isinstance(cache, (tuple, list)) or len(cache) != 2:
                 raise UnsupportedDecode("KDA KV state pair is unavailable during graph capture")
@@ -398,6 +410,8 @@ class MegaKernelGraphController:
         if self.direct_live_ssm and tokens_per_req == 1:
             local_direct = True
             for layer, backend in self.layer_entries:
+                if getattr(layer, "layer_kind", None) == "mla":
+                    continue
                 if getattr(layer.self_attn, "_conv_state_dim_first", False):
                     local_direct = False
                     direct_reject_reason = f"layer={layer.layer_idx} conv_state_dim_first=True"
@@ -465,11 +479,22 @@ class MegaKernelGraphController:
                 )
             seen_rep_groups: set[Any] = set()
             group_rep_layers: list[tuple[Any, Any]] = []
+            mla_layers: list[tuple[Any, Any]] = []
             for layer, backend in self.layer_entries:
+                if getattr(layer, "layer_kind", None) == "mla":
+                    mla_layers.append((layer, backend))
+                    continue
                 gkey = layer_slot_groups[layer.layer_idx]
                 if gkey not in seen_rep_groups:
                     seen_rep_groups.add(gkey)
                     group_rep_layers.append((layer, backend))
+
+            # Size MLA static block_table buffers from model max_model_len / cache block_size (min 1024 -> 128K).
+            vllm_cfg = getattr(self.runner, "vllm_config", None)
+            max_model_len = int(getattr(getattr(vllm_cfg, "model_config", None), "max_model_len", 131072) or 131072)
+            cache_blk = max(1, int(getattr(getattr(vllm_cfg, "cache_config", None), "block_size", 128) or 128))
+            mla_max_kv_blocks = max(1024, (max_model_len + cache_blk - 1) // cache_blk)
+            mla_max_idx_blocks = max(256, (mla_max_kv_blocks + 3) // 4)
 
             layer_bindings: dict[int, Any] = {}
             bucket = None
@@ -477,12 +502,9 @@ class MegaKernelGraphController:
             direct_prev_layers: set[int] = set()
             direct_next_layers: set[int] = set()
             prev_entry: tuple[Any, Any, Any] | None = None
+            mla_live_ptrs: dict[int, tuple[int, int, int]] = {}
             for layer, backend in self.layer_entries:
-                gkey = layer_slot_groups[layer.layer_idx]
-                conv_state = layer.self_attn.kv_cache[0]
-                if getattr(layer.self_attn, "_conv_state_dim_first", False):
-                    conv_state = conv_state.transpose(-1, -2)
-                recurrent_state = layer.self_attn.kv_cache[1]
+                is_mla = getattr(layer, "layer_kind", None) == "mla"
                 direct_prev_bank = None
                 if (
                     tokens_per_req == 1
@@ -500,24 +522,51 @@ class MegaKernelGraphController:
                 ensure_kwargs: dict[str, Any] = {}
                 if direct_prev_bank is not None:
                     ensure_kwargs["direct_prev_bank"] = direct_prev_bank
-                if use_direct:
+                if is_mla:
+                    from vllm_ascend.models.glm5next.mega_kernel_adapter import _extract_mla_kv_caches
+
+                    kv_cache, idx_k_cache, idx_tail_cache = _extract_mla_kv_caches(layer)
                     binding = backend.session.ensure_geometry(
                         padded_rows,
                         stream,
-                        live_conv_state=conv_state,
-                        live_recurrent_state=recurrent_state,
-                        state_indices=slot_groups[gkey].state_indices_i32,
+                        kv_cache=kv_cache,
+                        idx_k_cache=idx_k_cache,
+                        idx_tail_cache=idx_tail_cache,
+                        max_kv_blocks=mla_max_kv_blocks,
+                        max_idx_blocks=mla_max_idx_blocks,
+                        tail_bt_cols=2,
+                        total_layers_hint=max(1, len(mla_layers)),
                         **ensure_kwargs,
                     )
+                    mla_live_ptrs[layer.layer_idx] = (
+                        binding.kv_cache_ptr,
+                        binding.idx_k_cache_ptr,
+                        binding.idx_tail_cache_ptr,
+                    )
                 else:
-                    binding = backend.session.ensure_geometry(padded_rows, stream, **ensure_kwargs)
-                    binding.bucket.get_conv_gather_indices(int(conv_state.shape[1]))
+                    gkey = layer_slot_groups[layer.layer_idx]
+                    conv_state = layer.self_attn.kv_cache[0]
+                    if getattr(layer.self_attn, "_conv_state_dim_first", False):
+                        conv_state = conv_state.transpose(-1, -2)
+                    recurrent_state = layer.self_attn.kv_cache[1]
+                    if use_direct:
+                        binding = backend.session.ensure_geometry(
+                            padded_rows,
+                            stream,
+                            live_conv_state=conv_state,
+                            live_recurrent_state=recurrent_state,
+                            state_indices=slot_groups[gkey].state_indices_i32,
+                            **ensure_kwargs,
+                        )
+                    else:
+                        binding = backend.session.ensure_geometry(padded_rows, stream, **ensure_kwargs)
+                        binding.bucket.get_conv_gather_indices(int(conv_state.shape[1]))
                 if direct_prev_bank is not None and prev_entry is not None:
                     direct_prev_layers.add(layer.layer_idx)
                     if layer.layer_idx not in aux_layers:
                         direct_next_layers.add(prev_entry[0].layer_idx)
                 bucket = binding.bucket
-                if tokens_per_req > 1:
+                if tokens_per_req > 1 and not is_mla:
                     backend.session.ensure_spec_buffers(binding, tokens_per_req)
                 layer_bindings[layer.layer_idx] = binding
                 prev_entry = (layer, backend, binding)
@@ -529,22 +578,27 @@ class MegaKernelGraphController:
                     rep_live_ptrs[layer.layer_idx] = (int(cs.data_ptr()), int(rs.data_ptr()))
             self.pool.pin_geometry(bucket_key)
             first_bufs = slot_groups[group_keys[0]]
+            kda_entries = [(lyr, b) for lyr, b in self.layer_entries if getattr(lyr, "layer_kind", None) != "mla"]
             status_slab_view = (
                 _contiguous_status_slab_view(
-                    [
-                        getattr(layer_bindings[layer.layer_idx], "status_slab_slice", None)
-                        for layer, _ in self.layer_entries
-                    ],
-                    [
-                        getattr(layer_bindings[layer.layer_idx], "status_slab_owner", None)
-                        for layer, _ in self.layer_entries
-                    ],
+                    [getattr(layer_bindings[layer.layer_idx], "status_slab_slice", None) for layer, _ in kda_entries],
+                    [getattr(layer_bindings[layer.layer_idx], "status_slab_owner", None) for layer, _ in kda_entries],
                 )
-                if tokens_per_req == 1
+                if (tokens_per_req == 1 and kda_entries)
+                else None
+            )
+            mla_status_slab_view = (
+                _contiguous_status_slab_view(
+                    [getattr(layer_bindings[layer.layer_idx], "status_slab_slice", None) for layer, _ in mla_layers],
+                    [getattr(layer_bindings[layer.layer_idx], "status_slab_owner", None) for layer, _ in mla_layers],
+                )
+                if (tokens_per_req == 1 and mla_layers)
                 else None
             )
             if status_slab_view is not None:
                 status_slab_view.fill_(-(2**31))
+            if mla_status_slab_view is not None:
+                mla_status_slab_view.fill_(-(2**31))
             plan = FullGraphPlan(
                 desc=desc,
                 padded_rows=padded_rows,
@@ -561,11 +615,14 @@ class MegaKernelGraphController:
                 layer_slot_groups=layer_slot_groups,
                 slot_groups=slot_groups,
                 status_slab_view=status_slab_view,
+                mla_status_slab_view=mla_status_slab_view,
                 direct_live_ssm=use_direct,
                 group_rep_layers=group_rep_layers,
+                mla_layers=mla_layers,
                 direct_prev_layers=frozenset(direct_prev_layers),
                 direct_next_layers=frozenset(direct_next_layers),
                 rep_live_ptrs=rep_live_ptrs,
+                mla_live_ptrs=mla_live_ptrs,
             )
             # Warmup and capture run on padding rows (-1, -1) so dummy batches never mutate KV cache.
             plan.set_inactive_capture_rows()
@@ -733,8 +790,51 @@ class MegaKernelGraphController:
                     ),
                 )
             )
-        if not per_layer_decoded:
+        if not per_layer_decoded and not plan.mla_layers:
             return False, None, [], UnsupportedDecode("no target layers for fast FULL replay")
+        if plan.mla_layers:
+            from vllm_ascend.models.glm5next.mega_kernel_adapter import extract_mla_step_metadata
+
+            input_batch = self.gate.current_step_batch()
+            positions = getattr(input_batch, "positions", None)
+            if positions is None:
+                positions = getattr(getattr(self.runner, "input_buffers", None), "positions", None)
+            for layer, _ in plan.mla_layers:
+                try:
+                    mla_meta = extract_mla_step_metadata(
+                        layer, attn_metadata, positions, actual_rows=actual_rows, max_rows=plan.padded_rows
+                    )
+                except UnsupportedDecode as exc:
+                    return False, None, [], exc
+                expected_ptrs = plan.mla_live_ptrs.get(layer.layer_idx)
+                binding = plan.layer_bindings[layer.layer_idx]
+                if expected_ptrs is not None:
+                    cur_ptrs = (
+                        int(mla_meta["kv_cache"].data_ptr()),
+                        int(mla_meta["idx_k_cache"].data_ptr()),
+                        int(mla_meta["idx_tail_cache"].data_ptr()),
+                    )
+                    if cur_ptrs != expected_ptrs:
+                        return False, None, [], UnsupportedDecode("MLA KV/KPool cache pointer changed during replay")
+                if binding.block_table_buf is not None and int(mla_meta["block_table"].shape[1]) > int(
+                    binding.block_table_buf.shape[1]
+                ):
+                    return False, None, [], UnsupportedDecode("MLA block_table width exceeds pinned graph buffer")
+                if binding.idx_block_table_buf is not None and int(mla_meta["idx_block_table"].shape[1]) > int(
+                    binding.idx_block_table_buf.shape[1]
+                ):
+                    return False, None, [], UnsupportedDecode("MLA idx_block_table width exceeds pinned graph buffer")
+                per_layer_decoded.append(
+                    (
+                        layer,
+                        SimpleNamespace(
+                            is_mla=True,
+                            mla_meta=mla_meta,
+                            actual_rows=actual_rows,
+                            rows=plan.padded_rows,
+                        ),
+                    )
+                )
         return True, per_layer_decoded[0][1], per_layer_decoded, None
 
     def _preflight_replay(self, plan: FullGraphPlan) -> tuple[bool, Any, list[tuple[Any, Any]], Exception | None]:
@@ -769,7 +869,47 @@ class MegaKernelGraphController:
             group_refs: dict[Any, Any] = {}
             # Pass a list so prepare_decode_inputs defers host validation (avoiding .cpu() sync on fast path).
             pending_host_checks: list[dict[str, Any]] | None = [] if tokens_per_req == 1 else None
+            mla_positions = getattr(self.gate.current_step_batch(), "positions", None)
+            if mla_positions is None:
+                mla_positions = getattr(getattr(self.runner, "input_buffers", None), "positions", None)
             for layer, backend in target_layers:
+                if getattr(layer, "layer_kind", None) == "mla":
+                    from vllm_ascend.models.glm5next.mega_kernel_adapter import extract_mla_step_metadata
+
+                    backend.validate_static_once(layer)
+                    mla_meta = extract_mla_step_metadata(
+                        layer, attn_metadata, mla_positions, actual_rows=actual_rows, max_rows=plan.padded_rows
+                    )
+                    expected_ptrs = plan.mla_live_ptrs.get(layer.layer_idx)
+                    binding = plan.layer_bindings[layer.layer_idx]
+                    if expected_ptrs is not None:
+                        cur_ptrs = (
+                            int(mla_meta["kv_cache"].data_ptr()),
+                            int(mla_meta["idx_k_cache"].data_ptr()),
+                            int(mla_meta["idx_tail_cache"].data_ptr()),
+                        )
+                        if cur_ptrs != expected_ptrs:
+                            raise UnsupportedDecode("MLA KV/KPool cache pointer changed during FULL graph replay")
+                    if binding.block_table_buf is not None and int(mla_meta["block_table"].shape[1]) > int(
+                        binding.block_table_buf.shape[1]
+                    ):
+                        raise UnsupportedDecode("MLA block_table width exceeds pinned FULL graph buffer")
+                    if binding.idx_block_table_buf is not None and int(mla_meta["idx_block_table"].shape[1]) > int(
+                        binding.idx_block_table_buf.shape[1]
+                    ):
+                        raise UnsupportedDecode("MLA idx_block_table width exceeds pinned FULL graph buffer")
+                    per_layer_decoded.append(
+                        (
+                            layer,
+                            SimpleNamespace(
+                                is_mla=True,
+                                mla_meta=mla_meta,
+                                actual_rows=actual_rows,
+                                rows=plan.padded_rows,
+                            ),
+                        )
+                    )
+                    continue
                 decoded = prepare_decode_inputs(
                     layer,
                     step_ctx,
@@ -866,12 +1006,35 @@ class MegaKernelGraphController:
             or (not self.fast_full_graph_replay)
             or (self.status_check_interval > 0 and (plan.replay_count + 1) % self.status_check_interval == 0)
         )
+        if need_status_check and plan.tokens_per_req == 1 and plan.mla_status_slab_view is not None:
+            plan.mla_status_slab_view.fill_(-(2**31))
+        # Stage all MLA layers' pinned metadata buffers (padding-safe: row_valid=0, slot=-1 for padding rows).
+        for layer, decoded in decoded_entries:
+            if not getattr(decoded, "is_mla", False):
+                continue
+            mla_meta = decoded.mla_meta
+            backend = self._layer_backends[layer.layer_idx]
+            binding = plan.layer_bindings[layer.layer_idx]
+            backend.session.stage_step_metadata(
+                binding,
+                active_rows=actual_rows,
+                block_table=mla_meta["block_table"],
+                slot_mapping=mla_meta["slot_mapping"],
+                seq_lens=mla_meta["seq_lens"],
+                positions=mla_meta["positions"],
+                idx_block_table=mla_meta["idx_block_table"],
+                idx_slot_mapping=mla_meta["idx_slot_mapping"],
+                idx_tail_slot_mapping=mla_meta["idx_tail_slot_mapping"],
+                idx_tail_block_table=mla_meta["idx_tail_block_table"],
+                tail_ring_cap=mla_meta.get("tail_ring_cap"),
+            )
+        kda_decoded_entries = [(lyr, d) for lyr, d in decoded_entries if not getattr(d, "is_mla", False)]
         if plan.direct_live_ssm:
             if need_status_check and plan.tokens_per_req == 1 and plan.status_slab_view is not None:
                 plan.status_slab_view.fill_(-(2**31))
             staged_groups: set[Any] = set()
             prev_active = plan.last_active_rows
-            for layer, decoded in decoded_entries:
+            for layer, decoded in kda_decoded_entries:
                 group_key = plan.layer_slot_groups.get(layer.layer_idx, ("layer", layer.layer_idx))
                 if group_key in staged_groups:
                     continue
@@ -897,7 +1060,7 @@ class MegaKernelGraphController:
         if plan.tokens_per_req == 1 and plan.status_slab_view is not None:
             plan.status_slab_view.fill_(-(2**31))
         staged_groups = set()
-        for layer, decoded in decoded_entries:
+        for layer, decoded in kda_decoded_entries:
             group_key = plan.layer_slot_groups.get(layer.layer_idx, ("layer", layer.layer_idx))
             if group_key in staged_groups:
                 continue
@@ -928,14 +1091,29 @@ class MegaKernelGraphController:
             if need_status_check:
                 scratch = self.pool.get_agree_scratch()
                 local_bad = 0
-                if plan.tokens_per_req == 1 and plan.status_slab_view is not None:
-                    local_bad = int(bool(torch.any(plan.status_slab_view != 0).item()))
+                if plan.tokens_per_req == 1 and (
+                    plan.status_slab_view is not None or plan.mla_status_slab_view is not None
+                ):
+                    bad_kda = (
+                        bool(torch.any(plan.status_slab_view != 0).item())
+                        if plan.status_slab_view is not None
+                        else False
+                    )
+                    bad_mla = (
+                        bool(torch.any(plan.mla_status_slab_view != 0).item())
+                        if plan.mla_status_slab_view is not None
+                        else False
+                    )
+                    local_bad = int(bad_kda or bad_mla)
                 else:
                     checks = []
                     for layer, _ in self.layer_entries:
                         binding = plan.layer_bindings[layer.layer_idx]
-                        for status_tensor in binding.status_buffers.values():
-                            checks.append(torch.any(status_tensor != 0))
+                        if getattr(layer, "layer_kind", None) == "mla":
+                            checks.append(torch.any(binding.outputs[6] != 0))
+                        else:
+                            for status_tensor in binding.status_buffers.values():
+                                checks.append(torch.any(status_tensor != 0))
                     local_bad = int(bool(torch.any(torch.stack(checks)).item())) if checks else 0
                 flag = scratch if scratch is not None else torch.empty(1, dtype=torch.int32, device=self.control_device)
                 flag[0] = local_bad
@@ -963,6 +1141,8 @@ class MegaKernelGraphController:
         actual_rows = first_decoded.actual_rows or first_decoded.rows
         entries: list[_PendingCommit] = []
         for layer, decoded in per_layer_decoded:
+            if getattr(decoded, "is_mla", False) or getattr(layer, "layer_kind", None) == "mla":
+                continue
             backend = self._layer_backends[layer.layer_idx]
             binding = plan.layer_bindings[layer.layer_idx]
             slot_bufs = plan.slot_buffers_for(layer.layer_idx)
@@ -1008,6 +1188,14 @@ class MegaKernelGraphController:
             self.control_group,
             status_slab_view=plan.status_slab_view if plan.tokens_per_req == 1 else None,
         )
+        if plan.tokens_per_req == 1 and plan.mla_status_slab_view is not None:
+            mla_bad = int(bool(torch.any(plan.mla_status_slab_view != 0).item()))
+            flag = self.pool.get_agree_scratch()
+            flag[0] = mla_bad
+            dist.all_reduce(flag, op=torch.distributed.ReduceOp.MAX, group=self.control_group)
+            if bool(flag.item()):
+                self.pool._mark_sessions_failed()
+                raise MegaKernelCollectiveError("MLA FULL graph status check failed on at least one rank; abort job")
         for layer, _ in per_layer_decoded:
             stats = getattr(layer, "_megakernel_stats", None)
             if isinstance(stats, dict):

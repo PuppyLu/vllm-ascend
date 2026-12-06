@@ -464,11 +464,11 @@ class SessionAndPoolTests(unittest.TestCase):
     def test_load_torch_mc2_extension_checks_supports_repeatable(self):
         fake_prepare = object()
         fake_op = object()
-        fake_ops = SimpleNamespace(cann_ops_transformer=SimpleNamespace(mega_kernel_mc2_out=fake_op))
+        fake_ops = SimpleNamespace(cann_ops_transformer=SimpleNamespace(megakernel_mhc_kda_moe_out=fake_op))
         for supported, expected in ((False, None), (True, fake_prepare)):
             fake_mod = SimpleNamespace(
                 _builder=SimpleNamespace(load=lambda: None),
-                prepare_mega_kernel_mc2=fake_prepare,
+                prepare_megakernel_mhc_kda_moe=fake_prepare,
                 supports_repeatable_executor=lambda s=supported: s,
             )
             with (

@@ -26,6 +26,10 @@ from vllm_ascend.models.glm5next.mega_kernel_abi import (
     FLOAT_ATTR_NAMES,
     INT_ATTR_NAMES,
     MC2_INPUT_NAMES,
+    MLA_FLOAT_ATTR_NAMES,
+    MLA_INPUT_NAMES,
+    MLA_INT_ATTR_NAMES,
+    MLA_PROTOCOL,
     NATIVE_SHARED_PROTOCOL,
     NON_STATUS_OUTPUT_INDICES,
     PROTOCOL_STAGE_MAP,
@@ -34,6 +38,7 @@ from vllm_ascend.models.glm5next.mega_kernel_abi import (
     aligned_copy,
     aligned_empty,
     integer_attribute,
+    mla_output_specs,
     non_overlapping_positive_strides,
     reset_status_outputs,
     stage28_output_specs,
@@ -555,6 +560,32 @@ class _GeometryBucket:
         self._status_slab: torch.Tensor | None = None
         self._status_slab_cap: int = 0
         self._status_slab_used: int = 0
+        self._mla_status_slab: torch.Tensor | None = None
+        self._mla_status_slab_cap: int = 0
+        self._mla_status_slab_used: int = 0
+
+    def alloc_mla_status_slot(self, total_mla_layers_hint: int = 12) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Allocate an 8-int32 status_out slice for one MLA layer from a compact MLA-only slab.
+
+        Kept separate from KDA's 768*rows _status_slab so FULL ACLGraph status verification checks
+        every int32 element written by KDA and MLA layers with zero uninitialized gaps.
+        """
+        slot_elems = 8
+        if self._mla_status_slab is None:
+            cap = max(1, int(total_mla_layers_hint))
+            with torch.inference_mode(False):
+                self._mla_status_slab = aligned_empty((cap * slot_elems,), torch.int32, self.device)
+            self._mla_status_slab_cap = cap
+            self._mla_status_slab_used = 0
+        if self._mla_status_slab_used < self._mla_status_slab_cap:
+            slot = self._mla_status_slab_used
+            self._mla_status_slab_used += 1
+            start = slot * slot_elems
+            slc = self._mla_status_slab[start : start + slot_elems]
+            return slc, self._mla_status_slab
+        with torch.inference_mode(False):
+            slc = aligned_empty((slot_elems,), torch.int32, self.device)
+        return slc, None
 
     def alloc_status_buffers(
         self, total_layers_hint: int = 1
@@ -1948,11 +1979,20 @@ class MegaKernelTorchSession:
 
 def load_torch_mc2_extension(*, load_module: bool = True):
     """Load the custom ACLNN-backed Torch NPU extension once per worker."""
-    module = importlib.import_module("cann_ops_transformer_custom.ops.attention.mega_kernel_mc2.mega_kernel_mc2")
-    if load_module:
-        module._builder.load()
-    op = torch.ops.cann_ops_transformer.mega_kernel_mc2_out
-    prepare_fn = getattr(module, "prepare_mega_kernel_mc2", None)
+    try:
+        module = importlib.import_module(
+            "cann_ops_transformer_custom.ops.attention.megakernel_mhc_kda_moe.megakernel_mhc_kda_moe"
+        )
+        if load_module:
+            module._builder.load()
+        op = torch.ops.cann_ops_transformer.megakernel_mhc_kda_moe_out
+        prepare_fn = getattr(module, "prepare_megakernel_mhc_kda_moe", None)
+    except (ImportError, AttributeError):
+        module = importlib.import_module("cann_ops_transformer_custom.ops.attention.mega_kernel_mc2.mega_kernel_mc2")
+        if load_module:
+            module._builder.load()
+        op = torch.ops.cann_ops_transformer.mega_kernel_mc2_out
+        prepare_fn = getattr(module, "prepare_mega_kernel_mc2", None)
     if load_module and prepare_fn is not None:
         supports_fn = getattr(module, "supports_repeatable_executor", None)
         if callable(supports_fn) and not supports_fn():
@@ -1985,4 +2025,489 @@ def create_torch_session(
         static_weights=static_weights,
         attrs=attrs,
         buffer_pool=buffer_pool,
+    )
+
+
+def load_torch_mla_extension(*, load_module: bool = True):
+    """Load the custom MegakernelMhcMlaMoe Torch NPU extension once per worker."""
+    module = importlib.import_module(
+        "cann_ops_transformer_custom.ops.attention.megakernel_mhc_mla_moe.megakernel_mhc_mla_moe"
+    )
+    if load_module:
+        module._builder.load()
+    op = torch.ops.cann_ops_transformer.megakernel_mhc_mla_moe_out
+    prepare_fn = getattr(module, "prepare_megakernel_mhc_mla_moe", None)
+    if load_module and prepare_fn is not None:
+        supports_fn = getattr(module, "supports_repeatable_executor", None)
+        if callable(supports_fn) and not supports_fn():
+            prepare_fn = None
+    return op, prepare_fn
+
+
+@dataclass(frozen=True)
+class MlaSessionConfig:
+    """Configuration for one MegakernelMhcMlaMoe layer session (backbone MLA or MTP mtp_block)."""
+
+    tp_group_name: str
+    ep_group_name: str
+    tp_algorithm: str
+    ep_algorithm: str
+    ep_rank: int
+    ep_world: int
+    compute_device: Any
+    mla_mode: int = 1
+    enable_mhc: bool = True
+    reduce_attn_tp: bool = True
+    num_local_heads: int = 8
+    q_lora_rank: int = 1536
+    kv_lora_rank: int = 512
+    qk_nope_head_dim: int = 256
+    v_head_dim: int = 256
+    index_n_heads: int = 32
+    index_head_dim: int = 128
+    index_kpool: int = 4
+    index_topk: int = 2048
+    hc_mult: int = 4
+    sinkhorn_iters: int = 20
+    rms_norm_eps: float = 1e-6
+    hc_eps: float = 1e-6
+    mhc_post_mult: float = 2.0
+    swiglu_limit: float = 10.0
+    routed_scaling_factor: float = 2.5
+    softmax_scale: float = 0.0625
+    kda_heads_for_bank: int = 8
+    protocol: str = MLA_PROTOCOL
+
+
+@dataclass
+class MlaGeometryBinding:
+    """Pinned static NPU tensors and repeatable ACLNN executor for one (rows, stream) geometry."""
+
+    rows: int
+    stream_ptr: int
+    bucket: _GeometryBucket
+    bank: _OutputBank | None
+    direct_prev_bank: _OutputBank | None
+    x_buf: torch.Tensor
+    residual_buf: torch.Tensor
+    post_h_res_buf: torch.Tensor | None
+    post_h_post_buf: torch.Tensor | None
+    row_valid_buf: torch.Tensor
+    block_table_buf: torch.Tensor | None
+    slot_mapping_buf: torch.Tensor | None
+    seq_lens_buf: torch.Tensor | None
+    positions_buf: torch.Tensor | None
+    idx_block_table_buf: torch.Tensor | None
+    idx_slot_mapping_buf: torch.Tensor | None
+    idx_tail_slot_mapping_buf: torch.Tensor | None
+    idx_tail_block_table_buf: torch.Tensor | None
+    outputs: list[torch.Tensor]
+    status_slab_slice: torch.Tensor | None
+    status_slab_owner: torch.Tensor | None
+    prepared_handle: Any
+    kv_cache_ptr: int = 0
+    idx_k_cache_ptr: int = 0
+    idx_tail_cache_ptr: int = 0
+    tail_ring_cap: int = 4
+    tail_page_rows: int = 4
+
+
+class MegaKernelMlaTorchSession:
+    """Manages MegakernelMhcMlaMoe execution sharing SharedStepBufferPool with KDA layers.
+
+    Supports both:
+      - Backbone 11 MLA+MoE+mHC layers (enable_mhc=True, ping-pong _OutputBank direct_link
+        with adjacent KDA layers and shared _status_slab / shared_workspace).
+      - MTP mtp_block (enable_mhc=False, returns unsummed (y, ffn_residual) to shared_head).
+    """
+
+    def __init__(
+        self,
+        config: MlaSessionConfig,
+        *,
+        layer_idx: int,
+        layer_ordinal: int,
+        static_weights: Mapping[str, Any],
+        buffer_pool: SharedStepBufferPool,
+        op: Any,
+        prepare_fn: Any,
+    ) -> None:
+        self.config = config
+        self.layer_idx = int(layer_idx)
+        self.layer_ordinal = int(layer_ordinal)
+        self.heads_per_shard = int(config.kda_heads_for_bank)
+        self.static_weights = dict(static_weights)
+        self.pool = buffer_pool
+        self.op = op
+        self.prepare_fn = prepare_fn
+        self._bindings: dict[tuple[int, int, int, int, int, int], MlaGeometryBinding] = {}
+        self._lock = threading.Lock()
+
+    def _int_attrs(self) -> list[int]:
+        c = self.config
+        values = {
+            "mla_mode": int(c.mla_mode),
+            "enable_mhc": 1 if c.enable_mhc else 0,
+            "reduce_attn_tp": 1 if c.reduce_attn_tp else 0,
+            "hc_mult": int(c.hc_mult),
+            "sinkhorn_iters": int(c.sinkhorn_iters),
+            "num_local_heads": int(c.num_local_heads),
+            "q_lora_rank": int(c.q_lora_rank),
+            "kv_lora_rank": int(c.kv_lora_rank),
+            "qk_nope_head_dim": int(c.qk_nope_head_dim),
+            "v_head_dim": int(c.v_head_dim),
+            "index_n_heads": int(c.index_n_heads),
+            "index_head_dim": int(c.index_head_dim),
+            "index_kpool": int(c.index_kpool),
+            "index_topk": int(c.index_topk),
+            "ep_world_size": int(c.ep_world),
+        }
+        return [values[name] for name in MLA_INT_ATTR_NAMES]
+
+    def _float_attrs(self) -> list[float]:
+        c = self.config
+        values = {
+            "rms_norm_eps": float(c.rms_norm_eps),
+            "hc_eps": float(c.hc_eps),
+            "mhc_post_mult": float(c.mhc_post_mult),
+            "swiglu_limit": float(c.swiglu_limit),
+            "routed_scaling_factor": float(c.routed_scaling_factor),
+            "softmax_scale": float(c.softmax_scale),
+        }
+        return [values[name] for name in MLA_FLOAT_ATTR_NAMES]
+
+    def ensure_geometry(
+        self,
+        rows: int,
+        stream: Any,
+        *,
+        kv_cache: torch.Tensor | None = None,
+        idx_k_cache: torch.Tensor | None = None,
+        idx_tail_cache: torch.Tensor | None = None,
+        max_kv_blocks: int = 1024,
+        max_idx_blocks: int = 256,
+        tail_bt_cols: int = 2,
+        tail_ring_cap: int = 4,
+        tail_page_rows: int = 4,
+        direct_prev_bank: _OutputBank | None = None,
+        total_layers_hint: int = 12,
+    ) -> MlaGeometryBinding:
+        stream_ptr = int(stream.npu_stream) if hasattr(stream, "npu_stream") else 0
+        # If real vLLM tail_cache has page-padded stride(0) > shape[1] * 256, expose a zero-copy
+        # contiguous [num_blocks, page_rows, 256] view so ACLNN & device addressing match page_rows!
+        bound_tail_cache = idx_tail_cache
+        eff_page_rows = int(tail_page_rows)
+        eff_ring_cap = int(tail_ring_cap)
+        if bound_tail_cache is not None and bound_tail_cache.ndim == 3 and bound_tail_cache.shape[2] == 256:
+            eff_ring_cap = max(eff_ring_cap, int(bound_tail_cache.shape[1]))
+            s0 = int(bound_tail_cache.stride(0))
+            if s0 % 256 == 0 and s0 > int(bound_tail_cache.shape[1]) * 256:
+                eff_page_rows = s0 // 256
+                bound_tail_cache = bound_tail_cache.as_strided(
+                    (int(bound_tail_cache.shape[0]), eff_page_rows, 256),
+                    (s0, 256, 1),
+                )
+            else:
+                eff_page_rows = int(bound_tail_cache.shape[1])
+        kv_ptr = int(kv_cache.data_ptr()) if kv_cache is not None else 0
+        ik_ptr = int(idx_k_cache.data_ptr()) if idx_k_cache is not None else 0
+        it_ptr = int(bound_tail_cache.data_ptr()) if bound_tail_cache is not None else 0
+        prev_id = id(direct_prev_bank) if direct_prev_bank is not None else 0
+        key = (int(rows), stream_ptr, kv_ptr, ik_ptr, it_ptr, prev_id)
+        with self._lock:
+            existing = self._bindings.get(key)
+            if existing is not None:
+                return existing
+
+            c = self.config
+            dev = self.pool.device
+            bucket = self.pool.get_or_create_bucket(int(rows), stream_ptr)
+
+            # Share ping-pong _OutputBank with adjacent KDA layers when enable_mhc=True so
+            # KDA -> MLA -> KDA exchanges y ([rows, 4096]) and ffn_residual ([rows, 4, 4096]) zero-copy!
+            bank: _OutputBank | None = None
+            if c.enable_mhc:
+                bank_key = (self.heads_per_shard, self.layer_ordinal & 1)
+                bank = bucket.output_banks.get(bank_key)
+                if bank is None:
+                    bank = _OutputBank(self.heads_per_shard, int(rows), dev)
+                    bucket.output_banks[bank_key] = bank
+
+            # Allocate exact 8-int32 status_out from compact MLA status slab (0 uninitialized tail gaps!).
+            status_slice, status_owner = bucket.alloc_mla_status_slot(total_mla_layers_hint=total_layers_hint)
+            status_out = status_slice
+            status_out.zero_()
+
+            specs = mla_output_specs(int(rows), enable_mhc=c.enable_mhc)
+            if bank is not None:
+                y_out = bank.non_status[37].view(int(rows), 4096)
+                res_out = bank.non_status[15].view(int(rows), 4, 4096)
+                post_out = bank.compact_post.view(int(rows), 4, 1)
+                comb_out = bank.compact_comb.view(int(rows), 4, 4)
+            else:
+                y_out = aligned_empty(specs[0][0], specs[0][1], dev)
+                res_out = aligned_empty(specs[1][0], specs[1][1], dev)
+                post_out = aligned_empty(specs[2][0], specs[2][1], dev)
+                comb_out = aligned_empty(specs[3][0], specs[3][1], dev)
+            route_ids_out = aligned_empty(specs[4][0], specs[4][1], dev)
+            route_w_out = aligned_empty(specs[5][0], specs[5][1], dev)
+            outputs = [y_out, res_out, post_out, comb_out, route_ids_out, route_w_out, status_out]
+
+            # Static input buffers (zero-copy from direct_prev_bank for KDA -> MLA!)
+            if direct_prev_bank is not None and c.enable_mhc:
+                x_buf = direct_prev_bank.non_status[37].view(int(rows), 4096)
+                residual_buf = direct_prev_bank.non_status[15].view(int(rows), 4, 4096)
+            else:
+                x_buf = aligned_empty((int(rows), 4096), torch.bfloat16, dev)
+                residual_buf = aligned_empty(
+                    (int(rows), 4, 4096) if c.enable_mhc else (int(rows), 4096), torch.bfloat16, dev
+                )
+            post_h_res_buf = aligned_empty((int(rows), 4, 4), torch.float32, dev) if c.enable_mhc else None
+            post_h_post_buf = aligned_empty((int(rows), 4, 1), torch.float32, dev) if c.enable_mhc else None
+            row_valid_buf = aligned_empty((int(rows),), torch.int32, dev)
+            row_valid_buf.zero_()
+
+            # Static FULL_MLA metadata pointers (padding-safe defaults: slot=-1, seq_len=0)
+            block_table_buf = slot_mapping_buf = seq_lens_buf = positions_buf = None
+            idx_block_table_buf = idx_slot_mapping_buf = idx_tail_slot_mapping_buf = idx_tail_block_table_buf = None
+            if c.mla_mode == 1:
+                block_table_buf = aligned_empty((int(rows), max(1, int(max_kv_blocks))), torch.int32, dev).zero_()
+                slot_mapping_buf = aligned_empty((int(rows),), torch.int64, dev).fill_(-1)
+                seq_lens_buf = aligned_empty((int(rows),), torch.int32, dev).zero_()
+                positions_buf = aligned_empty((int(rows),), torch.int32, dev).zero_()
+                idx_block_table_buf = aligned_empty((int(rows), max(1, int(max_idx_blocks))), torch.int32, dev).zero_()
+                idx_slot_mapping_buf = aligned_empty((int(rows),), torch.int64, dev).fill_(-1)
+                idx_tail_slot_mapping_buf = aligned_empty((int(rows),), torch.int64, dev).fill_(-1)
+                eff_tail_cols = int(tail_bt_cols) if int(tail_bt_cols) in (1, 2) else max(4, c.index_kpool)
+                idx_tail_block_table_buf = aligned_empty((int(rows), eff_tail_cols), torch.int32, dev).zero_()
+
+            dynamic_inputs: dict[str, torch.Tensor | None] = {
+                "x": x_buf,
+                "residual": residual_buf,
+                "post_h_res": post_h_res_buf,
+                "post_h_post": post_h_post_buf,
+                "row_valid": row_valid_buf,
+                "kv_cache": kv_cache,
+                "block_table": block_table_buf,
+                "slot_mapping": slot_mapping_buf,
+                "seq_lens": seq_lens_buf,
+                "positions": positions_buf,
+                "idx_k_cache": idx_k_cache,
+                "idx_tail_cache": bound_tail_cache,
+                "idx_block_table": idx_block_table_buf,
+                "idx_slot_mapping": idx_slot_mapping_buf,
+                "idx_tail_slot_mapping": idx_tail_slot_mapping_buf,
+                "idx_tail_block_table": idx_tail_block_table_buf,
+            }
+            ordered_inputs = [
+                dynamic_inputs[name] if name in dynamic_inputs else self.static_weights.get(name)
+                for name in MLA_INPUT_NAMES
+            ]
+
+            prepared_handle = None
+            if self.prepare_fn is not None:
+                prepared_handle = self.prepare_fn(
+                    ordered_inputs,
+                    outputs,
+                    self._int_attrs(),
+                    self._float_attrs(),
+                    c.tp_group_name,
+                    c.ep_group_name,
+                    c.tp_algorithm,
+                    c.ep_algorithm,
+                    c.ep_rank,
+                    bucket.shared_workspace,
+                )
+                ws = prepared_handle.workspace() if hasattr(prepared_handle, "workspace") else None
+                bucket.shared_workspace = _merge_workspace(bucket.shared_workspace, bucket.extra_workspaces, ws)
+
+            binding = MlaGeometryBinding(
+                rows=int(rows),
+                stream_ptr=stream_ptr,
+                bucket=bucket,
+                bank=bank,
+                direct_prev_bank=direct_prev_bank,
+                x_buf=x_buf,
+                residual_buf=residual_buf,
+                post_h_res_buf=post_h_res_buf,
+                post_h_post_buf=post_h_post_buf,
+                row_valid_buf=row_valid_buf,
+                block_table_buf=block_table_buf,
+                slot_mapping_buf=slot_mapping_buf,
+                seq_lens_buf=seq_lens_buf,
+                positions_buf=positions_buf,
+                idx_block_table_buf=idx_block_table_buf,
+                idx_slot_mapping_buf=idx_slot_mapping_buf,
+                idx_tail_slot_mapping_buf=idx_tail_slot_mapping_buf,
+                idx_tail_block_table_buf=idx_tail_block_table_buf,
+                outputs=outputs,
+                status_slab_slice=status_slice,
+                status_slab_owner=status_owner,
+                prepared_handle=prepared_handle,
+                kv_cache_ptr=kv_ptr,
+                idx_k_cache_ptr=ik_ptr,
+                idx_tail_cache_ptr=it_ptr,
+                tail_ring_cap=eff_ring_cap,
+                tail_page_rows=eff_page_rows,
+            )
+            self._bindings[key] = binding
+            return binding
+
+    def stage_step_metadata(
+        self,
+        binding: MlaGeometryBinding,
+        *,
+        active_rows: int,
+        block_table: torch.Tensor | None = None,
+        slot_mapping: torch.Tensor | None = None,
+        seq_lens: torch.Tensor | None = None,
+        positions: torch.Tensor | None = None,
+        idx_block_table: torch.Tensor | None = None,
+        idx_slot_mapping: torch.Tensor | None = None,
+        idx_tail_slot_mapping: torch.Tensor | None = None,
+        idx_tail_block_table: torch.Tensor | None = None,
+        tail_ring_cap: int | None = None,
+    ) -> None:
+        """Stage per-step dynamic metadata into static NPU pointers before FULL_GRAPH replay.
+
+        Guarantees padding safety: rows >= active_rows always have row_valid=0, slot=-1, seq_len=0.
+        Refuses silent block_table truncation (raises ValueError if incoming width > static buffer).
+        Zero D2H syncs, zero dynamic allocations.
+        """
+        rows = binding.rows
+        n = max(0, min(int(active_rows), rows))
+        binding.row_valid_buf.zero_()
+        if n > 0:
+            binding.row_valid_buf[:n].fill_(1)
+        if binding.slot_mapping_buf is not None:
+            binding.slot_mapping_buf.fill_(-1)
+            if slot_mapping is not None and n > 0:
+                binding.slot_mapping_buf[:n].copy_(slot_mapping[:n].to(torch.int64))
+        if binding.seq_lens_buf is not None:
+            binding.seq_lens_buf.zero_()
+            if seq_lens is not None and n > 0:
+                binding.seq_lens_buf[:n].copy_(seq_lens[:n].to(torch.int32))
+        if binding.positions_buf is not None:
+            binding.positions_buf.zero_()
+            if positions is not None and n > 0:
+                binding.positions_buf[:n].copy_(positions[:n].to(torch.int32))
+        if binding.block_table_buf is not None and block_table is not None and n > 0:
+            src_cols = int(block_table.shape[1])
+            buf_cols = int(binding.block_table_buf.shape[1])
+            if src_cols > buf_cols:
+                raise ValueError(f"MLA block_table width ({src_cols}) exceeds pinned graph buffer ({buf_cols})")
+            binding.block_table_buf[:n, :src_cols].copy_(block_table[:n, :src_cols].to(torch.int32))
+        if binding.idx_slot_mapping_buf is not None:
+            binding.idx_slot_mapping_buf.fill_(-1)
+            if idx_slot_mapping is not None and n > 0:
+                binding.idx_slot_mapping_buf[:n].copy_(idx_slot_mapping[:n].to(torch.int64))
+        if binding.idx_tail_slot_mapping_buf is not None:
+            binding.idx_tail_slot_mapping_buf.fill_(-1)
+            if idx_tail_slot_mapping is not None and n > 0:
+                binding.idx_tail_slot_mapping_buf[:n].copy_(idx_tail_slot_mapping[:n].to(torch.int64))
+        if binding.idx_block_table_buf is not None and idx_block_table is not None and n > 0:
+            src_cols = int(idx_block_table.shape[1])
+            buf_cols = int(binding.idx_block_table_buf.shape[1])
+            if src_cols > buf_cols:
+                raise ValueError(f"MLA idx_block_table width ({src_cols}) exceeds pinned graph buffer ({buf_cols})")
+            binding.idx_block_table_buf[:n, :src_cols].copy_(idx_block_table[:n, :src_cols].to(torch.int32))
+        if binding.idx_tail_block_table_buf is not None and idx_tail_block_table is not None and n > 0:
+            src_cols = int(idx_tail_block_table.shape[1])
+            buf_cols = int(binding.idx_tail_block_table_buf.shape[1])
+            if buf_cols == 2 and src_cols == 1:
+                ring_cap = int(tail_ring_cap) if tail_ring_cap is not None else int(binding.tail_ring_cap)
+                binding.idx_tail_block_table_buf[:n, 0].copy_(idx_tail_block_table[:n, 0].to(torch.int32))
+                binding.idx_tail_block_table_buf[:n, 1].fill_(ring_cap)
+            else:
+                if src_cols > buf_cols:
+                    raise ValueError(
+                        f"MLA idx_tail_block_table width ({src_cols}) exceeds pinned graph buffer ({buf_cols})"
+                    )
+                binding.idx_tail_block_table_buf[:n, :src_cols].copy_(
+                    idx_tail_block_table[:n, :src_cols].to(torch.int32)
+                )
+
+    def run_binding(
+        self,
+        binding: MlaGeometryBinding,
+        *,
+        hidden_states: torch.Tensor | None = None,
+        residual: torch.Tensor | None = None,
+        post: torch.Tensor | None = None,
+        comb: torch.Tensor | None = None,
+        copy_outputs_to_bank_padded: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        """Launch MegakernelMhcMlaMoe on pinned static buffers (graph-capturable, 0 syncs)."""
+        c = self.config
+        if hidden_states is not None and hidden_states.data_ptr() != binding.x_buf.data_ptr():
+            binding.x_buf.copy_(hidden_states)
+        if not c.enable_mhc and residual is None:
+            # Real Glm5NextMultiTokenPredictorLayer calls mtp_block(..., residual=None);
+            # Glm5NextDecoderLayer sets residual = hidden_states prior to input_layernorm!
+            src_res = hidden_states if hidden_states is not None else binding.x_buf
+            if src_res.data_ptr() != binding.residual_buf.data_ptr():
+                binding.residual_buf.copy_(src_res)
+        elif residual is not None and residual.data_ptr() != binding.residual_buf.data_ptr():
+            binding.residual_buf.copy_(residual)
+        if c.enable_mhc:
+            if binding.direct_prev_bank is not None and post is None and comb is None:
+                # Direct link from KDA _OutputBank: compact [rows, 4] / [rows, 16] view
+                assert binding.post_h_post_buf is not None and binding.post_h_res_buf is not None
+                binding.post_h_post_buf.view(binding.rows, 4).copy_(binding.direct_prev_bank.non_status[17][:, :4])
+                binding.post_h_res_buf.view(binding.rows, 16).copy_(binding.direct_prev_bank.non_status[18][:, :16])
+            else:
+                if post is not None and binding.post_h_post_buf is not None:
+                    binding.post_h_post_buf.copy_(post.view_as(binding.post_h_post_buf))
+                if comb is not None and binding.post_h_res_buf is not None:
+                    binding.post_h_res_buf.copy_(comb.view_as(binding.post_h_res_buf))
+
+        if binding.prepared_handle is not None:
+            binding.prepared_handle.run()
+        else:
+            raise RuntimeError("MegaKernelMlaTorchSession requires repeatable prepared executor")
+
+        y_out, res_out, post_out, comb_out = (
+            binding.outputs[0],
+            binding.outputs[1],
+            binding.outputs[2],
+            binding.outputs[3],
+        )
+        if c.enable_mhc and copy_outputs_to_bank_padded and binding.bank is not None:
+            # Mirror compact ffn_post/ffn_comb into KDA's 512B-padded bank[17]/[18] for MLA -> KDA direct_link!
+            binding.bank.non_status[17][:, :4].copy_(post_out.view(binding.rows, 4))
+            binding.bank.non_status[18][:, :16].copy_(comb_out.view(binding.rows, 16))
+        if not c.enable_mhc:
+            # MTP mtp_block contract: return unsummed (y, ffn_residual, None, None) to shared_head.norm!
+            return y_out, res_out, None, None
+        return y_out, res_out, post_out, comb_out
+
+    def close(self) -> None:
+        with self._lock:
+            for binding in self._bindings.values():
+                if binding.prepared_handle is not None and hasattr(binding.prepared_handle, "close"):
+                    binding.prepared_handle.close()
+            self._bindings.clear()
+
+
+def create_mla_torch_session(
+    config: MlaSessionConfig,
+    *,
+    layer_idx: int,
+    layer_ordinal: int,
+    static_weights: Mapping[str, Any],
+    buffer_pool: SharedStepBufferPool,
+    op: Any = None,
+    prepare_fn: Any = None,
+) -> MegaKernelMlaTorchSession:
+    """Create a production MegakernelMhcMlaMoe Torch session sharing buffer_pool with KDA."""
+    if op is None:
+        op, prepare_fn = load_torch_mla_extension()
+    return MegaKernelMlaTorchSession(
+        config,
+        layer_idx=layer_idx,
+        layer_ordinal=layer_ordinal,
+        static_weights=static_weights,
+        buffer_pool=buffer_pool,
+        op=op,
+        prepare_fn=prepare_fn,
     )

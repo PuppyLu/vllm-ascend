@@ -688,17 +688,133 @@ def tensor_sha256(named_tensors) -> bytes:
 
 
 def expert_bank_digest(inputs: dict[str, Any]) -> str:
-    val = inputs.get("batch_expert_weight")
-    if not isinstance(val, torch.Tensor) or val.dtype not in (torch.int8, torch.bfloat16):
-        raise ValueError("invalid expert bank dtype")
-    fields = (
-        ("batch_expert_weight", "batch_expert_down_weight")
-        if val.dtype == torch.bfloat16
-        else (
+    if "batch_expert_weight" in inputs:
+        up_k, up_s, dn_k, dn_s = (
             "batch_expert_weight",
             "batch_expert_channel_scale",
             "batch_expert_down_weight",
             "batch_expert_down_channel_scale",
         )
-    )
+    else:
+        up_k, up_s, dn_k, dn_s = (
+            "routed_gate_up_weight",
+            "routed_gate_up_scale",
+            "routed_down_weight",
+            "routed_down_scale",
+        )
+    val = inputs.get(up_k)
+    if not isinstance(val, torch.Tensor) or val.dtype not in (torch.int8, torch.bfloat16):
+        raise ValueError("invalid expert bank dtype")
+    fields = (up_k, dn_k) if val.dtype == torch.bfloat16 else (up_k, up_s, dn_k, dn_s)
     return tensor_sha256((name, _expert_hash_view(inputs, name)) for name in fields).hex()
+
+
+# --- MegakernelMhcMlaMoe (11 backbone MLA+MoE+mHC layers & MTP mtp_block) ---
+MLA_PROTOCOL = "megakernel-mhc-mla-moe-v1"
+
+MLA_INPUT_NAMES = (
+    # Core MOE_TAIL inputs (0..18)
+    "x",
+    "residual",
+    "post_h_res",
+    "post_h_post",
+    "row_valid",
+    "ffn_hc_fn",
+    "ffn_hc_scale",
+    "ffn_hc_base",
+    "ffn_norm_weight",
+    "router_weight",
+    "router_bias",
+    "shared_gate_up_weight",
+    "shared_gate_up_scale",
+    "shared_down_weight",
+    "shared_down_scale",
+    "routed_gate_up_weight",
+    "routed_gate_up_scale",
+    "routed_down_weight",
+    "routed_down_scale",
+    # Optional FULL_MLA + KPool-4 Indexer inputs (19..50)
+    "attn_hc_fn",
+    "attn_hc_scale",
+    "attn_hc_base",
+    "input_norm_weight",
+    "qkv_a_weight",
+    "qkv_a_scale",
+    "q_a_norm_weight",
+    "kv_a_norm_weight",
+    "q_b_weight",
+    "q_b_scale",
+    "w_uk",
+    "w_uv",
+    "o_weight",
+    "o_scale",
+    "kv_cache",
+    "block_table",
+    "slot_mapping",
+    "seq_lens",
+    "positions",
+    "idx_wq_b_weight",
+    "idx_wq_b_scale",
+    "idx_wk_weights_proj",
+    "idx_k_norm_weight",
+    "idx_k_norm_bias",
+    "idx_compress_gate",
+    "idx_compress_ape",
+    "idx_k_cache",
+    "idx_tail_cache",
+    "idx_block_table",
+    "idx_slot_mapping",
+    "idx_tail_slot_mapping",
+    "idx_tail_block_table",
+)
+
+MLA_OUTPUT_NAMES = (
+    "y",
+    "ffn_residual",
+    "ffn_post",
+    "ffn_comb",
+    "route_ids",
+    "route_weights",
+    "status_out",
+)
+
+MLA_INT_ATTR_NAMES = (
+    "mla_mode",
+    "enable_mhc",
+    "reduce_attn_tp",
+    "hc_mult",
+    "sinkhorn_iters",
+    "num_local_heads",
+    "q_lora_rank",
+    "kv_lora_rank",
+    "qk_nope_head_dim",
+    "v_head_dim",
+    "index_n_heads",
+    "index_head_dim",
+    "index_kpool",
+    "index_topk",
+    "ep_world_size",
+)
+
+MLA_FLOAT_ATTR_NAMES = (
+    "rms_norm_eps",
+    "hc_eps",
+    "mhc_post_mult",
+    "swiglu_limit",
+    "routed_scaling_factor",
+    "softmax_scale",
+)
+
+
+def mla_output_specs(rows: int, *, enable_mhc: bool) -> tuple[tuple[tuple[int, ...], torch.dtype], ...]:
+    """Return output (shape, dtype) specs for MegakernelMhcMlaMoe (7 compact outputs)."""
+    res_shape = (rows, 4, _MODEL_HIDDEN) if enable_mhc else (rows, _MODEL_HIDDEN)
+    return (
+        ((rows, _MODEL_HIDDEN), torch.bfloat16),  # y
+        (res_shape, torch.bfloat16),  # ffn_residual
+        ((rows, 4, 1), torch.float32),  # ffn_post
+        ((rows, 4, 4), torch.float32),  # ffn_comb
+        ((rows, 8), torch.int32),  # route_ids
+        ((rows, 8), torch.float32),  # route_weights
+        ((8,), torch.int32),  # status_out
+    )

@@ -115,7 +115,12 @@ def _reuse_or_align_weights(weights, device, check_tensor, aligned_copy):
         if not isinstance(value, torch.Tensor):
             mapped[name] = value
             continue
-        if name in ("batch_expert_weight", "batch_expert_down_weight"):
+        if name in (
+            "batch_expert_weight",
+            "batch_expert_down_weight",
+            "routed_gate_up_weight",
+            "routed_down_weight",
+        ):
             # Prefill owns this storage. Fail on invalid alignment, padding,
             # layout or aliasing instead of allocating another expert bank.
             _validate_native_expert(value)
@@ -168,14 +173,16 @@ def _dynamic_scheme(module, expected):
     )
 
 
-def _scale(module, name, shape, *, allow_nz, projection=False):
+def _scale(module, name, shape, *, allow_nz, projection=False, allow_fp32_projection=False):
     value = _nd(_tensor(module, name), name, allow_nz=allow_nz)
     if tuple(value.shape) != tuple(shape) or value.dtype not in (torch.bfloat16, torch.float32):
         raise WeightContractError(f"{name}: unsupported scale shape or dtype")
     if not bool(torch.isfinite(value).all().item()) or bool(torch.any(value < 0).item()):
         raise WeightContractError(f"{name}: non-finite or negative scale")
     if projection:
-        # MC2 INT8 projection scale ABI is BF16. Refuse lossy conversion.
+        if allow_fp32_projection and value.dtype == torch.float32:
+            return value.contiguous()
+        # MC2 KDA INT8 projection scale ABI is BF16. Refuse lossy conversion.
         converted = value.to(torch.bfloat16)
         if not bool(torch.equal(converted.float(), value.float())):
             raise WeightContractError(f"{name}: FP32 scale cannot be represented exactly in BF16")
@@ -184,7 +191,7 @@ def _scale(module, name, shape, *, allow_nz, projection=False):
     return value.float().contiguous()
 
 
-def _projection_pair(module, out_size, in_size, *, allow_nz, projection=False):
+def _projection_pair(module, out_size, in_size, *, allow_nz, projection=False, allow_fp32_projection=False):
     value = _tensor(module, "weight")
     if getattr(module, "bias", None) is not None:
         raise WeightContractError("MC2 projection does not accept a bias")
@@ -196,7 +203,14 @@ def _projection_pair(module, out_size, in_size, *, allow_nz, projection=False):
         raise WeightContractError("only BF16 or verified Ascend W8A8_DYNAMIC linear weights are supported")
     # W8A8_DYNAMIC process_weights_after_loading transposes [N,K] -> [K,N].
     value = _weight(module, "weight", (in_size, out_size), torch.int8, allow_nz=allow_nz)
-    scale = _scale(module, "weight_scale", (out_size,), allow_nz=allow_nz, projection=projection)
+    scale = _scale(
+        module,
+        "weight_scale",
+        (out_size,),
+        allow_nz=allow_nz,
+        projection=projection,
+        allow_fp32_projection=allow_fp32_projection,
+    )
     return value.transpose(0, 1).contiguous(), scale
 
 
@@ -359,4 +373,214 @@ def map_static_weights(layer, *, ep_rank, ep_world, allow_nz=False, expert_postp
     devices = {v.device for v in values.values() if isinstance(v, torch.Tensor)}
     if len(devices) != 1:
         raise WeightContractError("mapped tensors span devices")
+    return values
+
+
+def _extract_absorbed_w_uk_uv(attn, *, allow_nz: bool) -> tuple[torch.Tensor, torch.Tensor]:
+    """Extract absorbed W_UK [H, qk_nope_dim, kv_lora_rank] and W_UV [H, kv_lora_rank, v_head_dim].
+
+    Reuses post-processed MLA wrapper matrices (W_UK_T / W_UV) when present so zero
+    redundant copies are allocated; otherwise slices kv_b_proj.weight cleanly.
+    """
+    lh = int(attn.num_local_heads)
+    qk_nope = int(attn.qk_nope_head_dim)
+    kv_rank = int(attn.kv_lora_rank)
+    v_dim = int(attn.v_head_dim)
+    inner = getattr(getattr(attn, "mla_attn", None), "mla_attn", None)
+    w_uk_t = getattr(inner, "W_UK_T", None) if inner is not None else None
+    w_uv = getattr(inner, "W_UV", None) if inner is not None else None
+    if (
+        isinstance(w_uk_t, torch.Tensor)
+        and isinstance(w_uv, torch.Tensor)
+        and tuple(w_uk_t.shape) == (lh, qk_nope, kv_rank)
+        and tuple(w_uv.shape) == (lh, kv_rank, v_dim)
+    ):
+        return (
+            _nd(w_uk_t.detach(), "w_uk", allow_nz=allow_nz).to(torch.bfloat16).contiguous(),
+            _nd(w_uv.detach(), "w_uv", allow_nz=allow_nz).to(torch.bfloat16).contiguous(),
+        )
+    kv_b = _nd(_tensor(attn.kv_b_proj, "weight"), "kv_b_proj.weight", allow_nz=allow_nz)
+    if kv_b.dtype != torch.bfloat16 or tuple(kv_b.shape) != (lh * (qk_nope + v_dim), kv_rank):
+        raise WeightContractError(
+            f"kv_b_proj.weight: expected BF16 {(lh * (qk_nope + v_dim), kv_rank)}, got {kv_b.dtype} {tuple(kv_b.shape)}"
+        )
+    kv_b_3d = kv_b.view(lh, qk_nope + v_dim, kv_rank)
+    w_uk = kv_b_3d[:, :qk_nope, :].contiguous()
+    w_uv_t = kv_b_3d[:, qk_nope:, :].transpose(1, 2).contiguous()
+    return w_uk, w_uv_t
+
+
+def map_mla_static_weights(
+    layer,
+    *,
+    ep_rank: int,
+    ep_world: int,
+    allow_nz: bool = False,
+    expert_postprocessed: bool = False,
+    full_mla: bool = True,
+):
+    """Map one GLM-5.3-Flash NoPE Sparse MLA + MoE layer (backbone mHC OR MTP mtp_block).
+
+    Zero extra expert bank copies: routed experts reuse the original contiguous ND or
+    FRACTAL_NZ [E, K, N] storage directly. Supports both enable_mhc=True (11 backbone
+    MLA layers) and enable_mhc=False (MTP mtp_block).
+    """
+    if type(ep_world) is not int or type(ep_rank) is not int or not 1 <= ep_world <= 256 or not 0 <= ep_rank < ep_world:
+        raise WeightContractError("invalid EP rank/world")
+    if not expert_postprocessed:
+        raise WeightContractError("explicitly verify vLLM expert post-load transposition before mapping")
+    if getattr(layer, "layer_kind", None) != "mla" or not getattr(layer, "_mlp_is_moe", False):
+        raise WeightContractError("expected MLA + MoE layer")
+    is_mtp = bool(getattr(layer, "is_mtp_layer", False))
+    enable_mhc = bool(getattr(layer, "mhc", False)) and not is_mtp
+    if layer.hidden_size != 4096 or getattr(layer, "is_sequence_parallel", False):
+        raise WeightContractError("unsupported hidden/sequence-parallel MLA configuration")
+    if enable_mhc and getattr(layer, "mhc_num_residual_streams", 0) != 4:
+        raise WeightContractError("expected hc_mult=4 for backbone MLA mHC layer")
+
+    attn, moe = layer.self_attn, layer.mlp
+    if int(getattr(attn, "qk_rope_head_dim", 0)) != 0:
+        raise WeightContractError("MegakernelMhcMlaMoe targets pure NoPE MLA (qk_rope_head_dim == 0)")
+    lh = int(attn.num_local_heads)
+    q_rank = int(attn.q_lora_rank)
+    kv_rank = int(attn.kv_lora_rank)
+    qk_nope = int(attn.qk_nope_head_dim)
+    v_dim = int(attn.v_head_dim)
+
+    if getattr(moe, "enable_eplb", False) or getattr(moe, "n_redundant_experts", 0) != 0:
+        raise WeightContractError("EPLB/redundant experts not mapped")
+    if moe.n_routed_experts != 288 or moe.ep_size != ep_world or moe.ep_rank != ep_rank:
+        raise WeightContractError("model expert count or EP group mismatch")
+    lo, hi = ep_rank * 288 // ep_world, (ep_rank + 1) * 288 // ep_world
+    if (moe.physical_expert_start, moe.physical_expert_end) != (lo, hi):
+        raise WeightContractError("vLLM physical expert ownership differs from contiguous EP partition")
+    if moe.shared_experts is None:
+        raise WeightContractError("shared expert absent")
+    shared = moe.shared_experts
+    gate_up = _tensor(shared.gate_up_proj, "weight")
+    gate_up_n = gate_up.shape[1] if gate_up.dtype == torch.int8 else gate_up.shape[0]
+    width = int(gate_up_n // 2)
+    if gate_up.ndim != 2 or gate_up_n % 2 or not 1 <= width <= 2048 or width % 128:
+        raise WeightContractError("shared width must be 128-aligned in 1..2048")
+
+    expert = getattr(moe.experts, "routed_experts", None)
+    if expert is None:
+        raise WeightContractError("missing vLLM routed_experts")
+    expert_weight = _tensor(expert, "w13_weight")
+    if expert_weight.dtype == torch.bfloat16:
+        if not _known_unquantized_expert(expert):
+            raise WeightContractError("unsupported BF16 expert implementation")
+        expert_dtype = torch.bfloat16
+        routed_up_scale = routed_down_scale = None
+    elif expert_weight.dtype == torch.int8 and _dynamic_scheme(expert, "AscendW8A8DynamicFusedMoEMethod"):
+        expert_dtype = torch.int8
+        routed_up_scale = _scale(expert, "w13_weight_scale", (hi - lo, 4096), allow_nz=allow_nz)
+        routed_down_scale = _scale(expert, "w2_weight_scale", (hi - lo, 4096), allow_nz=allow_nz)
+    else:
+        raise WeightContractError("routed expert type is not verified BF16 or W8A8_DYNAMIC")
+
+    w13, w2 = _expert_weight_pair(expert, (hi - lo, 4096, 4096), (hi - lo, 2048, 4096), expert_dtype)
+    shared_up, shared_up_scale = _projection_pair(shared.gate_up_proj, width * 2, 4096, allow_nz=allow_nz)
+    shared_down, shared_down_scale = _projection_pair(shared.down_proj, 4096, width, allow_nz=allow_nz)
+    if shared_up.dtype != expert_dtype or shared_down.dtype != expert_dtype:
+        raise WeightContractError("shared and routed expert dtypes must agree")
+
+    values: dict[str, torch.Tensor | None] = {
+        "ffn_hc_fn": _weight(layer, "hc_ffn_fn", (24, 16384), torch.float32, allow_nz=allow_nz) if enable_mhc else None,
+        "ffn_hc_scale": _weight(layer, "hc_ffn_scale", (3,), torch.float32, allow_nz=allow_nz) if enable_mhc else None,
+        "ffn_hc_base": _weight(layer, "hc_ffn_base", (24,), torch.float32, allow_nz=allow_nz) if enable_mhc else None,
+        "ffn_norm_weight": _weight(
+            layer.post_attention_layernorm, "weight", (4096,), torch.bfloat16, allow_nz=allow_nz
+        ),
+        "router_weight": _projection(moe.gate, 288, 4096, allow_nz=allow_nz),
+        "router_bias": _weight(moe.gate, "e_score_correction_bias", (288,), torch.float32, allow_nz=allow_nz),
+        "shared_gate_up_weight": shared_up,
+        "shared_gate_up_scale": shared_up_scale,
+        "shared_down_weight": shared_down,
+        "shared_down_scale": shared_down_scale,
+        "routed_gate_up_weight": w13,
+        "routed_gate_up_scale": routed_up_scale,
+        "routed_down_weight": w2,
+        "routed_down_scale": routed_down_scale,
+    }
+
+    if full_mla:
+        idx = getattr(attn, "indexer", None)
+        if idx is None:
+            raise WeightContractError("FULL_MLA requires GLM-5.3-Flash KPool-4 Indexer module")
+        idx_h = int(idx.n_head)
+        idx_d = int(idx.head_dim)
+        idx_kpool = int(idx.index_kpool)
+
+        qkv_a_w, qkv_a_s = _projection_pair(
+            attn.fused_qkv_a_proj,
+            q_rank + kv_rank,
+            4096,
+            allow_nz=allow_nz,
+            projection=True,
+            allow_fp32_projection=True,
+        )
+        q_b_w, q_b_s = _projection_pair(
+            attn.q_b_proj,
+            lh * qk_nope,
+            q_rank,
+            allow_nz=allow_nz,
+            projection=True,
+            allow_fp32_projection=True,
+        )
+        o_w, o_s = _projection_pair(
+            attn.o_proj,
+            4096,
+            lh * v_dim,
+            allow_nz=allow_nz,
+            projection=True,
+            allow_fp32_projection=True,
+        )
+        idx_wq_b_w, idx_wq_b_s = _projection_pair(
+            idx.wq_b,
+            idx_h * idx_d,
+            q_rank,
+            allow_nz=allow_nz,
+            projection=True,
+            allow_fp32_projection=True,
+        )
+        w_uk, w_uv = _extract_absorbed_w_uk_uv(attn, allow_nz=allow_nz)
+
+        values.update(
+            attn_hc_fn=(
+                _weight(layer, "hc_attn_fn", (24, 16384), torch.float32, allow_nz=allow_nz) if enable_mhc else None
+            ),
+            attn_hc_scale=(
+                _weight(layer, "hc_attn_scale", (3,), torch.float32, allow_nz=allow_nz) if enable_mhc else None
+            ),
+            attn_hc_base=(
+                _weight(layer, "hc_attn_base", (24,), torch.float32, allow_nz=allow_nz) if enable_mhc else None
+            ),
+            input_norm_weight=_weight(layer.input_layernorm, "weight", (4096,), torch.bfloat16, allow_nz=allow_nz),
+            qkv_a_weight=qkv_a_w,
+            qkv_a_scale=qkv_a_s,
+            q_a_norm_weight=_weight(attn.q_a_layernorm, "weight", (q_rank,), torch.bfloat16, allow_nz=allow_nz),
+            kv_a_norm_weight=_weight(attn.kv_a_layernorm, "weight", (kv_rank,), torch.bfloat16, allow_nz=allow_nz),
+            q_b_weight=q_b_w,
+            q_b_scale=q_b_s,
+            w_uk=w_uk,
+            w_uv=w_uv,
+            o_weight=o_w,
+            o_scale=o_s,
+            idx_wq_b_weight=idx_wq_b_w,
+            idx_wq_b_scale=idx_wq_b_s,
+            idx_wk_weights_proj=_projection(idx.wk_weights_proj, idx_d + idx_h, 4096, allow_nz=allow_nz),
+            idx_k_norm_weight=_weight(idx.k_norm, "weight", (idx_d,), torch.float32, allow_nz=allow_nz),
+            idx_k_norm_bias=_weight(idx.k_norm, "bias", (idx_d,), torch.float32, allow_nz=allow_nz),
+            idx_compress_gate=_weight(
+                idx, "index_kpool_compress_gate", (idx_d, 4096), torch.bfloat16, allow_nz=allow_nz
+            ),
+            idx_compress_ape=_weight(
+                idx, "index_kpool_compress_ape", (idx_kpool, idx_d), torch.float32, allow_nz=allow_nz
+            ),
+        )
+
+    devices = {v.device for v in values.values() if isinstance(v, torch.Tensor)}
+    if len(devices) != 1:
+        raise WeightContractError("mapped MLA tensors span devices")
     return values

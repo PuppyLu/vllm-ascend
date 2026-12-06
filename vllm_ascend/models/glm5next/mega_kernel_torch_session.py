@@ -1979,15 +1979,22 @@ class MegaKernelTorchSession:
 
 def load_torch_mc2_extension(*, load_module: bool = True):
     """Load the custom ACLNN-backed Torch NPU extension once per worker."""
-    try:
-        module = importlib.import_module(
-            "cann_ops_transformer_custom.ops.attention.megakernel_mhc_kda_moe.megakernel_mhc_kda_moe"
-        )
+    module = None
+    for mod_name in (
+        "cann_ops_transformer_custom.ops.megakernel.megakernel_mhc_kda_moe.megakernel_mhc_kda_moe",
+        "cann_ops_transformer_custom.ops.attention.megakernel_mhc_kda_moe.megakernel_mhc_kda_moe",
+    ):
+        try:
+            module = importlib.import_module(mod_name)
+            break
+        except ImportError:
+            continue
+    if module is not None:
         if load_module:
             module._builder.load()
         op = torch.ops.cann_ops_transformer.megakernel_mhc_kda_moe_out
         prepare_fn = getattr(module, "prepare_megakernel_mhc_kda_moe", None)
-    except (ImportError, AttributeError):
+    else:
         module = importlib.import_module("cann_ops_transformer_custom.ops.attention.mega_kernel_mc2.mega_kernel_mc2")
         if load_module:
             module._builder.load()
@@ -2030,9 +2037,14 @@ def create_torch_session(
 
 def load_torch_mla_extension(*, load_module: bool = True):
     """Load the custom MegakernelMhcMlaMoe Torch NPU extension once per worker."""
-    module = importlib.import_module(
-        "cann_ops_transformer_custom.ops.attention.megakernel_mhc_mla_moe.megakernel_mhc_mla_moe"
-    )
+    try:
+        module = importlib.import_module(
+            "cann_ops_transformer_custom.ops.megakernel.megakernel_mhc_mla_moe.megakernel_mhc_mla_moe"
+        )
+    except ImportError:
+        module = importlib.import_module(
+            "cann_ops_transformer_custom.ops.attention.megakernel_mhc_mla_moe.megakernel_mhc_mla_moe"
+        )
     if load_module:
         module._builder.load()
     op = torch.ops.cann_ops_transformer.megakernel_mhc_mla_moe_out

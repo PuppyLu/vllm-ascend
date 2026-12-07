@@ -263,3 +263,107 @@ assert all(torch.equal(t, x) for t, x in zip(layer.self_attn.kv_cache, before))
 assert "_select_experts" not in routed.__dict__
 assert layer._megakernel_session.capture_routes is False
 print("CPU failure and state-restoration smoke: passed")
+
+# Route tie-order swap: identical top-8 expert set with swapped slot order must pass
+# once weights are aligned by expert ID, while a genuinely different expert must fail.
+tie_ref_ids = torch.tensor([[10, 20, 30, 40, 50, 60, 84, 108]], dtype=torch.int64)
+tie_ref_w = torch.tensor([[0.20, 0.18, 0.15, 0.12, 0.10, 0.09, 0.0801, 0.0799]], dtype=torch.float32)
+tie_act_ids = torch.tensor([[10, 20, 30, 40, 50, 60, 108, 84]], dtype=torch.int32)
+tie_act_w = torch.tensor([[0.20, 0.18, 0.15, 0.12, 0.10, 0.09, 0.0799, 0.0801]], dtype=torch.float32)
+m._assert_routes([(tie_ref_w, tie_ref_ids)], [(tie_act_w, tie_act_ids)], 1, torch.tensor([0], dtype=torch.int64))
+bad_act_ids = torch.tensor([[10, 20, 30, 40, 50, 60, 84, 109]], dtype=torch.int32)
+try:
+    m._assert_routes([(tie_ref_w, tie_ref_ids)], [(tie_act_w, bad_act_ids)], 1, torch.tensor([0], dtype=torch.int64))
+except AssertionError:
+    pass
+else:
+    raise AssertionError("different expert ID was accepted")
+
+# FP32 reference TP all_reduce hook: active only during untimed capture=True original run
+# when world > 2, restored before timed runs, and protects against input mutation.
+ar_dtypes = []
+
+
+class FakeDevComm:
+    quantized_ar = None
+
+    def all_reduce(self, x):
+        ar_dtypes.append(x.dtype)
+        if x.dtype == torch.bfloat16:
+            # Simulate multi-hop BF16 rounding drift (~0.05 > atol=0.005) while preserving direction.
+            x.add_(0.05)
+        return x
+
+
+fake_dev_comm = FakeDevComm()
+ps_mod = install("vllm.distributed.parallel_state")
+ps_mod.get_tp_group = lambda: N(world_size=8, device_communicator=fake_dev_comm)
+
+m.dist.get_world_size = lambda group: 8
+m.dist.get_rank = lambda group: 0
+m.dist.all_gather_object = lambda out, value, group: [out.__setitem__(r, {**value, "rank": r}) for r in range(8)]
+
+
+def orig_with_ar(positions, hidden, residual, post, comb):
+    routed._select_experts()
+    layer.self_attn.kv_cache[0][0] += 1
+    layer.self_attn.kv_cache[1][1] += 2
+    # In-place input mutation must not leak to fused or caller.
+    hidden.mul_(1.0)
+    out_h = fake_dev_comm.all_reduce(hidden.clone())
+    hidden.fill_(-999.0)
+    return (out_h, residual.clone(), post.clone(), comb.clone())
+
+
+def fused_exact(positions, hidden, residual, post, comb):
+    layer._megakernel_session.last_route_weights = torch.full((2, 8), 0.125)
+    layer._megakernel_session.last_route_ids = torch.arange(8, dtype=torch.int32).repeat(2, 1)
+    layer.self_attn.kv_cache[0][0] += 1
+    layer.self_attn.kv_cache[1][1] += 2
+    layer._megakernel_stats["hits"] += 1
+    return (hidden.clone(), residual.clone(), post.clone(), comb.clone())
+
+
+layer._megakernel_original_forward = orig_with_ar
+layer._megakernel_benchmark_forward = fused_exact
+caller_hidden = torch.linspace(1.0, 4.0, 8, dtype=torch.bfloat16).reshape(2, 4)
+caller_hidden_orig = caller_hidden.clone()
+caller_res = torch.ones(2, 4, dtype=torch.bfloat16)
+caller_post = torch.ones(2, 4, 1, dtype=torch.float32)
+caller_comb = torch.ones(2, 4, 4, dtype=torch.float32)
+
+res_fp32 = m.measure(
+    layer,
+    torch.tensor([1, 2]),
+    caller_hidden,
+    caller_res,
+    caller_post,
+    caller_comb,
+    control_group=N(),
+    control_device="cpu",
+    consumer_ready=lambda mode, out: None,
+    events_join_required_work=True,
+    logical_step_agreed=True,
+    expected_rows=2,
+    warmup=1,
+    samples=2,
+)
+assert res_fp32["status"] == "PAIRED_LIVE_LAYER_PASS"
+assert res_fp32["fp32_reference_allreduce"] is True
+# Capture pair(0) promoted BF16 -> FP32; the 3 warmup+sample runs stayed unpatched BF16.
+assert ar_dtypes == [torch.float32, torch.bfloat16, torch.bfloat16, torch.bfloat16]
+assert "all_reduce" not in fake_dev_comm.__dict__
+assert torch.equal(caller_hidden, caller_hidden_orig)
+
+# Timed cosine guard must reject severe decorrelation (e.g. cos ~ 0.1) even under FP32 ref mode.
+try:
+    m._assert_pair(
+        (torch.tensor([1.0, 0.0, 0.0, 0.0]), None, None, None),
+        (torch.tensor([0.1, 1.0, 0.0, 0.0]), None, None, None),
+        hidden_cosine_min=0.995,
+    )
+except AssertionError as exc:
+    assert "cosine similarity" in str(exc)
+else:
+    raise AssertionError("decorrelated hidden was accepted")
+print("CPU FP32-ref all_reduce & route tie-order smoke: passed")

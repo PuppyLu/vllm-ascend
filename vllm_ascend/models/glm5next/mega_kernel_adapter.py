@@ -1051,6 +1051,44 @@ class StepDecodeCoordinator:
                 raise local_error
 
 
+def _advance_moe_layer_index(layer: Any, forward_context: Any | None = None) -> None:
+    """Keep vLLM's ForwardContext.moe_layer_index aligned when MegaKernel bypasses MoERunner.
+
+    On torch < 2.11 with fast_moe_cold_start enabled, upstream vLLM resolves MoE
+    custom ops sequentially via ``forward_context.all_moe_layers[moe_layer_index]``
+    and increments ``moe_layer_index`` per MoE call. Bypassing a replaced MoE layer
+    without advancing this cursor causes later non-replaced MoE layers (such as
+    MLA+MoE layers when only KDA layers use MegaKernel) to execute the wrong layer.
+    """
+    if forward_context is None:
+        try:
+            import vllm.forward_context as fc_mod
+
+            is_avail = getattr(fc_mod, "is_forward_context_available", None)
+            if callable(is_avail) and not is_avail():
+                return
+            forward_context = fc_mod.get_forward_context()
+        except Exception:
+            return
+    all_moe_layers = getattr(forward_context, "all_moe_layers", None)
+    if not all_moe_layers:
+        return
+    moe_runner = getattr(getattr(layer, "mlp", None), "experts", None)
+    encode_name = getattr(moe_runner, "_encode_layer_name", None)
+    if callable(encode_name):
+        try:
+            if encode_name() != "from_forward_context":
+                return
+        except Exception:
+            return
+    layer_name = getattr(moe_runner, "layer_name", None)
+    if not isinstance(layer_name, str):
+        return
+    idx = getattr(forward_context, "moe_layer_index", None)
+    if type(idx) is int and 0 <= idx < len(all_moe_layers) and all_moe_layers[idx] == layer_name:
+        forward_context.moe_layer_index = idx + 1
+
+
 class DecodeLayerAdapter:
     """Wrap one existing layer, coordinating the decision before any MC2 launch."""
 
@@ -1132,7 +1170,8 @@ class DecodeLayerAdapter:
                 out = adapter.backend.session.forward_layer_graph(**graph_kwargs)
                 if is_final_layer:
                     out = _finish_final_layer(this, out, hidden_states.device, sync_stream=False)
-                elif use_custom_op and produces_direct_next:
+                _advance_moe_layer_index(this)
+                if not is_final_layer and use_custom_op and produces_direct_next:
                     return None, None, None, None
                 return out
 
@@ -1352,6 +1391,8 @@ class DecodeLayerAdapter:
             if physical_tokens < total_input_tokens:
                 out = tuple(_pad_zero_suffix(part, total_input_tokens, torch) for part in out)
             stats["hits"] += 1
+            if not adapter._benchmark_active:
+                _advance_moe_layer_index(this, forward_context)
             if stats["hits"] == 1:
                 logger.info("MegaKernel layer %s first successful Decode call", this.layer_idx)
             return out
@@ -2045,7 +2086,8 @@ class MlaDecodeLayerAdapter:
                 )
                 if is_final_layer:
                     out = _finish_final_layer(this, out, hidden_states.device, sync_stream=False)
-                elif use_custom_op and produces_direct_next:
+                _advance_moe_layer_index(this)
+                if not is_final_layer and use_custom_op and produces_direct_next:
                     return None, None, None, None
                 return out
 
@@ -2100,6 +2142,7 @@ class MlaDecodeLayerAdapter:
                 post=post,
                 comb=comb,
             )
+            _advance_moe_layer_index(this)
             if (not getattr(this, "is_mtp_layer", False)) and (
                 this.layer_idx == getattr(this, "num_hidden_layers", -1) - 1
             ):

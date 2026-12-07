@@ -366,4 +366,106 @@ except AssertionError as exc:
     assert "cosine similarity" in str(exc)
 else:
     raise AssertionError("decorrelated hidden was accepted")
-print("CPU FP32-ref all_reduce & route tie-order smoke: passed")
+
+# Upstream vLLM (torch < 2.11, fast_moe_cold_start) dispatches MoE layers sequentially via
+# ForwardContext.all_moe_layers[moe_layer_index] and increments moe_layer_index on every call.
+# Verify measure() keeps the cursor pinned to the target layer across all replays and restores it.
+cursor_ctx = N(
+    all_moe_layers=["model.layers.3.mlp.experts", "model.layers.4.mlp.experts", "model.layers.5.mlp.experts"],
+    moe_layer_index=1,
+)
+context.get_forward_context = lambda: cursor_ctx
+m.get_forward_context = lambda: cursor_ctx
+layer.mlp.experts.layer_name = "model.layers.4.mlp.experts"
+layer.mlp.experts._encode_layer_name = lambda: "from_forward_context"
+observed_moe_layers = []
+
+
+def orig_with_moe_cursor(positions, hidden, residual, post, comb):
+    idx = cursor_ctx.moe_layer_index
+    if idx >= len(cursor_ctx.all_moe_layers):
+        raise AssertionError("moe_layer_index overflow")
+    resolved = cursor_ctx.all_moe_layers[idx]
+    cursor_ctx.moe_layer_index += 1
+    observed_moe_layers.append(resolved)
+    layer.self_attn.kv_cache[0][0] += 1
+    layer.self_attn.kv_cache[1][1] += 2
+    if resolved != "model.layers.4.mlp.experts":
+        # Simulate dispatching to a different layer's MoE: layer 4's router is bypassed
+        # and output hidden states decorrelate completely.
+        wrong = torch.tensor([[1.0, -2.0, 0.5, -1.5], [-0.5, 1.5, -1.0, 2.0]], dtype=hidden.dtype)
+        return (wrong, residual.clone(), post.clone(), comb.clone())
+    routed._select_experts()
+    out_h = fake_dev_comm.all_reduce(hidden.clone())
+    return (out_h, residual.clone(), post.clone(), comb.clone())
+
+
+layer._megakernel_original_forward = orig_with_moe_cursor
+res_cursor = m.measure(
+    layer,
+    torch.tensor([1, 2]),
+    caller_hidden,
+    caller_res,
+    caller_post,
+    caller_comb,
+    control_group=N(),
+    control_device="cpu",
+    consumer_ready=lambda mode, out: None,
+    events_join_required_work=True,
+    logical_step_agreed=True,
+    expected_rows=2,
+    warmup=1,
+    samples=2,
+)
+assert res_cursor["status"] == "PAIRED_LIVE_LAYER_PASS"
+assert observed_moe_layers == ["model.layers.4.mlp.experts"] * 4
+assert cursor_ctx.moe_layer_index == 1
+
+# Preflight must reject a misaligned cursor when cursor mode is active.
+cursor_ctx.moe_layer_index = 2
+try:
+    m.measure(
+        layer,
+        torch.tensor([1, 2]),
+        caller_hidden,
+        caller_res,
+        caller_post,
+        caller_comb,
+        control_group=N(),
+        control_device="cpu",
+        consumer_ready=lambda mode, out: None,
+        events_join_required_work=True,
+        logical_step_agreed=True,
+        expected_rows=2,
+        warmup=0,
+        samples=1,
+    )
+except ValueError as exc:
+    assert "moe_layer_index" in str(exc)
+else:
+    raise AssertionError("misaligned moe_layer_index was accepted")
+
+# On torch >= 2.11 (_encode_layer_name returns LayerName != "from_forward_context"),
+# an unused moe_layer_index=0 must not trigger a false preflight failure.
+cursor_ctx.moe_layer_index = 0
+layer.mlp.experts._encode_layer_name = lambda: N(value="model.layers.4.mlp.experts")
+layer._megakernel_original_forward = orig_with_ar
+res_non_cursor = m.measure(
+    layer,
+    torch.tensor([1, 2]),
+    caller_hidden,
+    caller_res,
+    caller_post,
+    caller_comb,
+    control_group=N(),
+    control_device="cpu",
+    consumer_ready=lambda mode, out: None,
+    events_join_required_work=True,
+    logical_step_agreed=True,
+    expected_rows=2,
+    warmup=0,
+    samples=1,
+)
+assert res_non_cursor["status"] == "PAIRED_LIVE_LAYER_PASS"
+assert cursor_ctx.moe_layer_index == 0
+print("CPU FP32-ref all_reduce, route tie-order & moe_layer_index cursor smoke: passed")

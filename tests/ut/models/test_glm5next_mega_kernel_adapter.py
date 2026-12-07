@@ -1561,6 +1561,130 @@ class GraphAndMtpAdapterTests(unittest.TestCase):
             )
             torch.testing.assert_close(out_h, h + 20.0)
 
+    def test_moe_layer_index_advances_on_megakernel_hit_only(self):
+        fc = NS(
+            all_moe_layers=[
+                "model.layers.3.mlp.experts",
+                "model.layers.4.mlp.experts",
+                "model.layers.5.mlp.experts",
+                "model.layers.7.mlp.experts",
+            ],
+            moe_layer_index=1,
+            attn_metadata={
+                "layer.4.kda": NS(
+                    num_prefills=0,
+                    num_spec_decodes=0,
+                    num_decodes=2,
+                    num_actual_tokens=2,
+                    num_decode_tokens=2,
+                    non_spec_query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32),
+                    non_spec_state_indices_tensor=torch.tensor([0, 1], dtype=torch.int32),
+                    non_spec_decode_metadata=NS(
+                        causal_conv1d=NS(cache_indices=torch.tensor([0, 1], dtype=torch.int32))
+                    ),
+                    pcp_context=None,
+                )
+            },
+        )
+        layer4 = NS(
+            layer_idx=4,
+            num_hidden_layers=45,
+            layer_kind="kda",
+            _mlp_is_moe=True,
+            mhc=True,
+            is_mtp_layer=False,
+            is_sequence_parallel=False,
+            self_attn=NS(
+                prefix="layer.4.kda",
+                pcp_size=1,
+                projection_tp=None,
+                use_recoverssm=False,
+                local_num_heads=1,
+                kv_cache=(torch.zeros(4, 3, 384, dtype=torch.bfloat16), torch.zeros(4, 1, 128, 128)),
+                _conv_state_dim_first=False,
+            ),
+            mlp=NS(
+                enable_eplb=False,
+                experts=NS(
+                    layer_name="model.layers.4.mlp.experts",
+                    _encode_layer_name=lambda: "from_forward_context",
+                ),
+            ),
+        )
+
+        def original_forward(pos, h, r=None, p=None, c=None):
+            # Simulate vLLM's get_layer_from_name incrementing moe_layer_index.
+            fc.moe_layer_index += 1
+            return h, r, p, c
+
+        layer4.forward = original_forward
+
+        class FakeBackend:
+            def validate(self, *a, **k):
+                pass
+
+            def __call__(self, layer, pos, h, r, p, c, dec, **k):
+                return h + 1, r, p, c
+
+        pure_decode = [True]
+        adapter = module.DecodeLayerAdapter(
+            FakeBackend(),
+            lambda layer_obj, err: err is None,
+            lambda: "eager",
+            lambda layer_obj: pure_decode[0],
+        )
+        adapter.install(layer4, use_custom_op=False)
+        stubs = StepDecodeCoordinatorTests()._external_stubs(fc)
+        pos = torch.zeros(2, dtype=torch.int64)
+        h = torch.ones(2, 16, dtype=torch.bfloat16)
+        r = torch.ones(2, 4, 16, dtype=torch.bfloat16)
+        p = torch.ones(2, 4, 1, dtype=torch.float32)
+        c = torch.ones(2, 4, 4, dtype=torch.float32)
+
+        with patch.dict(sys.modules, stubs):
+            # MegaKernel hit advances moe_layer_index 1 -> 2 (pointing at layer 5).
+            layer4.forward(pos, h, r, p, c)
+            self.assertEqual(fc.moe_layer_index, 2)
+
+            # Reset to 1 and simulate benchmark replay: must not advance cursor.
+            fc.moe_layer_index = 1
+            adapter._benchmark_active = True
+            try:
+                layer4._megakernel_benchmark_forward(pos, h, r, p, c)
+            finally:
+                adapter._benchmark_active = False
+            self.assertEqual(fc.moe_layer_index, 1)
+
+            # Fallback to original lets original advance cursor once (no double increment).
+            pure_decode[0] = False
+            layer4.forward(pos, h, r, p, c)
+            self.assertEqual(fc.moe_layer_index, 2)
+
+            # Direct helper checks: MLA layer hit advances 3 -> 4; LayerName mode (torch >= 2.11) is a no-op.
+            fc.moe_layer_index = 3
+            mla_layer7 = NS(
+                mlp=NS(
+                    experts=NS(
+                        layer_name="model.layers.7.mlp.experts",
+                        _encode_layer_name=lambda: "from_forward_context",
+                    )
+                )
+            )
+            module._advance_moe_layer_index(mla_layer7)
+            self.assertEqual(fc.moe_layer_index, 4)
+
+            fc.moe_layer_index = 3
+            mla_layer7_v211 = NS(
+                mlp=NS(
+                    experts=NS(
+                        layer_name="model.layers.7.mlp.experts",
+                        _encode_layer_name=lambda: NS(value="model.layers.7.mlp.experts"),
+                    )
+                )
+            )
+            module._advance_moe_layer_index(mla_layer7_v211)
+            self.assertEqual(fc.moe_layer_index, 3)
+
 
 if __name__ == "__main__":
     unittest.main()

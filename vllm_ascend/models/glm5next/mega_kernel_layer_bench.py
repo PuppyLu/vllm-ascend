@@ -284,6 +284,9 @@ def measure(
     original_cache = None
     route_owner = None
     original_stats = None
+    forward_context = None
+    has_moe_layer_index = False
+    saved_moe_layer_index = None
     world = dist.get_world_size(group=control_group)
     rank = dist.get_rank(group=control_group)
     try:
@@ -322,9 +325,30 @@ def measure(
         if not isinstance(original_cache, (tuple, list)) or len(original_cache) != 2:
             raise ValueError("model KDA cache not available")
         # Verify current metadata and obtain the exact physical active slots.
+        forward_context = get_forward_context()
+        has_moe_layer_index = hasattr(forward_context, "moe_layer_index")
+        saved_moe_layer_index = getattr(forward_context, "moe_layer_index", None)
+        all_moe_layers = getattr(forward_context, "all_moe_layers", None)
+        moe_runner = getattr(getattr(layer, "mlp", None), "experts", None)
+        moe_layer_name = getattr(moe_runner, "layer_name", None)
+        encode_name = getattr(moe_runner, "_encode_layer_name", None)
+        uses_moe_cursor = all_moe_layers is not None and (
+            not callable(encode_name) or encode_name() == "from_forward_context"
+        )
+        if uses_moe_cursor and isinstance(moe_layer_name, str):
+            if (
+                type(saved_moe_layer_index) is not int
+                or saved_moe_layer_index < 0
+                or saved_moe_layer_index >= len(all_moe_layers)
+                or all_moe_layers[saved_moe_layer_index] != moe_layer_name
+            ):
+                raise ValueError(
+                    f"ForwardContext.moe_layer_index={saved_moe_layer_index!r} does not match "
+                    f"target MoE layer {moe_layer_name!r}"
+                )
         decoded = prepare_decode_inputs(
             layer,
-            get_forward_context(),
+            forward_context,
             hidden_states,
             residual,
             post,
@@ -358,6 +382,8 @@ def measure(
         capture_routes_changed = False
         routes = []
         try:
+            if has_moe_layer_index:
+                forward_context.moe_layer_index = saved_moe_layer_index
             work = _copy_live_kda_slots(snapshot, decoded.state_indices)
             layer.self_attn.kv_cache = work
             if mode == "fused" and capture:
@@ -445,6 +471,8 @@ def measure(
                 stats[mode]["consumer_ready_ms"].append(host_ms)
             return values, state, routed, original_indices
         finally:
+            if has_moe_layer_index:
+                forward_context.moe_layer_index = saved_moe_layer_index
             if capture_routes_changed and prior_capture_routes is not None:
                 session.capture_routes = prior_capture_routes
             if capture and saved_route is not None:
@@ -515,3 +543,5 @@ def measure(
         layer._megakernel_stats.clear()
         layer._megakernel_stats.update(original_stats)
         layer.self_attn.kv_cache = original_cache
+        if has_moe_layer_index:
+            forward_context.moe_layer_index = saved_moe_layer_index

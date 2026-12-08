@@ -2772,3 +2772,143 @@ def test_in_graph_ssm_commit_rejects_when_triton_unavailable_or_dim_first() -> N
             h.controller.close()
             for sess in h.sessions:
                 sess.close()
+
+
+def test_strided_hybrid_direct_live_ssm_skips_triton_and_prov_pools() -> None:
+    """Verify supports_strided_live_ssm=True upgrades hybrid strided KDA cache directly to direct_live_ssm=True."""
+    session_mod = MODS["mega_kernel_torch_session"]
+    h = _build_controller_harness(mods=MODS, world=1, control_group=None, allow_prepared_capture=True)
+    backing0, conv0, rec0, _, pad_slice0 = _make_hybrid_strided_kda_cache(num_blocks=8, heads=1)
+    backing2, conv2, rec2, _, pad_slice2 = _make_hybrid_strided_kda_cache(num_blocks=8, heads=1)
+    for s in range(8):
+        conv0[s].fill_(float(10 + s))
+        rec0[s].fill_(float(100 + s))
+        conv2[s].fill_(float(20 + s))
+        rec2[s].fill_(float(200 + s))
+    pad0_before = backing0[:, pad_slice0].clone()
+    pad2_before = backing2[:, pad_slice2].clone()
+
+    h.layer0.self_attn.kv_cache = (conv0, rec0)
+    h.layer2.self_attn.kv_cache = (conv2, rec2)
+    h.controller.direct_live_ssm = True
+    h.controller.fast_full_graph_replay = True
+    h.controller.status_check_interval = 0
+
+    # Enable strided live SSM support on sessions (mirrors updated megakernel_mhc_kda_moe extension).
+    idx_state_indices = MODS["mega_kernel_abi"].MC2_INPUT_NAMES.index("state_indices")
+    idx_conv = MODS["mega_kernel_abi"].MC2_INPUT_NAMES.index("conv_state")
+    idx_rec = MODS["mega_kernel_abi"].MC2_INPUT_NAMES.index("recurrent_state")
+
+    def _make_direct_strided_op():
+        def _sim_op(inputs, outputs, int_attrs, float_attrs, *groups):
+            del int_attrs, float_attrs, groups
+            si = inputs[idx_state_indices]
+            cs = inputs[idx_conv]
+            rs = inputs[idx_rec]
+            assert not cs.is_contiguous() and not rs.is_contiguous()
+            for r in range(si.shape[0]):
+                c_slot = int(si[r, 0].item())
+                r_slot = int(si[r, 1].item())
+                if c_slot >= 0:
+                    cs[c_slot].add_(1.0)
+                if r_slot >= 0:
+                    rs[r_slot].add_(2.0)
+            outputs[37].fill_(1.0)
+            outputs[15].fill_(1.0)
+            outputs[17][:, :4].fill_(0.25)
+            outputs[18][:, :16].fill_(0.5)
+            for s_idx in MODS["mega_kernel_abi"].STATUS_OUTPUT_INDICES:
+                outputs[s_idx].zero_()
+            return outputs
+
+        return _sim_op
+
+    for sess in h.sessions:
+        sess.supports_strided_live_ssm = True
+        sess._op = _make_direct_strided_op()
+        sess._prepare_fn = None
+
+    desc_4 = _FakeGraphDesc(_FakeCUDAGraphMode.FULL, num_reqs=4, uniform_token_count=1, num_tokens=4)
+    target_mgr = _FakeModelAclGraphManager(
+        h.runner,
+        h.npu_env,
+        {_FakeCUDAGraphMode.FULL: [desc_4]},
+        capture_on_capture_stream=True,
+    )
+    h.runner.cudagraph_manager = target_mgr
+    triton_invoked = [0]
+
+    def _forbid_triton(*args: Any, **kwargs: Any) -> None:
+        del args, kwargs
+        triton_invoked[0] += 1
+        raise AssertionError("Triton gather/scatter must not run when direct_live_ssm=True")
+
+    all_reduce_count = [0]
+    stubs = _runtime_stubs(mods=MODS)
+    with (
+        patch.dict(sys.modules, stubs),
+        patch.object(torch, "npu", h.npu_env, create=True),
+        patch.object(
+            torch.distributed,
+            "all_reduce",
+            side_effect=lambda *a, **k: all_reduce_count.__setitem__(0, all_reduce_count[0] + 1),
+        ),
+        patch.object(
+            session_mod,
+            "_get_triton_state_index_ops",
+            return_value=(_forbid_triton, _forbid_triton, _forbid_triton),
+        ),
+    ):
+        try:
+            target_mgr.capture(h.model, h.runner.model_state)
+            plan = h.controller._plans[desc_4]
+            assert plan.direct_live_ssm is True
+            assert plan.in_graph_ssm_commit is False
+            # Provisional pools were never pre-allocated when strided direct_live_ssm succeeded!
+            for sess in h.sessions:
+                assert sess._prov_conv_pool is None
+                assert sess._prov_rec_pool is None
+            # Bound live tensors are the original strided hybrid cache views directly.
+            assert plan.layer_bindings[0].prov_conv is conv0
+            assert plan.layer_bindings[0].prov_rec is rec0
+            assert plan.layer_bindings[2].prov_conv is conv2
+            assert plan.layer_bindings[2].prov_rec is rec2
+            # Warmup/capture ran with (-1, -1) -> zero cache or padding mutation.
+            for s in range(8):
+                assert torch.all(conv0[s] == float(10 + s))
+                assert torch.all(rec0[s] == float(100 + s))
+            assert torch.equal(backing0[:, pad_slice0], pad0_before)
+            assert torch.equal(backing2[:, pad_slice2], pad2_before)
+
+            # Step 1: active slots [4, 2] updated directly in-place, zero Triton calls.
+            _set_non_spec_metadata(h, active_rows=2, padded_rows=4, conv_slots=[4, 2], rec_slots=[4, 2])
+            target_mgr.run_fullgraph(desc_4)
+            assert triton_invoked[0] == 0
+            assert plan.verified_once is True
+            assert h.controller.is_verified_fast_replay(desc_4) is True
+            for s in range(8):
+                dc = 1.0 if s in (4, 2) else 0.0
+                dr = 2.0 if s in (4, 2) else 0.0
+                assert torch.all(conv0[s] == float(10 + s) + dc)
+                assert torch.all(rec0[s] == float(100 + s) + dr)
+                assert torch.all(conv2[s] == float(20 + s) + dc)
+                assert torch.all(rec2[s] == float(200 + s) + dr)
+            assert torch.equal(backing0[:, pad_slice0], pad0_before)
+            assert torch.equal(backing2[:, pad_slice2], pad2_before)
+
+            # Step 2 (steady state, shrink to 1 row, slot [6]): zero all_reduce, zero Triton, lazy -1 pad.
+            _set_non_spec_metadata(h, active_rows=1, padded_rows=4, conv_slots=[6], rec_slots=[6])
+            ar_before = all_reduce_count[0]
+            target_mgr.run_fullgraph(desc_4)
+            assert all_reduce_count[0] == ar_before
+            assert triton_invoked[0] == 0
+            si = plan.slot_buffers_for(0).state_indices_i32
+            assert si is not None and si.tolist() == [[6, 6], [-1, -1], [-1, -1], [-1, -1]]
+            assert torch.all(conv0[6] == 17.0) and torch.all(rec0[6] == 108.0)
+            assert torch.all(conv0[0] == 10.0) and torch.all(rec0[0] == 100.0)
+            assert torch.equal(backing0[:, pad_slice0], pad0_before)
+            assert torch.equal(backing2[:, pad_slice2], pad2_before)
+        finally:
+            h.controller.close()
+            for sess in h.sessions:
+                sess.close()

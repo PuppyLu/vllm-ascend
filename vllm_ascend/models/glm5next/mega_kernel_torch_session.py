@@ -93,6 +93,7 @@ _STATUS_SLAB_ELEMS_PER_ROW = 768
 _MAX_BATCHED_COMMIT_TABLES = 64
 
 _TRITON_STATE_INDEX_OPS: tuple[Any, Any, Any] | None | bool = False
+_MC2_EXTENSION_SUPPORTS_STRIDED_LIVE_SSM: bool = False
 
 
 def _get_triton_state_index_ops() -> tuple[Any, Any, Any] | None:
@@ -1245,6 +1246,7 @@ class MegaKernelTorchSession:
         attrs: Mapping[str, Any] | None = None,
         buffer_pool: SharedStepBufferPool | None = None,
         bridge: Any = None,
+        supports_strided_live_ssm: bool | None = None,
     ):
         if not callable(model_epoch):
             raise TypeError("reliable model_epoch callable is required")
@@ -1262,6 +1264,11 @@ class MegaKernelTorchSession:
         self.model_epoch = model_epoch
         self._op = op
         self._prepare_fn = prepare_fn
+        self.supports_strided_live_ssm: bool = (
+            bool(supports_strided_live_ssm)
+            if supports_strided_live_ssm is not None
+            else bool(_MC2_EXTENSION_SUPPORTS_STRIDED_LIVE_SSM)
+        )
         self.layer_idx = layer_idx
         self.layer_ordinal = layer_ordinal
         self.heads_per_shard = config.heads_per_shard
@@ -2111,6 +2118,7 @@ class MegaKernelTorchSession:
 
 def load_torch_mc2_extension(*, load_module: bool = True):
     """Load the custom ACLNN-backed Torch NPU extension once per worker."""
+    global _MC2_EXTENSION_SUPPORTS_STRIDED_LIVE_SSM
     module = None
     for mod_name in (
         "cann_ops_transformer_custom.ops.megakernel.megakernel_mhc_kda_moe.megakernel_mhc_kda_moe",
@@ -2132,6 +2140,9 @@ def load_torch_mc2_extension(*, load_module: bool = True):
             module._builder.load()
         op = torch.ops.cann_ops_transformer.mega_kernel_mc2_out
         prepare_fn = getattr(module, "prepare_mega_kernel_mc2", None)
+    if load_module and module is not None:
+        strided_fn = getattr(module, "supports_strided_live_ssm", None)
+        _MC2_EXTENSION_SUPPORTS_STRIDED_LIVE_SSM = bool(callable(strided_fn) and strided_fn())
     if load_module and prepare_fn is not None:
         supports_fn = getattr(module, "supports_repeatable_executor", None)
         if callable(supports_fn) and not supports_fn():

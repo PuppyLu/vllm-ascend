@@ -308,9 +308,13 @@ class MegaKernelGraphController:
                     max_spec_rows = max(max_spec_rows, padded_rows)
                     max_tokens_per_req = max(max_tokens_per_req, tokens_per_req)
         if max_full_rows > 0:
-            for _, backend in self.layer_entries:
-                if hasattr(backend.session, "reserve_state_pools"):
-                    backend.session.reserve_state_pools(max_full_rows)
+            skip_prov_reserve = (
+                max_tokens_per_req == 1 and self.direct_live_ssm and self._check_local_direct_live_ssm()[0]
+            )
+            if not skip_prov_reserve:
+                for _, backend in self.layer_entries:
+                    if hasattr(backend.session, "reserve_state_pools"):
+                        backend.session.reserve_state_pools(max_full_rows)
         if max_tokens_per_req > 1 and max_spec_rows > 0:
             for _, backend in self.layer_entries:
                 if hasattr(backend.session, "reserve_spec_rec_pool"):
@@ -389,6 +393,71 @@ class MegaKernelGraphController:
                 group_keys.append(group_key)
         return layer_slot_groups, group_keys
 
+    def _check_local_direct_live_ssm(self) -> tuple[bool, bool, str | None]:
+        """Return ``(eligible, uses_strided, reject_reason)`` for local KDA layers' live SSM direct writes."""
+        uses_strided = False
+        for layer, backend in self.layer_entries:
+            if getattr(layer, "layer_kind", None) == "mla":
+                continue
+            if getattr(layer.self_attn, "_conv_state_dim_first", False):
+                return False, False, f"layer={layer.layer_idx} conv_state_dim_first=True"
+            kv = getattr(layer.self_attn, "kv_cache", None)
+            if not isinstance(kv, (tuple, list)) or len(kv) != 2:
+                return False, False, f"layer={layer.layer_idx} kv_cache={type(kv).__name__}"
+            cs, rs = kv
+            heads = backend.session.heads_per_shard
+            if (
+                not isinstance(cs, torch.Tensor)
+                or not isinstance(rs, torch.Tensor)
+                or cs.dtype != torch.bfloat16
+                or cs.ndim != 3
+                or int(cs.shape[1]) != 3
+                or int(cs.shape[2]) != heads * 384
+                or cs.device != self.pool.device
+                or rs.dtype != torch.float32
+                or rs.ndim != 4
+                or tuple(rs.shape[1:]) != (heads, 128, 128)
+                or rs.device != self.pool.device
+            ):
+                return (
+                    False,
+                    False,
+                    f"layer={layer.layer_idx} heads={heads} "
+                    f"cs=({getattr(cs, 'shape', None)}, {getattr(cs, 'stride', lambda: None)()}, "
+                    f"contig={getattr(cs, 'is_contiguous', lambda: None)()}, dtype={getattr(cs, 'dtype', None)}) "
+                    f"rs=({getattr(rs, 'shape', None)}, {getattr(rs, 'stride', lambda: None)()}, "
+                    f"contig={getattr(rs, 'is_contiguous', lambda: None)()}, dtype={getattr(rs, 'dtype', None)})",
+                )
+            if cs.is_contiguous() and rs.is_contiguous():
+                continue
+            if not (_is_row_contiguous_strided(cs) and _is_row_contiguous_strided(rs)):
+                return (
+                    False,
+                    False,
+                    f"layer={layer.layer_idx} non-row-contiguous SSM cache "
+                    f"cs_stride={tuple(cs.stride())} rs_stride={tuple(rs.stride())}",
+                )
+            if not getattr(backend.session, "supports_strided_live_ssm", False):
+                return (
+                    False,
+                    False,
+                    f"layer={layer.layer_idx} strided live SSM cache requires updated megakernel_mhc_kda_moe "
+                    "extension (supports_strided_live_ssm=False)",
+                )
+            if (
+                int(cs.data_ptr()) % 32 != 0
+                or (int(cs.stride(0)) * 2) % 32 != 0
+                or int(rs.data_ptr()) % 32 != 0
+                or (int(rs.stride(0)) * 4) % 32 != 0
+            ):
+                return (
+                    False,
+                    False,
+                    f"layer={layer.layer_idx} strided SSM cache lacks 32-byte base or row-stride alignment",
+                )
+            uses_strided = True
+        return True, uses_strided, None
+
     def prepare_capture_plan(self, desc: Any, stream: Any) -> FullGraphPlan | None:
         """Agree across ranks and prepare/pin geometry before FULL ACLGraph warmup & capture."""
         existing = self._plans.get(desc)
@@ -433,47 +502,10 @@ class MegaKernelGraphController:
             raise MegaKernelCollectiveError("FULL graph capture geometry disagrees across ranks; abort job")
 
         local_direct = False
+        local_direct_strided = False
         direct_reject_reason: str | None = None
         if self.direct_live_ssm and tokens_per_req == 1:
-            local_direct = True
-            for layer, backend in self.layer_entries:
-                if getattr(layer, "layer_kind", None) == "mla":
-                    continue
-                if getattr(layer.self_attn, "_conv_state_dim_first", False):
-                    local_direct = False
-                    direct_reject_reason = f"layer={layer.layer_idx} conv_state_dim_first=True"
-                    break
-                kv = getattr(layer.self_attn, "kv_cache", None)
-                if not isinstance(kv, (tuple, list)) or len(kv) != 2:
-                    local_direct = False
-                    direct_reject_reason = f"layer={layer.layer_idx} kv_cache={type(kv).__name__}"
-                    break
-                cs, rs = kv
-                heads = backend.session.heads_per_shard
-                if (
-                    not isinstance(cs, torch.Tensor)
-                    or not isinstance(rs, torch.Tensor)
-                    or cs.dtype != torch.bfloat16
-                    or cs.ndim != 3
-                    or int(cs.shape[1]) != 3
-                    or int(cs.shape[2]) != heads * 384
-                    or not cs.is_contiguous()
-                    or cs.device != self.pool.device
-                    or rs.dtype != torch.float32
-                    or rs.ndim != 4
-                    or tuple(rs.shape[1:]) != (heads, 128, 128)
-                    or not rs.is_contiguous()
-                    or rs.device != self.pool.device
-                ):
-                    local_direct = False
-                    direct_reject_reason = (
-                        f"layer={layer.layer_idx} heads={heads} "
-                        f"cs=({getattr(cs, 'shape', None)}, {getattr(cs, 'stride', lambda: None)()}, "
-                        f"contig={getattr(cs, 'is_contiguous', lambda: None)()}, dtype={getattr(cs, 'dtype', None)}) "
-                        f"rs=({getattr(rs, 'shape', None)}, {getattr(rs, 'stride', lambda: None)()}, "
-                        f"contig={getattr(rs, 'is_contiguous', lambda: None)()}, dtype={getattr(rs, 'dtype', None)})"
-                    )
-                    break
+            local_direct, local_direct_strided, direct_reject_reason = self._check_local_direct_live_ssm()
 
         has_kda = any(getattr(layer, "layer_kind", None) != "mla" for layer, _ in self.layer_entries)
         local_in_graph_commit = False
@@ -725,10 +757,11 @@ class MegaKernelGraphController:
             # Warmup and capture run on padding rows (-1, -1) so dummy batches never mutate KV cache.
             plan.set_inactive_capture_rows()
             logger.info(
-                "MegaKernel prepared FULL graph plan rows=%s direct_live_ssm=%s in_graph_ssm_commit=%s "
-                "fast_replay=%s direct_links=%s",
+                "MegaKernel prepared FULL graph plan rows=%s direct_live_ssm=%s (strided=%s) "
+                "in_graph_ssm_commit=%s fast_replay=%s direct_links=%s",
                 padded_rows,
                 use_direct,
+                use_direct and local_direct_strided,
                 use_in_graph_commit,
                 self.fast_full_graph_replay,
                 len(direct_prev_layers),

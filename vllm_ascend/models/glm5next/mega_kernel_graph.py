@@ -33,10 +33,17 @@ from vllm_ascend.models.glm5next.mega_kernel_collectives import (
 )
 from vllm_ascend.models.glm5next.mega_kernel_torch_session import (
     _contiguous_status_slab_view,
+    _is_row_contiguous_strided,
     _PendingCommit,
+    _resolve_in_graph_ssm_ops,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _is_self_contained_ssm(plan: Any) -> bool:
+    """Return True when SSM state gather/commit is captured inside the FULL ACLGraph."""
+    return bool(getattr(plan, "direct_live_ssm", False) or getattr(plan, "in_graph_ssm_commit", False))
 
 
 def _cg_mode_name(cg_mode: Any) -> str | None:
@@ -110,6 +117,7 @@ class FullGraphPlan:
     status_slab_view: torch.Tensor | None = None
     mla_status_slab_view: torch.Tensor | None = None
     direct_live_ssm: bool = False
+    in_graph_ssm_commit: bool = False
     verified_once: bool = False
     replay_count: int = 0
     last_active_rows: int = 0
@@ -120,11 +128,19 @@ class FullGraphPlan:
     rep_live_ptrs: dict[int, tuple[int, int]] = field(default_factory=dict)
     mla_live_ptrs: dict[int, tuple[int, int, int]] = field(default_factory=dict)
 
+    @property
+    def is_self_contained_ssm(self) -> bool:
+        """Return True when SSM state gather/commit is captured inside the FULL ACLGraph."""
+        return self.direct_live_ssm or self.in_graph_ssm_commit
+
     def set_inactive_capture_rows(self) -> None:
         self.bucket.set_active_rows(0)
         for slot_bufs in self.slot_groups.values():
             if slot_bufs.state_indices_i32 is not None:
                 slot_bufs.state_indices_i32.fill_(-1)
+            if self.in_graph_ssm_commit:
+                slot_bufs.conv_slots_i64.fill_(-1)
+                slot_bufs.rec_init_slots_i64.fill_(-1)
         self.last_active_rows = 0
 
     def slot_buffers_for(self, layer_idx: int) -> SlotGroupBuffers:
@@ -189,11 +205,11 @@ class MegaKernelGraphController:
         return self._active_capture_plan.get()
 
     def is_verified_fast_replay(self, desc: Any) -> bool:
-        """Return True when desc is a verified direct-live FULL graph step eligible to skip per-step Gloo barrier."""
+        """Return True when desc is a verified self-contained FULL graph step eligible to skip per-step Gloo."""
         if not self.fast_full_graph_replay or desc is None:
             return False
         plan = self._plans.get(desc)
-        if plan is None or not plan.direct_live_ssm or not plan.verified_once or plan.tokens_per_req != 1:
+        if plan is None or not _is_self_contained_ssm(plan) or not plan.verified_once or plan.tokens_per_req != 1:
             return False
         return not (self.status_check_interval > 0 and (plan.replay_count + 1) % self.status_check_interval == 0)
 
@@ -458,11 +474,80 @@ class MegaKernelGraphController:
                         f"contig={getattr(rs, 'is_contiguous', lambda: None)()}, dtype={getattr(rs, 'dtype', None)})"
                     )
                     break
-            if not local_direct and direct_reject_reason is not None:
+
+        has_kda = any(getattr(layer, "layer_kind", None) != "mla" for layer, _ in self.layer_entries)
+        local_in_graph_commit = False
+        in_graph_reject_reason: str | None = None
+        if has_kda and tokens_per_req == 1 and (self.direct_live_ssm or self.fast_full_graph_replay):
+            if _resolve_in_graph_ssm_ops(self.pool.device) is None:
+                in_graph_reject_reason = "Triton state_index ops unavailable"
+            else:
+                local_in_graph_commit = True
+                for layer, backend in self.layer_entries:
+                    if getattr(layer, "layer_kind", None) == "mla":
+                        continue
+                    if getattr(layer.self_attn, "_conv_state_dim_first", False):
+                        local_in_graph_commit = False
+                        in_graph_reject_reason = f"layer={layer.layer_idx} conv_state_dim_first=True"
+                        break
+                    kv = getattr(layer.self_attn, "kv_cache", None)
+                    if not isinstance(kv, (tuple, list)) or len(kv) != 2:
+                        local_in_graph_commit = False
+                        in_graph_reject_reason = f"layer={layer.layer_idx} kv_cache={type(kv).__name__}"
+                        break
+                    cs, rs = kv
+                    heads = backend.session.heads_per_shard
+                    cs_view = (
+                        cs[:, :3, :] if (isinstance(cs, torch.Tensor) and cs.ndim == 3 and int(cs.shape[1]) > 3) else cs
+                    )
+                    if (
+                        not isinstance(cs, torch.Tensor)
+                        or not isinstance(rs, torch.Tensor)
+                        or cs.dtype != torch.bfloat16
+                        or cs.ndim != 3
+                        or int(cs.shape[1]) < 3
+                        or int(cs.shape[2]) != heads * 384
+                        or not _is_row_contiguous_strided(cs_view)
+                        or cs.device != self.pool.device
+                        or rs.dtype != torch.float32
+                        or rs.ndim != 4
+                        or tuple(rs.shape[1:]) != (heads, 128, 128)
+                        or not _is_row_contiguous_strided(rs)
+                        or rs.device != self.pool.device
+                    ):
+                        local_in_graph_commit = False
+                        cs_row_contig = (
+                            _is_row_contiguous_strided(cs_view) if isinstance(cs_view, torch.Tensor) else False
+                        )
+                        rs_row_contig = _is_row_contiguous_strided(rs) if isinstance(rs, torch.Tensor) else False
+                        in_graph_reject_reason = (
+                            f"layer={layer.layer_idx} heads={heads} "
+                            f"cs=({getattr(cs, 'shape', None)}, {getattr(cs, 'stride', lambda: None)()}, "
+                            f"row_contig={cs_row_contig}, dtype={getattr(cs, 'dtype', None)}) "
+                            f"rs=({getattr(rs, 'shape', None)}, {getattr(rs, 'stride', lambda: None)()}, "
+                            f"row_contig={rs_row_contig}, dtype={getattr(rs, 'dtype', None)})"
+                        )
+                        break
+
+        ssm_flags = torch.tensor(
+            [1 if local_direct else 0, 1 if local_in_graph_commit else 0],
+            dtype=torch.int32,
+            device=self.control_device,
+        )
+        dist.all_reduce(ssm_flags, op=dist.ReduceOp.MIN, group=self.control_group)
+        use_direct = bool(ssm_flags[0].item())
+        use_in_graph_commit = (not use_direct) and bool(ssm_flags[1].item())
+        if not use_direct and direct_reject_reason is not None:
+            if use_in_graph_commit:
+                logger.info(
+                    "MegaKernel direct_live_ssm unavailable (%s); using in_graph_ssm_commit "
+                    "with Triton strided gather/scatter inside FULL ACLGraph",
+                    direct_reject_reason,
+                )
+            else:
                 logger.warning("MegaKernel direct_live_ssm rejected: %s", direct_reject_reason)
-        direct_flag = torch.tensor([1 if local_direct else 0], dtype=torch.int32, device=self.control_device)
-        dist.all_reduce(direct_flag, op=dist.ReduceOp.MIN, group=self.control_group)
-        use_direct = bool(direct_flag.item())
+        if not use_direct and not use_in_graph_commit and in_graph_reject_reason is not None:
+            logger.warning("MegaKernel in_graph_ssm_commit rejected: %s", in_graph_reject_reason)
 
         prep_error: Exception | None = None
         plan: FullGraphPlan | None = None
@@ -584,7 +669,7 @@ class MegaKernelGraphController:
                 prev_entry = (layer, backend, binding)
             assert bucket is not None
             rep_live_ptrs: dict[int, tuple[int, int]] = {}
-            if use_direct:
+            if use_direct or use_in_graph_commit:
                 for layer, _ in group_rep_layers:
                     cs, rs = layer.self_attn.kv_cache
                     rep_live_ptrs[layer.layer_idx] = (int(cs.data_ptr()), int(rs.data_ptr()))
@@ -629,6 +714,7 @@ class MegaKernelGraphController:
                 status_slab_view=status_slab_view,
                 mla_status_slab_view=mla_status_slab_view,
                 direct_live_ssm=use_direct,
+                in_graph_ssm_commit=use_in_graph_commit,
                 group_rep_layers=group_rep_layers,
                 mla_layers=mla_layers,
                 direct_prev_layers=frozenset(direct_prev_layers),
@@ -639,9 +725,11 @@ class MegaKernelGraphController:
             # Warmup and capture run on padding rows (-1, -1) so dummy batches never mutate KV cache.
             plan.set_inactive_capture_rows()
             logger.info(
-                "MegaKernel prepared FULL graph plan rows=%s direct_live_ssm=%s fast_replay=%s direct_links=%s",
+                "MegaKernel prepared FULL graph plan rows=%s direct_live_ssm=%s in_graph_ssm_commit=%s "
+                "fast_replay=%s direct_links=%s",
                 padded_rows,
                 use_direct,
+                use_in_graph_commit,
                 self.fast_full_graph_replay,
                 len(direct_prev_layers),
             )
@@ -851,7 +939,10 @@ class MegaKernelGraphController:
 
     def _preflight_replay(self, plan: FullGraphPlan) -> tuple[bool, Any, list[tuple[Any, Any]], Exception | None]:
         fast_path = bool(
-            self.fast_full_graph_replay and plan.direct_live_ssm and plan.verified_once and plan.tokens_per_req == 1
+            self.fast_full_graph_replay
+            and _is_self_contained_ssm(plan)
+            and plan.verified_once
+            and plan.tokens_per_req == 1
         )
         if fast_path:
             return self._fast_preflight_replay(plan)
@@ -1045,7 +1136,7 @@ class MegaKernelGraphController:
                 tail_ring_cap=mla_meta.get("tail_ring_cap"),
             )
         kda_decoded_entries = [(lyr, d) for lyr, d in decoded_entries if not getattr(d, "is_mla", False)]
-        if plan.direct_live_ssm:
+        if _is_self_contained_ssm(plan):
             if need_status_check and plan.tokens_per_req == 1:
                 if plan.status_slab_view is not None:
                     plan.status_slab_view.fill_(-(2**31))
@@ -1056,6 +1147,8 @@ class MegaKernelGraphController:
                         binding = plan.layer_bindings[kda_layer.layer_idx]
                         for status_tensor in binding.status_buffers.values():
                             status_tensor.fill_(-(2**31))
+            if getattr(plan, "in_graph_ssm_commit", False):
+                plan.bucket.set_active_rows(actual_rows)
             staged_groups: set[Any] = set()
             prev_active = plan.last_active_rows
             for layer, decoded in kda_decoded_entries:
@@ -1064,20 +1157,27 @@ class MegaKernelGraphController:
                     continue
                 staged_groups.add(group_key)
                 slot_bufs = plan.slot_buffers_for(layer.layer_idx)
-                assert slot_bufs.state_indices_i32 is not None
                 conv_src = decoded.conv_slots_i64[:actual_rows]
                 rec_src = decoded.recurrent_slots_i64[:actual_rows]
-                if (
-                    conv_src.data_ptr() == rec_src.data_ptr()
-                    and conv_src.dtype == rec_src.dtype
-                    and tuple(conv_src.stride()) == tuple(rec_src.stride())
-                ):
-                    slot_bufs.state_indices_i32[:actual_rows].copy_(conv_src.unsqueeze(1))
+                if plan.direct_live_ssm:
+                    assert slot_bufs.state_indices_i32 is not None
+                    if (
+                        conv_src.data_ptr() == rec_src.data_ptr()
+                        and conv_src.dtype == rec_src.dtype
+                        and tuple(conv_src.stride()) == tuple(rec_src.stride())
+                    ):
+                        slot_bufs.state_indices_i32[:actual_rows].copy_(conv_src.unsqueeze(1))
+                    else:
+                        slot_bufs.state_indices_i32[:actual_rows, 0].copy_(conv_src)
+                        slot_bufs.state_indices_i32[:actual_rows, 1].copy_(rec_src)
+                    if actual_rows < prev_active:
+                        slot_bufs.state_indices_i32[actual_rows:prev_active].fill_(-1)
                 else:
-                    slot_bufs.state_indices_i32[:actual_rows, 0].copy_(conv_src)
-                    slot_bufs.state_indices_i32[:actual_rows, 1].copy_(rec_src)
-                if actual_rows < prev_active:
-                    slot_bufs.state_indices_i32[actual_rows:prev_active].fill_(-1)
+                    slot_bufs.conv_slots_i64[:actual_rows].copy_(conv_src)
+                    slot_bufs.rec_init_slots_i64[:actual_rows].copy_(rec_src)
+                    if actual_rows < prev_active:
+                        slot_bufs.conv_slots_i64[actual_rows:prev_active].fill_(-1)
+                        slot_bufs.rec_init_slots_i64[actual_rows:prev_active].fill_(-1)
             plan.last_active_rows = actual_rows
             return
         plan.bucket.set_active_rows(actual_rows)
@@ -1106,7 +1206,7 @@ class MegaKernelGraphController:
 
     def _commit_replay(self, plan: FullGraphPlan, per_layer_decoded: list[tuple[Any, Any]]) -> None:
         plan.replay_count += 1
-        if plan.direct_live_ssm:
+        if _is_self_contained_ssm(plan):
             need_status_check = (
                 (not plan.verified_once)
                 or (not self.fast_full_graph_replay)
@@ -1149,7 +1249,9 @@ class MegaKernelGraphController:
                     plan.verified_once = True
                     logger.info(
                         "MegaKernel FULL graph replay step-1 status check PASSED "
-                        "(direct_live_ssm=True, fast_replay=%s)",
+                        "(direct_live_ssm=%s, in_graph_ssm_commit=%s, fast_replay=%s)",
+                        getattr(plan, "direct_live_ssm", False),
+                        getattr(plan, "in_graph_ssm_commit", False),
                         self.fast_full_graph_replay,
                     )
             for layer, _ in self.layer_entries:
@@ -1403,7 +1505,7 @@ class MegaKernelGraphController:
                 return orig_run(mgr_self, desc, *args, **kwargs)
             was_fast_path = bool(
                 controller.fast_full_graph_replay
-                and plan.direct_live_ssm
+                and _is_self_contained_ssm(plan)
                 and plan.verified_once
                 and plan.tokens_per_req == 1
             )

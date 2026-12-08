@@ -1167,6 +1167,8 @@ class DecodeLayerAdapter:
                 }
                 if skip_output_compact:
                     graph_kwargs["skip_output_compact"] = True
+                if getattr(capture_plan, "in_graph_ssm_commit", False) and capture_plan.tokens_per_req == 1:
+                    graph_kwargs["in_graph_ssm_commit"] = True
                 out = adapter.backend.session.forward_layer_graph(**graph_kwargs)
                 if is_final_layer:
                     out = _finish_final_layer(this, out, hidden_states.device, sync_stream=False)

@@ -2438,3 +2438,337 @@ def test_capture_stream_resolution_from_manager_attribute() -> None:
             h.controller.close()
             for sess in h.sessions:
                 sess.close()
+
+
+def _make_hybrid_strided_kda_cache(
+    num_blocks: int, heads: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, slice, slice]:
+    """Create hybrid-page-aliased strided conv/rec views over one raw uint8 backing slab with sentinel padding."""
+    conv_bytes = 3 * heads * 384 * 2
+    rec_bytes = heads * 128 * 128 * 4
+    page_bytes = conv_bytes + rec_bytes + 4096  # extra interleaved MLA/padding bytes per block
+    backing = torch.full((num_blocks, page_bytes), 0x5A, dtype=torch.uint8)
+    conv_raw = backing[:, :conv_bytes].view(torch.bfloat16).view(num_blocks, 3, heads * 384)
+    rec_raw = backing[:, conv_bytes : conv_bytes + rec_bytes].view(torch.float32).view(num_blocks, heads, 128, 128)
+    conv_raw.zero_()
+    rec_raw.zero_()
+    assert not conv_raw.is_contiguous()
+    assert not rec_raw.is_contiguous()
+    return backing, conv_raw, rec_raw, slice(0, conv_bytes), slice(conv_bytes + rec_bytes, page_bytes)
+
+
+def _ref_triton_gather_out(state: torch.Tensor, indices: torch.Tensor, output: torch.Tensor) -> None:
+    """Exact reference of Triton gather_ssm_states_out with negative-index zero fill."""
+    assert indices.ndim == 1 and output.shape[0] == indices.numel()
+    for row in range(indices.numel()):
+        slot = int(indices[row].item())
+        if slot < 0:
+            output[row].zero_()
+        else:
+            output[row].copy_(state[slot])
+
+
+def _ref_triton_scatter_(state: torch.Tensor, indices: torch.Tensor, source: torch.Tensor) -> None:
+    """Exact reference of Triton scatter_ssm_states_ skipping negative indices."""
+    assert indices.ndim == 1 and source.shape[0] == indices.numel()
+    for row in range(indices.numel()):
+        slot = int(indices[row].item())
+        if slot < 0:
+            continue
+        state[slot].copy_(source[row])
+
+
+def test_in_graph_ssm_commit_strided_hybrid_fast_replay_and_padding_safety() -> None:
+    """Verify strided hybrid KDA cache enables in_graph_ssm_commit + fast replay with zero padding corruption."""
+    sched_mod = MODS["mega_kernel_scheduler"]
+    session_mod = MODS["mega_kernel_torch_session"]
+    collectives_mod = MODS["mega_kernel_collectives"]
+
+    h = _build_controller_harness(
+        mods=MODS,
+        world=1,
+        control_group=None,
+        allow_prepared_capture=True,
+    )
+    backing0, conv0, rec0, _, pad_slice0 = _make_hybrid_strided_kda_cache(num_blocks=8, heads=1)
+    backing2, conv2, rec2, _, pad_slice2 = _make_hybrid_strided_kda_cache(num_blocks=8, heads=1)
+    # Seed distinct sentinel values in live caches so we verify gather reads and non-active slots stay untouched.
+    for s in range(8):
+        conv0[s].fill_(float(10 + s))
+        rec0[s].fill_(float(100 + s))
+        conv2[s].fill_(float(20 + s))
+        rec2[s].fill_(float(200 + s))
+    pad0_before = backing0[:, pad_slice0].clone()
+    pad2_before = backing2[:, pad_slice2].clone()
+
+    h.layer0.self_attn.kv_cache = (conv0, rec0)
+    h.layer2.self_attn.kv_cache = (conv2, rec2)
+    h.controller.direct_live_ssm = True
+    h.controller.fast_full_graph_replay = True
+    h.controller.status_check_interval = 0
+
+    # Replace fake kernel ops so prov_conv += 1.0 and prov_rec += 2.0 on active rows (state_indices >= 0).
+    idx_state_indices = MODS["mega_kernel_abi"].MC2_INPUT_NAMES.index("state_indices")
+    idx_conv = MODS["mega_kernel_abi"].MC2_INPUT_NAMES.index("conv_state")
+    idx_rec = MODS["mega_kernel_abi"].MC2_INPUT_NAMES.index("recurrent_state")
+    fail_next_status = [False]
+
+    def _make_strided_sim_op():
+        def _sim_op(inputs, outputs, int_attrs, float_attrs, *groups):
+            del int_attrs, float_attrs, groups
+            si = inputs[idx_state_indices]
+            pc = inputs[idx_conv]
+            pr = inputs[idx_rec]
+            for r in range(si.shape[0]):
+                if int(si[r, 0].item()) >= 0:
+                    pc[r].add_(1.0)
+                    pr[r].add_(2.0)
+            outputs[37].fill_(1.0)
+            outputs[15].fill_(1.0)
+            outputs[17][:, :4].fill_(0.25)
+            outputs[18][:, :16].fill_(0.5)
+            for s_idx in MODS["mega_kernel_abi"].STATUS_OUTPUT_INDICES:
+                outputs[s_idx].fill_(1 if fail_next_status[0] else 0)
+            return outputs
+
+        return _sim_op
+
+    for sess in h.sessions:
+        sess._op = _make_strided_sim_op()
+        sess._prepare_fn = None
+
+    gather_calls: list[int] = []
+    scatter_calls: list[int] = []
+
+    def _counting_gather(state: torch.Tensor, indices: torch.Tensor, output: torch.Tensor) -> None:
+        gather_calls.append(int(indices.numel()))
+        _ref_triton_gather_out(state, indices, output)
+
+    def _counting_scatter(state: torch.Tensor, indices: torch.Tensor, source: torch.Tensor) -> None:
+        scatter_calls.append(int(indices.numel()))
+        _ref_triton_scatter_(state, indices, source)
+
+    desc_4 = _FakeGraphDesc(_FakeCUDAGraphMode.FULL, num_reqs=4, uniform_token_count=1, num_tokens=4)
+    target_mgr = _FakeModelAclGraphManager(
+        h.runner,
+        h.npu_env,
+        {_FakeCUDAGraphMode.FULL: [desc_4]},
+        capture_on_capture_stream=True,
+    )
+    h.runner.cudagraph_manager = target_mgr
+
+    class _StepRunner:
+        def __init__(self, vllm_config: Any) -> None:
+            self.vllm_config = vllm_config
+            self.pcp_manager = None
+
+        def prepare_inputs(self, scheduler_output: Any, batch_req_state: Any, batch_desc: Any) -> Any:
+            del scheduler_output, batch_req_state, batch_desc
+            return self._next_batch
+
+        def execute_model(self, scheduler_output: Any, dummy_run: bool = False, is_profile: bool = False) -> Any:
+            del dummy_run, is_profile
+            return self.prepare_inputs(scheduler_output, self._next_req_state, self._next_desc)
+
+    vllm_cfg = NS(
+        model_config=NS(enforce_eager=False),
+        compilation_config=NS(cudagraph_mode=_FakeCUDAGraphMode.FULL_DECODE_ONLY),
+        speculative_config=None,
+        cache_config=NS(use_replayssm=False),
+    )
+    step_runner = _StepRunner(vllm_cfg)
+    real_gate = sched_mod.V2SchedulerEvidence(_StepRunner, capture_guard=lambda: True)
+    real_gate.install()
+    agree_calls: list[int] = []
+    real_gate.set_max_rows_per_source(64)
+    real_gate.set_step_agreement(
+        lambda accepted, digest, rows, local_error=None: (agree_calls.append(rows), bool(accepted))[1]
+    )
+    real_gate.set_steady_state_predicate(h.controller.is_verified_fast_replay)
+
+    def _run_sched_step(actual_rows: int) -> None:
+        import numpy as np
+
+        rids = [f"r{i}" for i in range(actual_rows)]
+        sched_out = NS(
+            num_scheduled_tokens={rid: 1 for rid in rids},
+            scheduled_spec_decode_tokens={rid: [] for rid in rids},
+        )
+        step_runner._next_req_state = NS(
+            req_ids=rids,
+            num_scheduled_tokens=np.ones(actual_rows, dtype=np.int32),
+            is_prefilling_np=np.zeros(actual_rows, dtype=np.bool_),
+            prefill_len_np=np.full(actual_rows, 4, dtype=np.int32),
+            num_computed_prefill_tokens_np=np.full(actual_rows, 4, dtype=np.int32),
+        )
+        step_runner._next_desc = desc_4
+        step_runner._next_batch = NS(
+            is_dummy=False,
+            req_ids=rids,
+            num_reqs=actual_rows,
+            num_tokens=actual_rows,
+            num_draft_tokens=0,
+            num_tokens_after_padding=4,
+            num_reqs_after_padding=4,
+            num_computed_tokens_np=np.full(actual_rows, 4, dtype=np.int32),
+        )
+        step_runner.execute_model(sched_out, dummy_run=False, is_profile=False)
+
+    all_reduce_count = [0]
+
+    def _count_all_reduce(*args: Any, **kwargs: Any) -> None:
+        del args, kwargs
+        all_reduce_count[0] += 1
+
+    stubs = _runtime_stubs(mods=MODS)
+    with (
+        patch.dict(sys.modules, stubs),
+        patch.object(torch, "npu", h.npu_env, create=True),
+        patch.object(torch.distributed, "all_reduce", side_effect=_count_all_reduce),
+        patch.object(
+            session_mod,
+            "_get_triton_state_index_ops",
+            return_value=(_counting_gather, _counting_scatter, lambda *a, **k: None),
+        ),
+    ):
+        try:
+            target_mgr.capture(h.model, h.runner.model_state)
+            plan = h.controller._plans[desc_4]
+            assert plan.direct_live_ssm is False
+            assert plan.in_graph_ssm_commit is True
+            assert plan.is_self_contained_ssm is True
+            assert plan.verified_once is False
+            assert h.controller.is_verified_fast_replay(desc_4) is False
+
+            # Capture + warmup ran on (-1) slots -> zero mutation to ANY live cache slot or shared padding bytes!
+            for s in range(8):
+                assert torch.all(conv0[s] == float(10 + s))
+                assert torch.all(rec0[s] == float(100 + s))
+                assert torch.all(conv2[s] == float(20 + s))
+                assert torch.all(rec2[s] == float(200 + s))
+            assert torch.equal(backing0[:, pad_slice0], pad0_before)
+            assert torch.equal(backing2[:, pad_slice2], pad2_before)
+            assert plan.slot_buffers_for(0).conv_slots_i64.tolist() == [-1, -1, -1, -1]
+            assert plan.slot_buffers_for(0).rec_init_slots_i64.tolist() == [-1, -1, -1, -1]
+
+            # Step 1 (actual_rows=2, slots [3, 1]): full preflight + step-1 status check + in-graph commit!
+            _run_sched_step(actual_rows=2)
+            assert len(agree_calls) == 1
+            _set_non_spec_metadata(h, active_rows=2, padded_rows=4, conv_slots=[3, 1], rec_slots=[3, 1])
+            gather_calls.clear()
+            scatter_calls.clear()
+            target_mgr.run_fullgraph(desc_4)
+
+            assert plan.verified_once is True
+            assert h.controller.is_verified_fast_replay(desc_4) is True
+            assert plan.last_active_rows == 2
+            assert plan.slot_buffers_for(0).conv_slots_i64.tolist() == [3, 1, -1, -1]
+            assert plan.slot_buffers_for(0).rec_init_slots_i64.tolist() == [3, 1, -1, -1]
+            assert plan.bucket.shared_inputs["state_indices"].tolist() == [[0, 0], [1, 1], [-1, -1], [-1, -1]]
+            # 2 KDA layers x 2 tensors (conv + rec) = 4 gathers + 4 scatters inside the replayed graph.
+            assert len(gather_calls) == 4 and len(scatter_calls) == 4
+            # Only slots 3 and 1 updated (+1 conv, +2 rec); slot 0 and all other slots + padding untouched!
+            for s in range(8):
+                d_conv = 1.0 if s in (3, 1) else 0.0
+                d_rec = 2.0 if s in (3, 1) else 0.0
+                assert torch.all(conv0[s] == float(10 + s) + d_conv)
+                assert torch.all(rec0[s] == float(100 + s) + d_rec)
+                assert torch.all(conv2[s] == float(20 + s) + d_conv)
+                assert torch.all(rec2[s] == float(200 + s) + d_rec)
+            assert torch.equal(backing0[:, pad_slice0], pad0_before)
+            assert torch.equal(backing2[:, pad_slice2], pad2_before)
+
+            # Step 2 (steady state, shrink actual_rows=1, slot [2]): ZERO Gloo all_reduce, lazy -1 padding!
+            _run_sched_step(actual_rows=1)
+            assert len(agree_calls) == 1  # Skipped steady-state Gloo agreement!
+            _set_non_spec_metadata(h, active_rows=1, padded_rows=4, conv_slots=[2], rec_slots=[2])
+            ar_before = all_reduce_count[0]
+            target_mgr.run_fullgraph(desc_4)
+            assert all_reduce_count[0] == ar_before  # Zero dist.all_reduce in preflight or commit!
+            assert plan.last_active_rows == 1
+            assert plan.slot_buffers_for(0).conv_slots_i64.tolist() == [2, -1, -1, -1]
+            assert plan.slot_buffers_for(0).rec_init_slots_i64.tolist() == [2, -1, -1, -1]
+            assert plan.bucket.shared_inputs["state_indices"].tolist() == [[0, 0], [-1, -1], [-1, -1], [-1, -1]]
+            assert torch.all(conv0[2] == 13.0) and torch.all(rec0[2] == 104.0)
+            assert torch.all(conv0[1] == 12.0) and torch.all(rec0[1] == 103.0)  # Untouched!
+            assert torch.all(conv0[0] == 10.0) and torch.all(rec0[0] == 100.0)  # Untouched!
+            assert torch.equal(backing0[:, pad_slice0], pad0_before)
+            assert torch.equal(backing2[:, pad_slice2], pad2_before)
+
+            # Step 3 (grow back actual_rows=3, slots [0, 3, 2]): row 3 stays -1, zero all_reduce!
+            _run_sched_step(actual_rows=3)
+            assert len(agree_calls) == 1
+            _set_non_spec_metadata(h, active_rows=3, padded_rows=4, conv_slots=[0, 3, 2], rec_slots=[0, 3, 2])
+            ar_before = all_reduce_count[0]
+            target_mgr.run_fullgraph(desc_4)
+            assert all_reduce_count[0] == ar_before
+            assert plan.last_active_rows == 3
+            assert plan.slot_buffers_for(0).conv_slots_i64.tolist() == [0, 3, 2, -1]
+            assert torch.all(conv0[0] == 11.0) and torch.all(rec0[0] == 102.0)
+            assert torch.all(conv0[3] == 15.0) and torch.all(rec0[3] == 107.0)
+            assert torch.all(conv0[2] == 14.0) and torch.all(rec0[2] == 106.0)
+            assert torch.all(conv0[4] == 14.0) and torch.all(rec0[4] == 104.0)  # Untouched!
+
+            # Live pointer change is caught immediately by _fast_preflight_replay.
+            h.layer0.self_attn.kv_cache = (conv0.clone(), rec0)
+            ok_bad, _, _, err_bad = h.controller._preflight_replay(plan)
+            assert ok_bad is False and err_bad is not None
+            h.layer0.self_attn.kv_cache = (conv0, rec0)
+
+            # Non-zero status during a checked step (e.g. step-1 or periodic check) raises MegaKernelCollectiveError.
+            plan.verified_once = False
+            fail_next_status[0] = True
+            _set_non_spec_metadata(h, active_rows=1, padded_rows=4, conv_slots=[5], rec_slots=[5])
+            with pytest.raises(collectives_mod.MegaKernelCollectiveError, match="status check failed"):
+                target_mgr.run_fullgraph(desc_4)
+        finally:
+            real_gate.uninstall()
+            h.controller.close()
+            for sess in h.sessions:
+                sess.close()
+
+
+def test_in_graph_ssm_commit_rejects_when_triton_unavailable_or_dim_first() -> None:
+    """Verify in_graph_ssm_commit falls back safely when Triton ops are missing or conv_state is dim-first."""
+    session_mod = MODS["mega_kernel_torch_session"]
+    h = _build_controller_harness(mods=MODS, world=1, control_group=None, allow_prepared_capture=True)
+    _, conv0, rec0, _, _ = _make_hybrid_strided_kda_cache(num_blocks=8, heads=1)
+    _, conv2, rec2, _, _ = _make_hybrid_strided_kda_cache(num_blocks=8, heads=1)
+    h.layer0.self_attn.kv_cache = (conv0, rec0)
+    h.layer2.self_attn.kv_cache = (conv2, rec2)
+    h.controller.direct_live_ssm = True
+    h.controller.fast_full_graph_replay = True
+
+    desc_4 = _FakeGraphDesc(_FakeCUDAGraphMode.FULL, num_reqs=4, uniform_token_count=1, num_tokens=4)
+    desc_2 = _FakeGraphDesc(_FakeCUDAGraphMode.FULL, num_reqs=2, uniform_token_count=1, num_tokens=2)
+    stubs = _runtime_stubs(mods=MODS)
+    with (
+        patch.dict(sys.modules, stubs),
+        patch.object(torch, "npu", h.npu_env, create=True),
+        patch.object(torch.distributed, "all_reduce", side_effect=lambda *a, **k: None),
+    ):
+        try:
+            # 1. Triton unavailable -> in_graph_ssm_commit=False
+            with patch.object(session_mod, "_get_triton_state_index_ops", return_value=None):
+                plan_no_triton = h.controller.prepare_capture_plan(desc_4, h.npu_env.capture_stream)
+                assert plan_no_triton is not None
+                assert plan_no_triton.direct_live_ssm is False
+                assert plan_no_triton.in_graph_ssm_commit is False
+                assert plan_no_triton.slot_buffers_for(0).conv_slots_i64.tolist() == [0, 0, 0, 0]
+
+            # 2. conv_state dim-first -> in_graph_ssm_commit=False even with Triton ops present
+            h.layer0.self_attn._conv_state_dim_first = True
+            h.layer0.self_attn.kv_cache = (conv0.transpose(-1, -2).contiguous(), rec0)
+            with patch.object(
+                session_mod,
+                "_get_triton_state_index_ops",
+                return_value=(_ref_triton_gather_out, _ref_triton_scatter_, lambda *a, **k: None),
+            ):
+                plan_dim_first = h.controller.prepare_capture_plan(desc_2, h.npu_env.capture_stream)
+                assert plan_dim_first is not None
+                assert plan_dim_first.direct_live_ssm is False
+                assert plan_dim_first.in_graph_ssm_commit is False
+        finally:
+            h.controller.close()
+            for sess in h.sessions:
+                sess.close()

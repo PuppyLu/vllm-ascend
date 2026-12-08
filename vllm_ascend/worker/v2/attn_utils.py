@@ -1599,11 +1599,15 @@ def _aligned_mamba_state_zeros(
     return buf.narrow(0, delta // elem_bytes, count).view(shape)
 
 
+_WARNED_CONTIGUOUS_MAMBA_STATE = False
+
+
 def _reshape_mamba_kv_cache(
     raw_cache: torch.Tensor,
     kv_cache_spec: MambaSpec,
 ) -> list[torch.Tensor]:
     """Create logical state views over padded physical hybrid pages."""
+    global _WARNED_CONTIGUOUS_MAMBA_STATE
     physical_page_size = (
         kv_cache_spec.page_size_padded if kv_cache_spec.page_size_padded is not None else kv_cache_spec.page_size_bytes
     )
@@ -1615,6 +1619,14 @@ def _reshape_mamba_kv_cache(
     if os.environ.get("VLLM_MK_CONTIGUOUS_MAMBA_STATE") == "1" and (
         vllm_config is None or vllm_config.kv_transfer_config is None
     ):
+        if not _WARNED_CONTIGUOUS_MAMBA_STATE:
+            _WARNED_CONTIGUOUS_MAMBA_STATE = True
+            logger.warning(
+                "VLLM_MK_CONTIGUOUS_MAMBA_STATE=1 allocates separate contiguous Mamba state buffers "
+                "outside the shared hybrid KV pool, consuming significant extra HBM and shrinking "
+                "available KV cache capacity. Unset it to use zero-extra-HBM in_graph_ssm_commit "
+                "with fast_full_graph_replay."
+            )
         return [
             _aligned_mamba_state_zeros(shape, dtype, raw_cache.device)
             for shape, dtype in zip(cache_shapes, kv_cache_spec.dtypes)

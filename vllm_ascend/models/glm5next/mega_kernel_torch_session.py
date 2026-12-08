@@ -116,6 +116,51 @@ def _get_triton_state_index_ops() -> tuple[Any, Any, Any] | None:
     return _TRITON_STATE_INDEX_OPS
 
 
+def _resolve_in_graph_ssm_ops(device: torch.device) -> tuple[Any, Any] | None:
+    """Return ``(gather_out, scatter_)`` ops usable for in-graph SSM commit on ``device``."""
+    ops = _get_triton_state_index_ops()
+    if ops is None:
+        return None
+    # Real Triton state_index kernels require an NPU device; allow custom test stubs on CPU.
+    if device.type != "npu" and getattr(ops[0], "__module__", "").startswith("vllm_ascend.ops.triton."):
+        return None
+    return ops[0], ops[1]
+
+
+def _validate_in_graph_ssm_views(
+    conv_state: torch.Tensor,
+    recurrent_state: torch.Tensor,
+    prov_conv: torch.Tensor,
+    prov_rec: torch.Tensor,
+    conv_slots_i64: torch.Tensor,
+    rec_slots_i64: torch.Tensor,
+) -> tuple[torch.Tensor, Any, Any]:
+    if _physical_dim_first_conv(conv_state):
+        raise ValueError("in_graph_ssm_commit does not support dim-first conv_state")
+    if conv_state.ndim != 3 or int(conv_state.shape[1]) < 3:
+        raise ValueError(
+            f"in_graph_ssm_commit requires 3D conv_state with shape[1] >= 3, got {tuple(conv_state.shape)}"
+        )
+    conv_view = conv_state if int(conv_state.shape[1]) == 3 else conv_state[:, :3, :]
+    triton_ops = _resolve_in_graph_ssm_ops(prov_conv.device)
+    if triton_ops is None:
+        raise RuntimeError("in_graph_ssm_commit requires Triton state_index ops")
+    for live_state, prov_state, slots, label in (
+        (conv_view, prov_conv, conv_slots_i64, "conv_state"),
+        (recurrent_state, prov_rec, rec_slots_i64, "recurrent_state"),
+    ):
+        if (
+            live_state.device != prov_state.device
+            or slots.device != prov_state.device
+            or live_state.dtype != prov_state.dtype
+            or slots.dtype not in (torch.int32, torch.int64)
+            or not _is_row_contiguous_strided(live_state)
+            or not _is_row_contiguous_strided(prov_state)
+        ):
+            raise ValueError(f"in_graph_ssm_commit requires row-contiguous-strided {label} on matching device/dtype")
+    return conv_view, triton_ops[0], triton_ops[1]
+
+
 def _physical_dim_first_conv(tensor: torch.Tensor) -> bool:
     return tensor.ndim == 3 and tensor.shape[1] >= 3 and tensor.stride(1) == 1 and tensor.stride(2) > 1
 
@@ -1646,6 +1691,7 @@ class MegaKernelTorchSession:
         allow_dynamic_stream_op: bool = False,
         reset_status: bool = True,
         skip_output_compact: bool = False,
+        in_graph_ssm_commit: bool = False,
     ) -> tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], _LayerSpecBuffers | None]:
         """Run one bound MC2 decode step (single-token or uniform MTP verify) on pre-allocated geometry buffers."""
         rows = binding.bucket.rows
@@ -1668,21 +1714,46 @@ class MegaKernelTorchSession:
                         shared["post_h_out"].copy_(hidden_states)
                     shared["post_h_post"][:, :4].copy_(post.reshape(rows, 4))
                     shared["post_h_res"][:, :16].copy_(comb.reshape(rows, 16))
+            in_graph_conv_view: torch.Tensor | None = None
+            in_graph_scatter_op: Any = None
             if not binding.direct_live_ssm:
-                if conv_offsets_i64 is not None:
-                    arange_rows_stride, arange_3 = binding.bucket.get_conv_gather_indices(int(conv_state.shape[1]))
-                    _gather_spec_conv_slots(
-                        binding.prov_conv, conv_state, conv_slots_i64, conv_offsets_i64, arange_rows_stride, arange_3
+                if in_graph_ssm_commit:
+                    if conv_offsets_i64 is not None:
+                        raise ValueError("in_graph_ssm_commit does not support conv_offsets_i64")
+                    in_graph_conv_view, gather_op, in_graph_scatter_op = _validate_in_graph_ssm_views(
+                        conv_state,
+                        recurrent_state,
+                        binding.prov_conv,
+                        binding.prov_rec,
+                        conv_slots_i64,
+                        rec_slots_i64,
                     )
+                    gather_op(in_graph_conv_view, conv_slots_i64, binding.prov_conv)
+                    gather_op(recurrent_state, rec_slots_i64, binding.prov_rec)
                 else:
-                    _gather_compact_slots(binding.prov_conv, conv_state, conv_slots_i64, is_conv=True)
-                _gather_compact_slots(binding.prov_rec, recurrent_state, rec_slots_i64, is_conv=False)
+                    if conv_offsets_i64 is not None:
+                        arange_rows_stride, arange_3 = binding.bucket.get_conv_gather_indices(int(conv_state.shape[1]))
+                        _gather_spec_conv_slots(
+                            binding.prov_conv,
+                            conv_state,
+                            conv_slots_i64,
+                            conv_offsets_i64,
+                            arange_rows_stride,
+                            arange_3,
+                        )
+                    else:
+                        _gather_compact_slots(binding.prov_conv, conv_state, conv_slots_i64, is_conv=True)
+                    _gather_compact_slots(binding.prov_rec, recurrent_state, rec_slots_i64, is_conv=False)
             if reset_status:
                 if binding.status_slab_slice is not None:
                     binding.status_slab_slice.fill_(-(2**31))
                 else:
                     reset_status_outputs(binding.outputs)
             out = self._invoke_binding_runner(binding, sync=sync, allow_dynamic_stream_op=allow_dynamic_stream_op)
+            if in_graph_ssm_commit and not binding.direct_live_ssm:
+                assert in_graph_conv_view is not None and in_graph_scatter_op is not None
+                in_graph_scatter_op(in_graph_conv_view, conv_slots_i64, binding.prov_conv)
+                in_graph_scatter_op(recurrent_state, rec_slots_i64, binding.prov_rec)
             if readback:
                 _ = out[37].detach().cpu()
                 _ = out[48].detach().cpu()
@@ -1778,6 +1849,7 @@ class MegaKernelTorchSession:
         conv_offsets_i64: torch.Tensor | None = None,
         reset_status: bool = True,
         skip_output_compact: bool = False,
+        in_graph_ssm_commit: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Pure-device layer execution for FULL ACLGraph capture (no locks, sync, or host reads)."""
         outputs, _ = self._run_bound_step(
@@ -1799,6 +1871,7 @@ class MegaKernelTorchSession:
             allow_dynamic_stream_op=True,
             reset_status=reset_status,
             skip_output_compact=skip_output_compact,
+            in_graph_ssm_commit=in_graph_ssm_commit,
         )
         return outputs
 

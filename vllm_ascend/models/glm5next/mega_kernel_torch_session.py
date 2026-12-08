@@ -2154,6 +2154,9 @@ class MegaKernelMlaTorchSession:
         self.prepare_fn = prepare_fn
         self._bindings: dict[tuple[int, int, int, int, int, int], MlaGeometryBinding] = {}
         self._lock = threading.Lock()
+        self.capture_routes: bool = False
+        self.last_route_ids: torch.Tensor | None = None
+        self.last_route_weights: torch.Tensor | None = None
 
     def _int_attrs(self) -> list[int]:
         c = self.config
@@ -2478,6 +2481,10 @@ class MegaKernelMlaTorchSession:
         else:
             raise RuntimeError("MegaKernelMlaTorchSession requires repeatable prepared executor")
 
+        if self.capture_routes:
+            self.last_route_ids = aligned_copy(binding.outputs[4])
+            self.last_route_weights = aligned_copy(binding.outputs[5])
+
         y_out, res_out, post_out, comb_out = (
             binding.outputs[0],
             binding.outputs[1],
@@ -2495,6 +2502,8 @@ class MegaKernelMlaTorchSession:
 
     def close(self) -> None:
         with self._lock:
+            self.last_route_ids = None
+            self.last_route_weights = None
             for binding in self._bindings.values():
                 if binding.prepared_handle is not None and hasattr(binding.prepared_handle, "close"):
                     binding.prepared_handle.close()

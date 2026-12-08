@@ -467,5 +467,233 @@ res_non_cursor = m.measure(
     samples=1,
 )
 assert res_non_cursor["status"] == "PAIRED_LIVE_LAYER_PASS"
+assert res_non_cursor["layer_kind"] == "kda"
 assert cursor_ctx.moe_layer_index == 0
 print("CPU FP32-ref all_reduce, route tie-order & moe_layer_index cursor smoke: passed")
+
+# ---------------------------------------------------------------------------
+# MLA single-layer paired replay (measure_mla):
+# - Isolates and restores active slots/blocks of (kv_cache, idx_k_cache, non-contiguous
+#   page-padded idx_tail_cache) in-place with zero pointer change and zero full-cache clone.
+# - Verifies capture_routes toggle, FP32 ref TP all_reduce (world > 2), moe_layer_index
+#   cursor preservation, cache divergence failure + restoration, and all-negative idx_slots.
+# ---------------------------------------------------------------------------
+mla_kv_cache = torch.zeros((4, 128, 8), dtype=torch.bfloat16)
+mla_idx_k_cache = torch.zeros((4, 32, 4), dtype=torch.bfloat16)
+# Real vLLM tail_cache has page-padded stride(0) = 128*8 > ring_cap*8!
+mla_tail_storage = torch.zeros((4, 128, 8), dtype=torch.float32)
+mla_tail_storage[:, 4:, :] = 7.25  # sentinel padding bytes that must remain untouched
+mla_idx_tail_cache = mla_tail_storage[:, :4, :]
+assert not mla_idx_tail_cache.is_contiguous()
+
+mla_slot_mapping = torch.tensor([3, 130], dtype=torch.int64)  # (blk 0, off 3) & (blk 1, off 2)
+mla_idx_slot_mapping = torch.tensor([5, 34], dtype=torch.int64)  # (blk 0, off 5) & (blk 1, off 2)
+mla_tail_slot_mapping = torch.tensor([1, 6], dtype=torch.int64)  # blk 0 & blk 1 (ring_cap=4)
+mla_tail_bt = torch.tensor([[0], [1]], dtype=torch.int32)
+mla_meta = {
+    "active_rows": 2,
+    "kv_cache": mla_kv_cache,
+    "idx_k_cache": mla_idx_k_cache,
+    "idx_tail_cache": mla_idx_tail_cache,
+    "slot_mapping": mla_slot_mapping,
+    "idx_slot_mapping": mla_idx_slot_mapping,
+    "idx_tail_slot_mapping": mla_tail_slot_mapping,
+    "idx_tail_block_table": mla_tail_bt,
+    "tail_ring_cap": 4,
+}
+kv_ptr_before = mla_kv_cache.data_ptr()
+idx_ptr_before = mla_idx_k_cache.data_ptr()
+tail_ptr_before = mla_idx_tail_cache.data_ptr()
+mla_kv_before = mla_kv_cache.clone()
+mla_idx_before = mla_idx_k_cache.clone()
+mla_tail_storage_before = mla_tail_storage.clone()
+
+mla_cursor_ctx = N(
+    all_moe_layers=["model.layers.6.mlp.experts", "model.layers.7.mlp.experts", "model.layers.8.mlp.experts"],
+    moe_layer_index=1,
+)
+context.get_forward_context = lambda: mla_cursor_ctx
+m.get_forward_context = lambda: mla_cursor_ctx
+
+mla_routed = Routed()
+mla_layer = N(
+    layer_idx=7,
+    layer_kind="mla",
+    mlp=N(
+        experts=N(
+            routed_experts=mla_routed,
+            layer_name="model.layers.7.mlp.experts",
+            _encode_layer_name=lambda: "from_forward_context",
+        )
+    ),
+    _megakernel_stats={"hits": 0},
+    _megakernel_session=N(last_route_weights=None, last_route_ids=None, capture_routes=False),
+)
+mla_capture_modes = []
+mla_observed_moe = []
+ar_dtypes.clear()
+
+
+def mla_orig(positions, hidden, residual, post, comb):
+    idx = mla_cursor_ctx.moe_layer_index
+    mla_observed_moe.append(mla_cursor_ctx.all_moe_layers[idx])
+    mla_cursor_ctx.moe_layer_index += 1
+    mla_routed._select_experts()
+    mla_kv_cache[0, 3] += 1.5
+    mla_kv_cache[1, 2] += 2.5
+    mla_idx_k_cache[0, 5] += 0.5
+    mla_idx_k_cache[1, 2] += 0.75
+    mla_idx_tail_cache[0, 1] += 3.0
+    mla_idx_tail_cache[1, 2] += 4.0
+    out_h = fake_dev_comm.all_reduce(hidden.clone())
+    return (out_h, residual.clone(), post.clone(), comb.clone())
+
+
+def mla_fused(positions, hidden, residual, post, comb):
+    mla_capture_modes.append(mla_layer._megakernel_session.capture_routes)
+    if mla_layer._megakernel_session.capture_routes:
+        mla_layer._megakernel_session.last_route_weights = torch.full((2, 8), 0.125)
+        mla_layer._megakernel_session.last_route_ids = torch.arange(8, dtype=torch.int32).repeat(2, 1)
+    mla_kv_cache[0, 3] += 1.5
+    mla_kv_cache[1, 2] += 2.5
+    mla_idx_k_cache[0, 5] += 0.5
+    mla_idx_k_cache[1, 2] += 0.75
+    mla_idx_tail_cache[0, 1] += 3.0
+    mla_idx_tail_cache[1, 2] += 4.0
+    mla_layer._megakernel_stats["hits"] += 1
+    return (hidden.clone(), residual.clone(), post.clone(), comb.clone())
+
+
+mla_layer._megakernel_original_forward = mla_orig
+mla_layer._megakernel_benchmark_forward = mla_fused
+
+mla_res = m.measure_mla(
+    mla_layer,
+    torch.tensor([10, 20]),
+    caller_hidden,
+    caller_res,
+    caller_post,
+    caller_comb,
+    control_group=N(),
+    control_device="cpu",
+    consumer_ready=lambda mode, out: None,
+    events_join_required_work=True,
+    logical_step_agreed=True,
+    expected_rows=2,
+    warmup=1,
+    samples=2,
+    mla_meta=mla_meta,
+)
+assert mla_res["status"] == "PAIRED_LIVE_LAYER_PASS"
+assert mla_res["layer"] == 7
+assert mla_res["layer_kind"] == "mla"
+assert mla_res["fp32_reference_allreduce"] is True
+assert mla_capture_modes == [True, False, False, False]
+assert mla_layer._megakernel_session.capture_routes is False
+assert ar_dtypes == [torch.float32, torch.bfloat16, torch.bfloat16, torch.bfloat16]
+assert mla_observed_moe == ["model.layers.7.mlp.experts"] * 4
+assert mla_cursor_ctx.moe_layer_index == 1
+assert mla_layer._megakernel_stats["hits"] == 0
+assert "_select_experts" not in mla_routed.__dict__
+assert mla_kv_cache.data_ptr() == kv_ptr_before
+assert mla_idx_k_cache.data_ptr() == idx_ptr_before
+assert mla_idx_tail_cache.data_ptr() == tail_ptr_before
+assert torch.equal(mla_kv_cache, mla_kv_before)
+assert torch.equal(mla_idx_k_cache, mla_idx_before)
+assert torch.equal(mla_tail_storage, mla_tail_storage_before)
+
+
+# Failure path: kv_cache divergence must fail with AssertionError and restore live caches.
+def mla_bad_kv(positions, hidden, residual, post, comb):
+    out = mla_fused(positions, hidden, residual, post, comb)
+    mla_kv_cache[0, 3] += 10.0
+    return out
+
+
+mla_layer._megakernel_benchmark_forward = mla_bad_kv
+try:
+    m.measure_mla(
+        mla_layer,
+        torch.tensor([10, 20]),
+        caller_hidden,
+        caller_res,
+        caller_post,
+        caller_comb,
+        control_group=N(),
+        control_device="cpu",
+        consumer_ready=lambda mode, out: None,
+        events_join_required_work=True,
+        logical_step_agreed=True,
+        expected_rows=2,
+        warmup=0,
+        samples=1,
+        mla_meta=mla_meta,
+    )
+except AssertionError as exc:
+    assert "kv_cache" in str(exc)
+else:
+    raise AssertionError("bad MLA kv_cache was accepted")
+assert torch.equal(mla_kv_cache, mla_kv_before)
+assert torch.equal(mla_idx_k_cache, mla_idx_before)
+assert torch.equal(mla_tail_storage, mla_tail_storage_before)
+assert mla_layer._megakernel_stats["hits"] == 0
+assert mla_cursor_ctx.moe_layer_index == 1
+assert mla_layer._megakernel_session.capture_routes is False
+
+
+# Failure path: idx_tail_cache divergence must fail and restore live caches.
+def mla_bad_tail(positions, hidden, residual, post, comb):
+    out = mla_fused(positions, hidden, residual, post, comb)
+    mla_idx_tail_cache[1, 2] += 9.0
+    return out
+
+
+mla_layer._megakernel_benchmark_forward = mla_bad_tail
+try:
+    m.measure_mla(
+        mla_layer,
+        torch.tensor([10, 20]),
+        caller_hidden,
+        caller_res,
+        caller_post,
+        caller_comb,
+        control_group=N(),
+        control_device="cpu",
+        consumer_ready=lambda mode, out: None,
+        events_join_required_work=True,
+        logical_step_agreed=True,
+        expected_rows=2,
+        warmup=0,
+        samples=1,
+        mla_meta=mla_meta,
+    )
+except AssertionError as exc:
+    assert "idx_tail_cache" in str(exc)
+else:
+    raise AssertionError("bad MLA idx_tail_cache was accepted")
+assert torch.equal(mla_tail_storage, mla_tail_storage_before)
+
+# Edge case: idx_slot_mapping all -1 (no request completes a KPool-4 window on this step).
+mla_layer._megakernel_benchmark_forward = mla_fused
+mla_meta_no_idx = dict(mla_meta, idx_slot_mapping=torch.tensor([-1, -1], dtype=torch.int64))
+mla_res_no_idx = m.measure_mla(
+    mla_layer,
+    torch.tensor([10, 20]),
+    caller_hidden,
+    caller_res,
+    caller_post,
+    caller_comb,
+    control_group=N(),
+    control_device="cpu",
+    consumer_ready=lambda mode, out: None,
+    events_join_required_work=True,
+    logical_step_agreed=True,
+    expected_rows=2,
+    warmup=0,
+    samples=1,
+    mla_meta=mla_meta_no_idx,
+)
+assert mla_res_no_idx["status"] == "PAIRED_LIVE_LAYER_PASS"
+assert torch.equal(mla_kv_cache, mla_kv_before)
+assert torch.equal(mla_tail_storage, mla_tail_storage_before)
+print("CPU MLA single-layer paired replay smoke: passed")

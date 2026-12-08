@@ -345,15 +345,21 @@ def bootstrap(runner: Any, config_path: str):
                 raise ValueError("supply a reviewed manifest or explicitly accept a loaded-weight observation")
             manifest_raw = b""
             manifest = None
+        enable_mla = _opt_bool(cfg, "enable_mla", False)
+        enable_mtp = _opt_bool(cfg, "enable_mtp", False)
+        mla_mode_cfg = int(cfg.get("mla_mode", 1))
         layers = _layer_list(runner.model)
         ids = [layer.layer_idx for layer in layers]
+        mla_layers = _mla_layer_list(runner.model) if enable_mla else []
+        mla_ids = [layer.layer_idx for layer in mla_layers]
+        valid_bench_ids = set(ids) | set(mla_ids)
         bench_cfg = cfg.get("single_layer_benchmark")
         if bench_cfg is not None:
             if not isinstance(bench_cfg, dict):
                 raise ValueError("single_layer_benchmark must be an object")
             if (
                 type(bench_cfg.get("layer")) is not int
-                or bench_cfg["layer"] not in ids
+                or bench_cfg["layer"] not in valid_bench_ids
                 or type(bench_cfg.get("rows")) is not int
                 or bench_cfg["rows"] <= 0
                 or type(bench_cfg.get("warmup")) is not int
@@ -382,6 +388,11 @@ def bootstrap(runner: Any, config_path: str):
     dist.all_gather_object(all_ids, ids, group=control)
     if any(x != ids for x in all_ids):
         raise RuntimeError("target layer lists disagree across ranks")
+    if enable_mla:
+        all_mla_ids = [None] * world
+        dist.all_gather_object(all_mla_ids, mla_ids, group=control)
+        if any(x != mla_ids for x in all_mla_ids):
+            raise RuntimeError("target MLA layer lists disagree across ranks")
     if manifest is None:
         from vllm_ascend.models.glm5next.mega_kernel_manifest import build_loaded_manifest
 
@@ -574,6 +585,27 @@ def bootstrap(runner: Any, config_path: str):
         del actual_layer
         return _gate.is_pure_decode()
 
+    def _record_benchmark_report(report: dict[str, Any]) -> bool:
+        report["consumer_timing_policy"] = "device_synchronize_only"
+        write_error = None
+        if rank == 0:
+            try:
+                with Path(bench_cfg["output"]).open("x", encoding="utf-8") as f:
+                    json.dump(report, f, ensure_ascii=False, indent=2)
+                    f.write("\n")
+            except Exception as exc:
+                write_error = exc
+        agree_or_abort(
+            write_error,
+            control_device,
+            control,
+            "single-layer benchmark report",
+            scratch=pool.get_agree_scratch(),
+        )
+        if write_error is not None:
+            raise write_error
+        return True
+
     adapters = []
     for layer, backend in layer_backends:
         benchmark = None
@@ -604,25 +636,7 @@ def bootstrap(runner: Any, config_path: str):
                     warmup=bench_cfg["warmup"],
                     samples=bench_cfg["samples"],
                 )
-                report["consumer_timing_policy"] = "device_synchronize_only"
-                write_error = None
-                if rank == 0:
-                    try:
-                        with Path(bench_cfg["output"]).open("x", encoding="utf-8") as f:
-                            json.dump(report, f, ensure_ascii=False, indent=2)
-                            f.write("\n")
-                    except Exception as exc:
-                        write_error = exc
-                agree_or_abort(
-                    write_error,
-                    control_device,
-                    control,
-                    "single-layer benchmark report",
-                    scratch=pool.get_agree_scratch(),
-                )
-                if write_error is not None:
-                    raise write_error
-                return True
+                return _record_benchmark_report(report)
 
         adapters.append(
             (
@@ -638,16 +652,12 @@ def bootstrap(runner: Any, config_path: str):
             )
         )
 
-    enable_mla = _opt_bool(cfg, "enable_mla", False)
-    enable_mtp = _opt_bool(cfg, "enable_mtp", False)
-    mla_mode_cfg = int(cfg.get("mla_mode", 1))
     all_layer_backends = list(layer_backends)
     mla_adapters: list[tuple[Any, Any]] = []
     if enable_mla or enable_mtp:
         mla_op, mla_prepare_fn = load_torch_mla_extension()
         kda_heads_bank = int(layers[0].self_attn.local_num_heads) if layers else 8
         if enable_mla:
-            mla_layers = _mla_layer_list(runner.model)
             # Reassign layer_ordinal over sorted (KDA + MLA) backbone layers so alternating
             # ping-pong _OutputBank slots enable zero-copy KDA <-> MLA direct_link!
             combined_backbone = sorted(
@@ -705,11 +715,48 @@ def bootstrap(runner: Any, config_path: str):
                     raise local_mla_error
                 sessions.append(m_session)
                 all_layer_backends.append((mla_layer, m_backend))
+                mla_benchmark = None
+                if bench_cfg is not None and mla_layer.layer_idx == bench_cfg["layer"]:
+
+                    def mla_benchmark(actual_layer, positions, hidden_states, residual, post, comb, meta):
+                        if (
+                            int(hidden_states.shape[0]) != bench_cfg["rows"]
+                            or int(meta.get("active_rows", -1)) != bench_cfg["rows"]
+                        ):
+                            return False
+                        from vllm_ascend.models.glm5next.mega_kernel_layer_bench import measure_mla
+
+                        def consumer_ready(mode, outputs):
+                            del mode
+                            benchmark_consumer_ready(outputs)
+
+                        report = measure_mla(
+                            actual_layer,
+                            positions,
+                            hidden_states,
+                            residual,
+                            post,
+                            comb,
+                            control_group=control,
+                            control_device=control_device,
+                            consumer_ready=consumer_ready,
+                            events_join_required_work=True,
+                            logical_step_agreed=True,
+                            expected_rows=bench_cfg["rows"],
+                            warmup=bench_cfg["warmup"],
+                            samples=bench_cfg["samples"],
+                            mla_meta=meta,
+                        )
+                        return _record_benchmark_report(report)
+
                 mla_adapters.append(
                     (
                         mla_layer,
                         MlaDecodeLayerAdapter(
-                            m_backend, decode_evidence, metadata_provider=default_mla_metadata_provider
+                            m_backend,
+                            decode_evidence,
+                            metadata_provider=default_mla_metadata_provider,
+                            benchmark=mla_benchmark,
                         ),
                     )
                 )

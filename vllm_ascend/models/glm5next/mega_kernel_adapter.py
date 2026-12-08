@@ -2044,10 +2044,14 @@ class MlaDecodeLayerAdapter:
         decode_evidence: Callable[[Any], bool],
         *,
         metadata_provider: Callable[[Any, Any], dict[str, Any] | None] | None = None,
+        benchmark: Callable[..., bool] | None = None,
     ) -> None:
         self.backend = backend
         self.decode_evidence = decode_evidence
         self.metadata_provider = metadata_provider
+        self.benchmark = benchmark
+        self._benchmark_active = False
+        self._benchmark_done = False
 
     def install(self, layer: Any, *, use_custom_op: bool = False, graph_controller: Any = None) -> None:
         """Wrap an MLA or MTP layer forward with MegaKernel pure-decode dispatch and graph hooks."""
@@ -2100,6 +2104,16 @@ class MlaDecodeLayerAdapter:
                 stats["group_fallback"] += 1
                 return original(positions, hidden_states, residual, post, comb)
 
+            if adapter.benchmark is not None and not adapter._benchmark_active and not adapter._benchmark_done:
+                adapter._benchmark_active = True
+                try:
+                    completed = adapter.benchmark(this, positions, hidden_states, residual, post, comb, meta)
+                    if type(completed) is not bool:
+                        raise RuntimeError("single-layer benchmark must return a completion flag")
+                    adapter._benchmark_done = completed
+                finally:
+                    adapter._benchmark_active = False
+
             kv_cache, idx_k_cache, idx_tail_cache = _extract_mla_kv_caches(this)
             rows = int(hidden_states.shape[0])
             stream = (
@@ -2134,7 +2148,6 @@ class MlaDecodeLayerAdapter:
             except ValueError:
                 stats["group_fallback"] += 1
                 return original(positions, hidden_states, residual, post, comb)
-            stats["hits"] += 1
             out = adapter.backend.session.run_binding(
                 binding,
                 hidden_states=hidden_states,
@@ -2142,7 +2155,9 @@ class MlaDecodeLayerAdapter:
                 post=post,
                 comb=comb,
             )
-            _advance_moe_layer_index(this)
+            stats["hits"] += 1
+            if not adapter._benchmark_active:
+                _advance_moe_layer_index(this)
             if (not getattr(this, "is_mtp_layer", False)) and (
                 this.layer_idx == getattr(this, "num_hidden_layers", -1) - 1
             ):
@@ -2150,6 +2165,8 @@ class MlaDecodeLayerAdapter:
             return out
 
         layer._megakernel_original_forward = original
+        layer._megakernel_session = getattr(adapter.backend, "session", None)
+        layer._megakernel_benchmark_forward = types.MethodType(forward_impl, layer)
         if use_custom_op:
             _ensure_custom_ops_registered()
             layer_key = f"mla_layer_{id(layer)}_{getattr(layer, 'layer_idx', 0)}"

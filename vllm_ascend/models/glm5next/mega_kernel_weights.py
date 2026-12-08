@@ -387,17 +387,23 @@ def _extract_absorbed_w_uk_uv(attn, *, allow_nz: bool) -> tuple[torch.Tensor, to
     kv_rank = int(attn.kv_lora_rank)
     v_dim = int(attn.v_head_dim)
     inner = getattr(getattr(attn, "mla_attn", None), "mla_attn", None)
-    w_uk_t = getattr(inner, "W_UK_T", None) if inner is not None else None
-    w_uv = getattr(inner, "W_UV", None) if inner is not None else None
+    impl = getattr(inner, "impl", None) if inner is not None else None
+    w_uk_t = getattr(impl, "W_UK_T", None)
+    w_uv = getattr(impl, "W_UV", None)
+    if not isinstance(w_uk_t, torch.Tensor) or not isinstance(w_uv, torch.Tensor):
+        w_uk_t = getattr(inner, "W_UK_T", None) if inner is not None else None
+        w_uv = getattr(inner, "W_UV", None) if inner is not None else None
     if (
         isinstance(w_uk_t, torch.Tensor)
         and isinstance(w_uv, torch.Tensor)
+        and w_uk_t.dtype == torch.bfloat16
+        and w_uv.dtype == torch.bfloat16
         and tuple(w_uk_t.shape) == (lh, qk_nope, kv_rank)
         and tuple(w_uv.shape) == (lh, kv_rank, v_dim)
     ):
         return (
-            _nd(w_uk_t.detach(), "w_uk", allow_nz=allow_nz).to(torch.bfloat16).contiguous(),
-            _nd(w_uv.detach(), "w_uv", allow_nz=allow_nz).to(torch.bfloat16).contiguous(),
+            _nd(w_uk_t.detach(), "w_uk", allow_nz=allow_nz).contiguous(),
+            _nd(w_uv.detach(), "w_uv", allow_nz=allow_nz).contiguous(),
         )
     kv_b = _nd(_tensor(attn.kv_b_proj, "weight"), "kv_b_proj.weight", allow_nz=allow_nz)
     if kv_b.dtype != torch.bfloat16 or tuple(kv_b.shape) != (lh * (qk_nope + v_dim), kv_rank):
@@ -466,6 +472,17 @@ def map_mla_static_weights(
     expert = getattr(moe.experts, "routed_experts", None)
     if expert is None:
         raise WeightContractError("missing vLLM routed_experts")
+    actual_map = getattr(expert, "ascend_expert_map", None)
+    if actual_map is None:
+        if ep_world != 1:
+            raise WeightContractError("multi-rank EP requires the actual global-to-local expert map")
+    else:
+        if not isinstance(actual_map, torch.Tensor) or actual_map.ndim != 1 or actual_map.numel() != 288:
+            raise WeightContractError("invalid vLLM expert placement map")
+        observed = actual_map.detach().cpu().tolist()
+        expected = [i - lo if lo <= i < hi else -1 for i in range(288)]
+        if observed != expected:
+            raise WeightContractError("vLLM expert placement is not the MC2 contiguous expert partition")
     expert_weight = _tensor(expert, "w13_weight")
     if expert_weight.dtype == torch.bfloat16:
         if not _known_unquantized_expert(expert):

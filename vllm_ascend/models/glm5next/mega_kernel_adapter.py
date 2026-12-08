@@ -1808,6 +1808,78 @@ def _extract_mla_kv_caches(layer: Any) -> tuple[Any, Any, Any]:
     return kv_cache, idx_k_cache, idx_tail_cache
 
 
+def _resolve_mla_metadata_key(attn: Any, mla_inner: Any) -> str | None:
+    """Resolve the attn_metadata key matching real vLLM-Ascend MLAForward (layer_name first, prefix fallback)."""
+    for candidate in (
+        getattr(mla_inner, "layer_name", None),
+        getattr(getattr(mla_inner, "impl", None), "layer_name", None),
+        getattr(mla_inner, "prefix", None),
+        getattr(attn, "prefix", None),
+    ):
+        if isinstance(candidate, str) and candidate:
+            return candidate
+    return None
+
+
+def _validate_mla_cache_layouts(
+    layer: Any,
+    kv_cache: Any,
+    idx_k_cache: Any,
+    idx_tail_cache: Any,
+    *,
+    allow_unbound: bool = False,
+) -> None:
+    """Verify MLA/Indexer KV cache dtypes, ranks, shapes, and strides against the dense MegaKernel ABI."""
+    import torch
+
+    attn = layer.self_attn
+    indexer = getattr(attn, "indexer", None)
+    kv_rank = int(getattr(attn, "kv_lora_rank", 512))
+    idx_d = int(getattr(indexer, "head_dim", 128)) if indexer is not None else 128
+
+    if isinstance(kv_cache, torch.Tensor) and kv_cache.numel() > 0:
+        if kv_cache.dtype != torch.bfloat16 or kv_cache.ndim != 3 or int(kv_cache.shape[2]) != kv_rank:
+            raise UnsupportedDecode(
+                f"FULL_MLA requires 3D BF16 kv_cache [blocks, block_size, {kv_rank}], got "
+                f"{kv_cache.dtype} {tuple(kv_cache.shape)}"
+            )
+        if not kv_cache.is_contiguous():
+            raise UnsupportedDecode(
+                "FULL_MLA requires contiguous kv_cache (hybrid page-padded strided kv_cache is unsupported)"
+            )
+    elif not allow_unbound:
+        raise UnsupportedDecode("FULL_MLA requires bound BF16 kv_cache")
+
+    if isinstance(idx_k_cache, torch.Tensor) and idx_k_cache.numel() > 0:
+        if idx_k_cache.dtype != torch.bfloat16 or idx_k_cache.ndim != 3 or int(idx_k_cache.shape[2]) != idx_d:
+            raise UnsupportedDecode(
+                f"FULL_MLA requires 3D BF16 idx_k_cache [blocks, block_size, {idx_d}], got "
+                f"{idx_k_cache.dtype} {tuple(idx_k_cache.shape)}"
+            )
+        if not idx_k_cache.is_contiguous():
+            raise UnsupportedDecode("FULL_MLA requires contiguous idx_k_cache")
+    elif not allow_unbound:
+        raise UnsupportedDecode("FULL_MLA requires bound BF16 idx_k_cache")
+
+    if isinstance(idx_tail_cache, torch.Tensor) and idx_tail_cache.numel() > 0:
+        tail_d = 2 * idx_d
+        if (
+            idx_tail_cache.dtype != torch.float32
+            or idx_tail_cache.ndim != 3
+            or int(idx_tail_cache.shape[2]) != tail_d
+            or int(idx_tail_cache.stride(2)) != 1
+            or int(idx_tail_cache.stride(1)) != tail_d
+            or int(idx_tail_cache.stride(0)) < int(idx_tail_cache.shape[1]) * tail_d
+            or int(idx_tail_cache.stride(0)) % tail_d != 0
+        ):
+            raise UnsupportedDecode(
+                f"FULL_MLA requires 3D FP32 [blocks, cap, {tail_d}] idx_tail_cache with {tail_d}-aligned stride, got "
+                f"{idx_tail_cache.dtype} shape={tuple(idx_tail_cache.shape)} stride={tuple(idx_tail_cache.stride())}"
+            )
+    elif not allow_unbound:
+        raise UnsupportedDecode("FULL_MLA requires bound 3D FP32 idx_tail_cache")
+
+
 def extract_mla_step_metadata(
     layer: Any,
     attn_metadata: Any,
@@ -1818,23 +1890,42 @@ def extract_mla_step_metadata(
 ) -> dict[str, Any]:
     """Extract pure-decode MLA + KPool-4 Indexer step metadata from vLLM forward_context.attn_metadata.
 
-    Raises UnsupportedDecode whenever the step uses prefill, PCP/DCP, TP row sharding,
-    missing metadata, or non-BF16/non-3D cache layouts so callers fall back cleanly.
+    Raises UnsupportedDecode whenever the step uses prefill, spec decode (T>1), PCP/DCP,
+    TP row sharding, skip_topk, missing metadata, or non-contiguous/unsupported cache layouts
+    so callers fall back cleanly.
     """
     import torch
 
     if not isinstance(attn_metadata, dict):
         raise UnsupportedDecode("MLA runtime attention metadata dict is unavailable")
     attn = layer.self_attn
+    if getattr(attn, "pcp_size", 1) not in (None, 1) or getattr(attn, "dcp_size", 1) not in (None, 1):
+        raise UnsupportedDecode("MLA MegaKernel does not support PCP/DCP")
     mla_inner = getattr(getattr(attn, "mla_attn", None), "mla_attn", None)
-    mla_prefix = getattr(mla_inner, "prefix", None) or getattr(attn, "prefix", None)
+    mla_prefix = _resolve_mla_metadata_key(attn, mla_inner)
     mla_meta = attn_metadata.get(mla_prefix) if isinstance(mla_prefix, str) else None
     if mla_meta is None:
         raise UnsupportedDecode(f"missing MLA attention metadata for prefix {mla_prefix!r}")
     if getattr(mla_meta, "num_prefills", 0) not in (0, None):
         raise UnsupportedDecode("MLA MegaKernel requires pure decode (num_prefills == 0)")
-    if getattr(mla_meta, "pcp_context", None) is not None or getattr(mla_meta, "dcp_context", None) is not None:
+    if getattr(mla_meta, "num_spec_decodes", 0) not in (0, None):
+        raise UnsupportedDecode("MLA MegaKernel does not support speculative multi-token decode")
+    if getattr(mla_meta, "max_query_len", 1) not in (1, None):
+        raise UnsupportedDecode("MLA MegaKernel requires single-token decode (max_query_len == 1)")
+    if (
+        getattr(mla_meta, "pcp_context", None) is not None
+        or getattr(mla_meta, "dcp_context", None) is not None
+        or getattr(mla_meta, "uses_pcp_sharded_layout", False)
+        or getattr(mla_meta, "pcp_slot_mapping", None) is not None
+        or getattr(mla_meta, "pcp_hidden_restore_indices", None) is not None
+    ):
         raise UnsupportedDecode("MLA MegaKernel does not support PCP/DCP")
+    if getattr(mla_meta, "skip_topk", False) or getattr(mla_meta, "index_share_for_mtp_iteration", False):
+        raise UnsupportedDecode("MLA MegaKernel does not support skip_topk or MTP index sharing")
+    for count_field in ("num_decodes", "num_decode_tokens", "num_actual_tokens"):
+        val = getattr(mla_meta, count_field, None)
+        if val is not None and int(val) != int(actual_rows):
+            raise UnsupportedDecode(f"MLA {count_field}={val} disagrees with single-token actual_rows={actual_rows}")
     decode_meta = getattr(mla_meta, "decode", None) or mla_meta
     block_table = getattr(decode_meta, "block_table", None)
     if block_table is None:
@@ -1853,14 +1944,15 @@ def extract_mla_step_metadata(
         raise UnsupportedDecode("MLA decode metadata lacks block_table/seq_lens/slot_mapping tensors")
 
     kv_cache, idx_k_cache, idx_tail_cache = _extract_mla_kv_caches(layer)
-    if not isinstance(kv_cache, torch.Tensor) or kv_cache.dtype != torch.bfloat16:
-        raise UnsupportedDecode("MLA MegaKernel requires BF16 kv_cache")
-
     indexer = getattr(attn, "indexer", None)
     if indexer is None:
         raise UnsupportedDecode("MLA MegaKernel requires KPool-4 indexer module")
-    idx_prefix = getattr(getattr(indexer, "k_cache", None), "prefix", None)
-    tail_prefix = getattr(getattr(indexer, "tail_cache", None), "prefix", None)
+    _validate_mla_cache_layouts(layer, kv_cache, idx_k_cache, idx_tail_cache, allow_unbound=False)
+
+    k_cache_mod = getattr(indexer, "k_cache", None)
+    tail_cache_mod = getattr(indexer, "tail_cache", None)
+    idx_prefix = getattr(k_cache_mod, "layer_name", None) or getattr(k_cache_mod, "prefix", None)
+    tail_prefix = getattr(tail_cache_mod, "layer_name", None) or getattr(tail_cache_mod, "prefix", None)
     idx_meta = attn_metadata.get(idx_prefix) if isinstance(idx_prefix, str) else None
     tail_meta = attn_metadata.get(tail_prefix) if isinstance(tail_prefix, str) else None
     if idx_meta is None or tail_meta is None:
@@ -1868,17 +1960,12 @@ def extract_mla_step_metadata(
     if (
         getattr(idx_meta, "indexer_row_shard", None) is not None
         or getattr(idx_meta, "write_metadata", None) is not None
+        or getattr(idx_meta, "skip_topk", False)
+        or getattr(idx_meta, "index_share_for_mtp_iteration", False)
     ):
-        raise UnsupportedDecode("MLA MegaKernel does not support TP row-sharded or PCP-write indexer metadata")
-    if not isinstance(idx_k_cache, torch.Tensor) or idx_k_cache.dtype != torch.bfloat16:
-        raise UnsupportedDecode("MLA MegaKernel requires BF16 idx_k_cache (FP8/INT8 indexer cache unsupported)")
-    if (
-        not isinstance(idx_tail_cache, torch.Tensor)
-        or idx_tail_cache.dtype != torch.float32
-        or idx_tail_cache.ndim != 3
-        or int(idx_tail_cache.shape[2]) != 2 * int(indexer.head_dim)
-    ):
-        raise UnsupportedDecode("MLA MegaKernel requires 3D FP32 [blocks, cap, 2*D] idx_tail_cache")
+        raise UnsupportedDecode(
+            "MLA MegaKernel does not support TP row-sharded, PCP-write, skip_topk, or MTP-shared indexer metadata"
+        )
 
     idx_bt = getattr(idx_meta, "block_table", None)
     idx_slots = getattr(idx_meta, "slot_mapping", None)
@@ -1925,7 +2012,7 @@ def extract_mla_step_metadata(
         "idx_tail_slot_mapping": tail_slots,
         "tail_ring_cap": tail_ring_cap,
         "max_kv_blocks": max(1024, int(block_table.shape[1])),
-        "max_idx_blocks": max(256, int(idx_bt.shape[1])),
+        "max_idx_blocks": max(1024, int(idx_bt.shape[1])),
     }
 
 
@@ -1936,8 +2023,17 @@ def default_mla_metadata_provider(layer: Any, positions: Any) -> dict[str, Any] 
 
         ctx = get_forward_context()
         attn_metadata = getattr(ctx, "attn_metadata", None)
-        rows = int(positions.shape[0]) if hasattr(positions, "shape") else 0
-        return extract_mla_step_metadata(layer, attn_metadata, positions, actual_rows=rows)
+        max_rows = int(positions.shape[0]) if hasattr(positions, "shape") else 0
+        actual_rows = max_rows
+        if isinstance(attn_metadata, dict):
+            attn = layer.self_attn
+            mla_inner = getattr(getattr(attn, "mla_attn", None), "mla_attn", None)
+            mla_prefix = _resolve_mla_metadata_key(attn, mla_inner)
+            mla_meta = attn_metadata.get(mla_prefix) if isinstance(mla_prefix, str) else None
+            num_actual = getattr(mla_meta, "num_actual_tokens", None)
+            if type(num_actual) is int and num_actual > 0:
+                actual_rows = num_actual
+        return extract_mla_step_metadata(layer, attn_metadata, positions, actual_rows=actual_rows, max_rows=max_rows)
     except UnsupportedDecode:
         return None
 
@@ -1957,13 +2053,13 @@ class MegaKernelMlaBackend:
         self._static_validated = True
 
     def validate_static(self, layer: Any) -> None:
-        import torch
-
         if getattr(layer, "layer_kind", None) != "mla" or not getattr(layer, "_mlp_is_moe", False):
             raise UnsupportedDecode("MegaKernelMlaBackend requires an MLA + MoE layer")
         if getattr(layer, "is_sequence_parallel", False):
             raise UnsupportedDecode("MegaKernelMlaBackend does not support sequence parallel")
         attn = layer.self_attn
+        if getattr(attn, "pcp_size", 1) not in (None, 1) or getattr(attn, "dcp_size", 1) not in (None, 1):
+            raise UnsupportedDecode("MegaKernelMlaBackend does not support PCP/DCP")
         if int(getattr(attn, "qk_rope_head_dim", 0)) != 0:
             raise UnsupportedDecode("MegaKernelMlaBackend requires pure NoPE MLA (qk_rope_head_dim == 0)")
         indexer = getattr(attn, "indexer", None)
@@ -1973,20 +2069,10 @@ class MegaKernelMlaBackend:
             if int(getattr(indexer, "index_kpool", 0)) != 4 or int(getattr(indexer, "topk_tokens", 0)) != 2048:
                 raise UnsupportedDecode("FULL_MLA requires index_kpool=4 and index_topk=2048")
             kv_cache, idx_k_cache, idx_tail_cache = _extract_mla_kv_caches(layer)
-            if isinstance(kv_cache, torch.Tensor) and kv_cache.dtype != torch.bfloat16:
-                raise UnsupportedDecode(f"FULL_MLA requires BF16 kv_cache, got {kv_cache.dtype}")
-            if isinstance(idx_k_cache, torch.Tensor) and idx_k_cache.dtype != torch.bfloat16:
-                raise UnsupportedDecode(f"FULL_MLA requires BF16 idx_k_cache, got {idx_k_cache.dtype}")
-            if isinstance(idx_tail_cache, torch.Tensor):
-                if (
-                    idx_tail_cache.dtype != torch.float32
-                    or idx_tail_cache.ndim != 3
-                    or int(idx_tail_cache.shape[2]) != 2 * int(getattr(indexer, "head_dim", 128))
-                ):
-                    raise UnsupportedDecode(
-                        f"FULL_MLA requires 3D FP32 [blocks, cap, 2*D] idx_tail_cache, got "
-                        f"{idx_tail_cache.dtype} {tuple(idx_tail_cache.shape)}"
-                    )
+            # Bootstrap runs inside load_model() before initialize_kv_cache(), when caches are
+            # unbound 0-element placeholders ([torch.tensor([])]). Allow unbound caches here;
+            # runtime extract_mla_step_metadata and graph _validate_capture_layers enforce bound layouts.
+            _validate_mla_cache_layouts(layer, kv_cache, idx_k_cache, idx_tail_cache, allow_unbound=True)
         moe = layer.mlp
         if getattr(moe, "enable_eplb", False):
             raise UnsupportedDecode("MegaKernelMlaBackend does not support dynamic EPLB")
@@ -2020,6 +2106,7 @@ class MegaKernelMlaBackend:
         post: Any,
         comb: Any,
         produces_direct_next: bool = False,
+        reset_status: bool = False,
     ) -> tuple[Any, Any, Any, Any]:
         return self.session.run_binding(
             binding,
@@ -2028,6 +2115,7 @@ class MegaKernelMlaBackend:
             post=post,
             comb=comb,
             copy_outputs_to_bank_padded=produces_direct_next,
+            reset_status=reset_status,
         )
 
 
@@ -2045,11 +2133,19 @@ class MlaDecodeLayerAdapter:
         *,
         metadata_provider: Callable[[Any, Any], dict[str, Any] | None] | None = None,
         benchmark: Callable[..., bool] | None = None,
+        coordinate: Callable[..., bool] | None = None,
+        coordinator: StepDecodeCoordinator | None = None,
+        control_group: Any = None,
+        control_device: Any = None,
     ) -> None:
         self.backend = backend
         self.decode_evidence = decode_evidence
         self.metadata_provider = metadata_provider
         self.benchmark = benchmark
+        self.coordinate = coordinate
+        self.coordinator = coordinator
+        self.control_group = control_group
+        self.control_device = control_device
         self._benchmark_active = False
         self._benchmark_done = False
 
@@ -2071,6 +2167,7 @@ class MlaDecodeLayerAdapter:
             comb: Any = None,
         ):
             import torch
+            import torch.distributed as dist
 
             capture_plan = graph_controller.active_capture_plan() if graph_controller is not None else None
             if capture_plan is not None and this.layer_idx in capture_plan.layer_bindings:
@@ -2078,15 +2175,20 @@ class MlaDecodeLayerAdapter:
                 is_final_layer = (not getattr(this, "is_mtp_layer", False)) and (
                     this.layer_idx == getattr(this, "num_hidden_layers", -1) - 1
                 )
+                direct_prev_layers = getattr(capture_plan, "direct_prev_layers", ())
                 direct_next_layers = getattr(capture_plan, "direct_next_layers", ())
                 produces_direct_next = (not is_final_layer) and (this.layer_idx in direct_next_layers)
+                feeds_direct_next = produces_direct_next or (
+                    (not is_final_layer) and ((this.layer_idx + 1) in direct_prev_layers)
+                )
                 out = adapter.backend.forward_layer_graph(
                     binding=binding,
                     hidden_states=hidden_states,
                     residual=residual,
                     post=post,
                     comb=comb,
-                    produces_direct_next=produces_direct_next,
+                    produces_direct_next=feeds_direct_next,
+                    reset_status=(getattr(capture_plan, "mla_status_slab_view", None) is None),
                 )
                 if is_final_layer:
                     out = _finish_final_layer(this, out, hidden_states.device, sync_stream=False)
@@ -2099,62 +2201,125 @@ class MlaDecodeLayerAdapter:
                 stats["nondecode"] += 1
                 return original(positions, hidden_states, residual, post, comb)
 
-            meta = adapter.metadata_provider(this, positions) if adapter.metadata_provider is not None else None
-            if meta is None:
+            coord = adapter.coordinator
+            if coord is not None and not adapter._benchmark_active:
+                verdict = coord.gate.get_step_preflight()
+                if verdict == "fallback":
+                    stats["group_fallback"] += 1
+                    return original(positions, hidden_states, residual, post, comb)
+
+            local_error: Exception | None = None
+            meta: dict[str, Any] | None = None
+            try:
+                meta = adapter.metadata_provider(this, positions) if adapter.metadata_provider is not None else None
+                if meta is None:
+                    raise UnsupportedDecode("MLA runtime step metadata unavailable")
+            except Exception as exc:
+                local_error = exc
+
+            kv_cache, idx_k_cache, idx_tail_cache = _extract_mla_kv_caches(this)
+            rows = int(hidden_states.shape[0])
+            binding = None
+            if local_error is None:
+                assert meta is not None
+                try:
+                    stream = (
+                        torch.npu.current_stream(hidden_states.device)
+                        if hasattr(torch, "npu") and hidden_states.device.type == "npu"
+                        else None
+                    )
+                    binding = adapter.backend.session.ensure_geometry(
+                        rows,
+                        stream,
+                        kv_cache=meta.get("kv_cache", kv_cache),
+                        idx_k_cache=meta.get("idx_k_cache", idx_k_cache),
+                        idx_tail_cache=meta.get("idx_tail_cache", idx_tail_cache),
+                        max_kv_blocks=int(meta.get("max_kv_blocks", 1024)),
+                        max_idx_blocks=int(meta.get("max_idx_blocks", 1024)),
+                        tail_ring_cap=int(meta.get("tail_ring_cap", 4)),
+                    )
+                    adapter.backend.session.stage_step_metadata(
+                        binding,
+                        active_rows=int(meta.get("active_rows", rows)),
+                        block_table=meta.get("block_table"),
+                        slot_mapping=meta.get("slot_mapping"),
+                        seq_lens=meta.get("seq_lens"),
+                        positions=meta.get("positions", positions),
+                        idx_block_table=meta.get("idx_block_table"),
+                        idx_slot_mapping=meta.get("idx_slot_mapping"),
+                        idx_tail_slot_mapping=meta.get("idx_tail_slot_mapping"),
+                        idx_tail_block_table=meta.get("idx_tail_block_table"),
+                        tail_ring_cap=meta.get("tail_ring_cap"),
+                    )
+                except (UnsupportedDecode, ValueError) as exc:
+                    local_error = exc
+                    binding = None
+
+            if adapter.coordinate is not None and not adapter._benchmark_active:
+                accepted = adapter.coordinate(this, local_error)
+                if type(accepted) is not bool:
+                    raise RuntimeError("MLA coordinator returned no definite decision")
+                if not accepted:
+                    stats["group_fallback"] += 1
+                    if stats["group_fallback"] == 1:
+                        logger.warning(
+                            "MegaKernel MLA layer %s used group fallback; local reason: %s",
+                            this.layer_idx,
+                            local_error,
+                        )
+                    return original(positions, hidden_states, residual, post, comb)
+                if local_error is not None or binding is None or meta is None:
+                    raise MegaKernelCollectiveError(
+                        f"MLA coordinator accepted an unsupported local call on layer {this.layer_idx}"
+                    )
+            elif local_error is not None or binding is None or meta is None:
                 stats["group_fallback"] += 1
                 return original(positions, hidden_states, residual, post, comb)
 
             if adapter.benchmark is not None and not adapter._benchmark_active and not adapter._benchmark_done:
                 adapter._benchmark_active = True
+                pool = (
+                    getattr(coord, "pool", None)
+                    if coord is not None
+                    else getattr(adapter.backend.session, "pool", None)
+                )
+                saved_pending = None
+                if pool is not None and hasattr(pool, "_pending"):
+                    saved_pending = list(pool._pending)
+                    pool._pending = []
                 try:
                     completed = adapter.benchmark(this, positions, hidden_states, residual, post, comb, meta)
                     if type(completed) is not bool:
                         raise RuntimeError("single-layer benchmark must return a completion flag")
                     adapter._benchmark_done = completed
                 finally:
+                    if saved_pending is not None and pool is not None:
+                        pool._pending = saved_pending
                     adapter._benchmark_active = False
 
-            kv_cache, idx_k_cache, idx_tail_cache = _extract_mla_kv_caches(this)
-            rows = int(hidden_states.shape[0])
-            stream = (
-                torch.npu.current_stream(hidden_states.device)
-                if hasattr(torch, "npu") and hidden_states.device.type == "npu"
-                else None
-            )
-            binding = adapter.backend.session.ensure_geometry(
-                rows,
-                stream,
-                kv_cache=meta.get("kv_cache", kv_cache),
-                idx_k_cache=meta.get("idx_k_cache", idx_k_cache),
-                idx_tail_cache=meta.get("idx_tail_cache", idx_tail_cache),
-                max_kv_blocks=int(meta.get("max_kv_blocks", 1024)),
-                max_idx_blocks=int(meta.get("max_idx_blocks", 256)),
-                tail_ring_cap=int(meta.get("tail_ring_cap", 4)),
-            )
-            try:
-                adapter.backend.session.stage_step_metadata(
-                    binding,
-                    active_rows=int(meta.get("active_rows", rows)),
-                    block_table=meta.get("block_table"),
-                    slot_mapping=meta.get("slot_mapping"),
-                    seq_lens=meta.get("seq_lens"),
-                    positions=meta.get("positions", positions),
-                    idx_block_table=meta.get("idx_block_table"),
-                    idx_slot_mapping=meta.get("idx_slot_mapping"),
-                    idx_tail_slot_mapping=meta.get("idx_tail_slot_mapping"),
-                    idx_tail_block_table=meta.get("idx_tail_block_table"),
-                    tail_ring_cap=meta.get("tail_ring_cap"),
-                )
-            except ValueError:
-                stats["group_fallback"] += 1
-                return original(positions, hidden_states, residual, post, comb)
             out = adapter.backend.session.run_binding(
                 binding,
                 hidden_states=hidden_states,
                 residual=residual,
                 post=post,
                 comb=comb,
+                reset_status=True,
             )
+            local_bad = int(bool(torch.any(binding.outputs[6] != 0).item()))
+            if adapter.control_group is not None and dist.is_initialized():
+                ctrl_dev = (
+                    torch.device(adapter.control_device) if adapter.control_device is not None else torch.device("cpu")
+                )
+                flag = torch.tensor([local_bad], dtype=torch.int32, device=ctrl_dev)
+                dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=adapter.control_group)
+                any_bad = bool(flag.item())
+            else:
+                any_bad = bool(local_bad)
+            if any_bad:
+                pool = getattr(adapter.backend.session, "pool", None)
+                if pool is not None and hasattr(pool, "_mark_sessions_failed"):
+                    pool._mark_sessions_failed()
+                raise MegaKernelCollectiveError(f"MLA status check failed on layer {this.layer_idx}; abort job")
             stats["hits"] += 1
             if not adapter._benchmark_active:
                 _advance_moe_layer_index(this)
@@ -2169,9 +2334,14 @@ class MlaDecodeLayerAdapter:
         layer._megakernel_benchmark_forward = types.MethodType(forward_impl, layer)
         if use_custom_op:
             _ensure_custom_ops_registered()
-            layer_key = f"mla_layer_{id(layer)}_{getattr(layer, 'layer_idx', 0)}"
-            _MEGAKERNEL_LAYER_REGISTRY[layer_key] = lambda pos, h, r, p, c: forward_impl(layer, pos, h, r, p, c)
             is_mtp = bool(getattr(layer, "is_mtp_layer", False))
+            enable_mhc = bool(getattr(layer, "mhc", False)) and not is_mtp
+            prefix = getattr(getattr(layer, "self_attn", None), "prefix", None)
+            if isinstance(prefix, str) and prefix:
+                layer_key = f"megakernel:mla:{prefix}:{getattr(layer, 'layer_idx', 0)}"
+            else:
+                layer_key = f"megakernel:mla:{'mtp_' if is_mtp else ''}layer_{getattr(layer, 'layer_idx', 0)}"
+            _MEGAKERNEL_LAYER_REGISTRY[layer_key] = lambda pos, h, r, p, c: forward_impl(layer, pos, h, r, p, c)
             is_final = (not is_mtp) and (getattr(layer, "layer_idx", -1) == getattr(layer, "num_hidden_layers", -1) - 1)
 
             def custom_op_forward(
@@ -2184,15 +2354,13 @@ class MlaDecodeLayerAdapter:
             ):
                 import torch
 
-                if graph_controller is not None and graph_controller.active_capture_plan() is not None:
-                    return forward_impl(this, positions, hidden_states, residual, post, comb)
                 if is_final:
                     out_h = torch.empty_like(hidden_states)
                     torch.ops.vllm.glm5next_megakernel_final_layer_forward_with_output(
                         positions, hidden_states, residual, post, comb, out_h, layer_key
                     )
                     return out_h, None, None, None
-                if is_mtp:
+                if not enable_mhc:
                     out_h = torch.empty_like(hidden_states)
                     out_r = torch.empty_like(hidden_states)
                     out_p = torch.empty((1,), dtype=torch.float32, device=hidden_states.device)
@@ -2202,12 +2370,13 @@ class MlaDecodeLayerAdapter:
                     )
                     return out_h, out_r, None, None
                 rows = hidden_states.shape[0]
+                n = int(getattr(this, "n", 4))
                 out_h = torch.empty_like(hidden_states)
                 out_r = torch.empty(
-                    (rows, 4, hidden_states.shape[-1]), dtype=hidden_states.dtype, device=hidden_states.device
+                    (rows, n, hidden_states.shape[-1]), dtype=hidden_states.dtype, device=hidden_states.device
                 )
-                out_p = torch.empty((rows, 4, 1), dtype=torch.float32, device=hidden_states.device)
-                out_c = torch.empty((rows, 4, 4), dtype=torch.float32, device=hidden_states.device)
+                out_p = torch.empty((rows, n, 1), dtype=torch.float32, device=hidden_states.device)
+                out_c = torch.empty((rows, n, n), dtype=torch.float32, device=hidden_states.device)
                 torch.ops.vllm.glm5next_megakernel_layer_forward_with_output(
                     positions, hidden_states, residual, post, comb, out_h, out_r, out_p, out_c, layer_key
                 )

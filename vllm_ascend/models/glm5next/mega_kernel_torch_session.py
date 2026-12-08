@@ -2152,11 +2152,25 @@ class MegaKernelMlaTorchSession:
         self.pool = buffer_pool
         self.op = op
         self.prepare_fn = prepare_fn
-        self._bindings: dict[tuple[int, int, int, int, int, int], MlaGeometryBinding] = {}
-        self._lock = threading.Lock()
+        self._bindings: dict[tuple[int, int, int, int, int, int, int, int, int], MlaGeometryBinding] = {}
+        self._closed = False
+        self._failed = False
+        self._lock = threading.RLock()
         self.capture_routes: bool = False
         self.last_route_ids: torch.Tensor | None = None
         self.last_route_weights: torch.Tensor | None = None
+        self.pool.register_session(self)
+
+    def _evict_geometry(self, key: tuple[int, int]) -> None:
+        with self._lock:
+            for cand_key in [k for k in self._bindings if k[:2] == key]:
+                binding = self._bindings.pop(cand_key, None)
+                if (
+                    binding is not None
+                    and binding.prepared_handle is not None
+                    and hasattr(binding.prepared_handle, "close")
+                ):
+                    binding.prepared_handle.close()
 
     def _int_attrs(self) -> list[int]:
         c = self.config
@@ -2200,13 +2214,15 @@ class MegaKernelMlaTorchSession:
         idx_k_cache: torch.Tensor | None = None,
         idx_tail_cache: torch.Tensor | None = None,
         max_kv_blocks: int = 1024,
-        max_idx_blocks: int = 256,
+        max_idx_blocks: int = 1024,
         tail_bt_cols: int = 2,
         tail_ring_cap: int = 4,
         tail_page_rows: int = 4,
         direct_prev_bank: _OutputBank | None = None,
         total_layers_hint: int = 12,
     ) -> MlaGeometryBinding:
+        if self._closed or self._failed:
+            raise RuntimeError("MLA MC2 session is closed or failed")
         stream_ptr = int(stream.npu_stream) if hasattr(stream, "npu_stream") else 0
         # If real vLLM tail_cache has page-padded stride(0) > shape[1] * 256, expose a zero-copy
         # contiguous [num_blocks, page_rows, 256] view so ACLNN & device addressing match page_rows!
@@ -2224,17 +2240,31 @@ class MegaKernelMlaTorchSession:
                 )
             else:
                 eff_page_rows = int(bound_tail_cache.shape[1])
+        c = self.config
+        eff_kv_blocks = max(1, int(max_kv_blocks))
+        eff_idx_blocks = max(1, int(max_idx_blocks))
+        eff_tail_cols = int(tail_bt_cols) if int(tail_bt_cols) in (1, 2) else max(4, c.index_kpool)
         kv_ptr = int(kv_cache.data_ptr()) if kv_cache is not None else 0
         ik_ptr = int(idx_k_cache.data_ptr()) if idx_k_cache is not None else 0
         it_ptr = int(bound_tail_cache.data_ptr()) if bound_tail_cache is not None else 0
         prev_id = id(direct_prev_bank) if direct_prev_bank is not None else 0
-        key = (int(rows), stream_ptr, kv_ptr, ik_ptr, it_ptr, prev_id)
+        key = (
+            int(rows),
+            stream_ptr,
+            kv_ptr,
+            ik_ptr,
+            it_ptr,
+            prev_id,
+            eff_kv_blocks,
+            eff_idx_blocks,
+            eff_tail_cols,
+        )
         with self._lock:
             existing = self._bindings.get(key)
             if existing is not None:
+                self.pool.touch_bucket((int(rows), stream_ptr))
                 return existing
 
-            c = self.config
             dev = self.pool.device
             bucket = self.pool.get_or_create_bucket(int(rows), stream_ptr)
 
@@ -2286,14 +2316,13 @@ class MegaKernelMlaTorchSession:
             block_table_buf = slot_mapping_buf = seq_lens_buf = positions_buf = None
             idx_block_table_buf = idx_slot_mapping_buf = idx_tail_slot_mapping_buf = idx_tail_block_table_buf = None
             if c.mla_mode == 1:
-                block_table_buf = aligned_empty((int(rows), max(1, int(max_kv_blocks))), torch.int32, dev).zero_()
+                block_table_buf = aligned_empty((int(rows), eff_kv_blocks), torch.int32, dev).zero_()
                 slot_mapping_buf = aligned_empty((int(rows),), torch.int64, dev).fill_(-1)
                 seq_lens_buf = aligned_empty((int(rows),), torch.int32, dev).zero_()
                 positions_buf = aligned_empty((int(rows),), torch.int32, dev).zero_()
-                idx_block_table_buf = aligned_empty((int(rows), max(1, int(max_idx_blocks))), torch.int32, dev).zero_()
+                idx_block_table_buf = aligned_empty((int(rows), eff_idx_blocks), torch.int32, dev).zero_()
                 idx_slot_mapping_buf = aligned_empty((int(rows),), torch.int64, dev).fill_(-1)
                 idx_tail_slot_mapping_buf = aligned_empty((int(rows),), torch.int64, dev).fill_(-1)
-                eff_tail_cols = int(tail_bt_cols) if int(tail_bt_cols) in (1, 2) else max(4, c.index_kpool)
                 idx_tail_block_table_buf = aligned_empty((int(rows), eff_tail_cols), torch.int32, dev).zero_()
 
             dynamic_inputs: dict[str, torch.Tensor | None] = {
@@ -2321,20 +2350,32 @@ class MegaKernelMlaTorchSession:
 
             prepared_handle = None
             if self.prepare_fn is not None:
-                prepared_handle = self.prepare_fn(
-                    ordered_inputs,
-                    outputs,
-                    self._int_attrs(),
-                    self._float_attrs(),
-                    c.tp_group_name,
-                    c.ep_group_name,
-                    c.tp_algorithm,
-                    c.ep_algorithm,
-                    c.ep_rank,
-                    bucket.shared_workspace,
+                shared_ws = (
+                    self.pool.shared_workspace if self.pool.shared_workspace is not None else bucket.shared_workspace
                 )
+                npu_mod, cur_ptr = _current_npu_stream_ptr(dev)
+                stream_ctx = getattr(npu_mod, "stream", None)
+                ctx = (
+                    stream_ctx(stream)
+                    if stream is not None and callable(stream_ctx) and cur_ptr is not None and cur_ptr != stream_ptr
+                    else nullcontext()
+                )
+                with ctx:
+                    prepared_handle = self.prepare_fn(
+                        ordered_inputs,
+                        outputs,
+                        self._int_attrs(),
+                        self._float_attrs(),
+                        c.tp_group_name,
+                        c.ep_group_name,
+                        c.tp_algorithm,
+                        c.ep_algorithm,
+                        c.ep_rank,
+                        shared_ws,
+                    )
                 ws = prepared_handle.workspace() if hasattr(prepared_handle, "workspace") else None
-                bucket.shared_workspace = _merge_workspace(bucket.shared_workspace, bucket.extra_workspaces, ws)
+                self.pool.update_workspace(ws)
+                bucket.update_workspace(self.pool.shared_workspace if self.pool.shared_workspace is not None else ws)
 
             binding = MlaGeometryBinding(
                 rows=int(rows),
@@ -2451,30 +2492,37 @@ class MegaKernelMlaTorchSession:
         post: torch.Tensor | None = None,
         comb: torch.Tensor | None = None,
         copy_outputs_to_bank_padded: bool = False,
+        reset_status: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """Launch MegakernelMhcMlaMoe on pinned static buffers (graph-capturable, 0 syncs)."""
+        if self._closed or self._failed:
+            raise RuntimeError("MLA MC2 session is closed or failed")
         c = self.config
-        if hidden_states is not None and hidden_states.data_ptr() != binding.x_buf.data_ptr():
-            binding.x_buf.copy_(hidden_states)
-        if not c.enable_mhc and residual is None:
-            # Real Glm5NextMultiTokenPredictorLayer calls mtp_block(..., residual=None);
-            # Glm5NextDecoderLayer sets residual = hidden_states prior to input_layernorm!
-            src_res = hidden_states if hidden_states is not None else binding.x_buf
-            if src_res.data_ptr() != binding.residual_buf.data_ptr():
-                binding.residual_buf.copy_(src_res)
-        elif residual is not None and residual.data_ptr() != binding.residual_buf.data_ptr():
-            binding.residual_buf.copy_(residual)
-        if c.enable_mhc:
-            if binding.direct_prev_bank is not None and post is None and comb is None:
-                # Direct link from KDA _OutputBank: compact [rows, 4] / [rows, 16] view
-                assert binding.post_h_post_buf is not None and binding.post_h_res_buf is not None
-                binding.post_h_post_buf.view(binding.rows, 4).copy_(binding.direct_prev_bank.non_status[17][:, :4])
-                binding.post_h_res_buf.view(binding.rows, 16).copy_(binding.direct_prev_bank.non_status[18][:, :16])
-            else:
+        if binding.direct_prev_bank is not None and c.enable_mhc:
+            # Direct link from upstream KDA/MLA _OutputBank: x_buf/residual_buf are already zero-copy
+            # aliases of direct_prev_bank[37]/[15], so NEVER overwrite them from custom-op stub args!
+            assert binding.post_h_post_buf is not None and binding.post_h_res_buf is not None
+            binding.post_h_post_buf.view(binding.rows, 4).copy_(binding.direct_prev_bank.non_status[17][:, :4])
+            binding.post_h_res_buf.view(binding.rows, 16).copy_(binding.direct_prev_bank.non_status[18][:, :16])
+        else:
+            if hidden_states is not None and hidden_states.data_ptr() != binding.x_buf.data_ptr():
+                binding.x_buf.copy_(hidden_states)
+            if not c.enable_mhc and residual is None:
+                # Real Glm5NextMultiTokenPredictorLayer calls mtp_block(..., residual=None);
+                # Glm5NextDecoderLayer sets residual = hidden_states prior to input_layernorm!
+                src_res = hidden_states if hidden_states is not None else binding.x_buf
+                if src_res.data_ptr() != binding.residual_buf.data_ptr():
+                    binding.residual_buf.copy_(src_res)
+            elif residual is not None and residual.data_ptr() != binding.residual_buf.data_ptr():
+                binding.residual_buf.copy_(residual)
+            if c.enable_mhc:
                 if post is not None and binding.post_h_post_buf is not None:
                     binding.post_h_post_buf.copy_(post.view_as(binding.post_h_post_buf))
                 if comb is not None and binding.post_h_res_buf is not None:
                     binding.post_h_res_buf.copy_(comb.view_as(binding.post_h_res_buf))
+
+        if reset_status:
+            binding.outputs[6].fill_(-(2**31))
 
         if binding.prepared_handle is not None:
             binding.prepared_handle.run()
@@ -2484,6 +2532,9 @@ class MegaKernelMlaTorchSession:
         if self.capture_routes:
             self.last_route_ids = aligned_copy(binding.outputs[4])
             self.last_route_weights = aligned_copy(binding.outputs[5])
+        else:
+            self.last_route_ids = None
+            self.last_route_weights = None
 
         y_out, res_out, post_out, comb_out = (
             binding.outputs[0],
@@ -2502,6 +2553,7 @@ class MegaKernelMlaTorchSession:
 
     def close(self) -> None:
         with self._lock:
+            self._closed = True
             self.last_route_ids = None
             self.last_route_weights = None
             for binding in self._bindings.values():

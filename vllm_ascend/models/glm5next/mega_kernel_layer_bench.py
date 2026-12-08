@@ -181,25 +181,42 @@ class _MlaCacheSnapshot:
                 or int(self.idx_tail_cache.shape[1]) <= 0
             ):
                 raise ValueError("idx_tail_cache: expected nonempty 3D [blocks, ring_cap, 2*D] tensor")
-            ring_cap = int(mla_meta.get("tail_ring_cap", int(self.idx_tail_cache.shape[1])))
-            if ring_cap <= 0:
-                raise ValueError("idx_tail_cache: tail_ring_cap must be positive")
             tail_block_parts: list[torch.Tensor] = []
-            if mla_meta.get("idx_tail_slot_mapping") is not None:
-                tail_slots = _unique_valid_slots(mla_meta.get("idx_tail_slot_mapping"), expected_rows, "idx_tail_cache")
-                if tail_slots.numel() > 0:
-                    tail_block_parts.append(torch.div(tail_slots, ring_cap, rounding_mode="floor"))
             tail_bt = mla_meta.get("idx_tail_block_table")
-            if (
+            is_ring_bt = (
                 isinstance(tail_bt, torch.Tensor)
                 and tail_bt.ndim >= 2
                 and int(tail_bt.shape[0]) >= expected_rows
-                and int(tail_bt.shape[1]) >= 1
-            ):
+                and int(tail_bt.shape[1]) in (1, 2)
+            )
+            if is_ring_bt:
+                # Ring format ([phys_block] or [phys_block, ring_cap]): col 0 is the exact physical block ID.
+                # Do NOT divide idx_tail_slot_mapping by tail_ring_cap because AscendIndexerKPoolTailSpec
+                # uses compress_ratio (4) as slot stride while tail_ring_cap can be > 4 (e.g. MTP spec).
                 bt_vals = tail_bt[:expected_rows, 0].detach().to(dtype=torch.int64, device="cpu").reshape(-1)
                 bt_valid = bt_vals[bt_vals >= 0]
                 if bt_valid.numel() > 0:
                     tail_block_parts.append(bt_valid)
+            else:
+                slot_div = int(mla_meta.get("tail_slot_stride", int(self.idx_tail_cache.shape[1])))
+                if slot_div <= 0:
+                    raise ValueError("idx_tail_cache: tail_slot_stride must be positive")
+                if mla_meta.get("idx_tail_slot_mapping") is not None:
+                    tail_slots = _unique_valid_slots(
+                        mla_meta.get("idx_tail_slot_mapping"), expected_rows, "idx_tail_cache"
+                    )
+                    if tail_slots.numel() > 0:
+                        tail_block_parts.append(torch.div(tail_slots, slot_div, rounding_mode="floor"))
+                if (
+                    isinstance(tail_bt, torch.Tensor)
+                    and tail_bt.ndim >= 2
+                    and int(tail_bt.shape[0]) >= expected_rows
+                    and int(tail_bt.shape[1]) >= 4
+                ):
+                    bt_flat = tail_bt[:expected_rows].detach().to(dtype=torch.int64, device="cpu").reshape(-1)
+                    bt_valid = bt_flat[bt_flat >= 0]
+                    if bt_valid.numel() > 0:
+                        tail_block_parts.append(torch.div(bt_valid, slot_div, rounding_mode="floor"))
             if tail_block_parts:
                 uniq_blocks = torch.unique(torch.cat(tail_block_parts), sorted=True)
                 if int(uniq_blocks.max().item()) >= int(self.idx_tail_cache.shape[0]):

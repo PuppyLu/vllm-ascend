@@ -22,6 +22,7 @@ def _load_mla_modules() -> dict[str, types.ModuleType]:
         "mega_kernel_weights",
         "mega_kernel_torch_session",
         "mega_kernel_adapter",
+        "mega_kernel_graph",
         "mega_kernel_bootstrap",
     )
     if importlib.util.find_spec("vllm") is not None:
@@ -161,9 +162,12 @@ def _make_fake_mla_layer(*, layer_idx: int, is_mtp: bool, ep_rank: int = 0, ep_w
         mla_attn=types.SimpleNamespace(mla_attn=mla_inner),
     )
 
+    lo, hi = ep_rank * E_local, (ep_rank + 1) * E_local
+    expert_map = torch.tensor([i - lo if lo <= i < hi else -1 for i in range(288)], dtype=torch.int32)
     routed = types.SimpleNamespace(
         w13_weight=torch.zeros((E_local, H, H), dtype=torch.bfloat16),
         w2_weight=torch.zeros((E_local, 2048, H), dtype=torch.bfloat16),
+        ascend_expert_map=expert_map,
         quant_method=_FakeUnquantizedMethod(),
     )
     layer.mlp = types.SimpleNamespace(
@@ -604,3 +608,389 @@ def test_bootstrap_single_layer_benchmark_accepts_mla_only_when_enabled(tmp_path
     # enable_mla=True still rejects an unknown layer index (neither KDA nor MLA)
     with pytest.raises(ValueError, match="invalid single-layer benchmark config"):
         _run_preflight(enable_mla=True, bench_layer=99)
+
+
+def test_real_vllm_postload_mla_layout_and_contiguity_guards():
+    import pytest
+
+    UnsupportedDecode = _ADAPTER.UnsupportedDecode
+    WeightContractError = _WEIGHTS.WeightContractError
+    extract_mla_step_metadata = _ADAPTER.extract_mla_step_metadata
+
+    # 1. Real post-load layout: W_UK_T/W_UV live on mla_inner.impl and kv_b_proj is disposed,
+    #    and caches are unbound [torch.tensor([])] during load_model() bootstrap!
+    layer = _make_fake_mla_layer(layer_idx=7, is_mtp=False)
+    impl = types.SimpleNamespace(
+        W_UK_T=torch.randn((8, 256, 512), dtype=torch.bfloat16),
+        W_UV=torch.randn((8, 512, 256), dtype=torch.bfloat16),
+    )
+    layer.self_attn.mla_attn.mla_attn = types.SimpleNamespace(
+        impl=impl,
+        layer_name="model.layers.7.self_attn.mla_attn",
+        kv_cache=[torch.tensor([])],
+    )
+    layer.self_attn.kv_b_proj = None
+    layer.self_attn.indexer.k_cache.kv_cache = [torch.tensor([])]
+    layer.self_attn.indexer.tail_cache.kv_cache = [torch.tensor([])]
+
+    w = map_mla_static_weights(layer, ep_rank=0, ep_world=2, expert_postprocessed=True, full_mla=True)
+    assert torch.equal(w["w_uk"], impl.W_UK_T)
+    assert torch.equal(w["w_uv"], impl.W_UV)
+
+    # Unbound [torch.tensor([])] placeholders must pass startup validate_static_once
+    dev = torch.device("cpu")
+    pool = SharedStepBufferPool(dev, max_cached_geometries=4, control_device=dev)
+    cfg = MlaSessionConfig("tp", "ep", "a", "b", 0, 2, dev, mla_mode=1, enable_mhc=True)
+    sess = MegaKernelMlaTorchSession(
+        cfg, layer_idx=7, layer_ordinal=1, static_weights=w, buffer_pool=pool, op=None, prepare_fn=None
+    )
+    MegaKernelMlaBackend(sess, w).validate_static_once(layer)
+
+    # Bad ascend_expert_map must be rejected by map_mla_static_weights
+    bad_map_layer = _make_fake_mla_layer(layer_idx=7, is_mtp=False, ep_world=2)
+    bad_map_layer.mlp.experts.routed_experts.ascend_expert_map = None
+    with pytest.raises(WeightContractError, match="global-to-local expert map"):
+        map_mla_static_weights(bad_map_layer, ep_rank=0, ep_world=2, expert_postprocessed=True, full_mla=True)
+
+    # 2. Metadata resolution via mla_inner.layer_name + strict contiguity/spec/PCP/skip_topk guards
+    layer.self_attn.mla_attn.mla_attn.kv_cache = [torch.zeros((4, 128, 512), dtype=torch.bfloat16)]
+    layer.self_attn.indexer.k_cache.kv_cache = [torch.zeros((4, 128, 128), dtype=torch.bfloat16)]
+    layer.self_attn.indexer.tail_cache.kv_cache = [torch.zeros((4, 4, 256), dtype=torch.float32)]
+    layer.self_attn.indexer.k_cache.prefix = "model.layers.7.self_attn.indexer.k_cache"
+    layer.self_attn.indexer.tail_cache.prefix = "model.layers.7.self_attn.indexer.tail_cache"
+    pos = torch.arange(4, dtype=torch.int32)
+
+    def _make_md(**overrides):
+        mla_m = types.SimpleNamespace(
+            num_prefills=0,
+            num_spec_decodes=0,
+            max_query_len=1,
+            num_decodes=4,
+            num_decode_tokens=4,
+            num_actual_tokens=4,
+            block_table=torch.zeros((4, 8), dtype=torch.int32),
+            seq_lens=torch.full((4,), 64, dtype=torch.int32),
+            slot_mapping=torch.arange(4, dtype=torch.int64),
+        )
+        for k, v in overrides.items():
+            setattr(mla_m, k, v)
+        return {
+            "model.layers.7.self_attn.mla_attn": mla_m,
+            "model.layers.7.self_attn.indexer.k_cache": types.SimpleNamespace(
+                block_table=torch.zeros((4, 4), dtype=torch.int32),
+                slot_mapping=torch.arange(4, dtype=torch.int64),
+            ),
+            "model.layers.7.self_attn.indexer.tail_cache": types.SimpleNamespace(
+                block_table=torch.zeros((4, 1), dtype=torch.int32),
+                slot_mapping=torch.arange(4, dtype=torch.int64),
+                block_size=4,
+            ),
+        }
+
+    meta_ok = extract_mla_step_metadata(layer, _make_md(), pos, actual_rows=4, max_rows=8)
+    assert meta_ok["active_rows"] == 4 and meta_ok["max_idx_blocks"] == 1024
+
+    # Hybrid-padded non-contiguous kv_cache (as_strided with page_size_padded) must be rejected!
+    padded_kv_raw = torch.zeros((4, 160, 512), dtype=torch.bfloat16)
+    layer.self_attn.mla_attn.mla_attn.kv_cache = [padded_kv_raw[:, :128, :]]
+    with pytest.raises(UnsupportedDecode, match="contiguous kv_cache"):
+        extract_mla_step_metadata(layer, _make_md(), pos, actual_rows=4, max_rows=8)
+    layer.self_attn.mla_attn.mla_attn.kv_cache = [torch.zeros((4, 128, 512), dtype=torch.bfloat16)]
+
+    # PCP sharded layout, spec decode T>1, and skip_topk must all be rejected!
+    for bad_kw, match in (
+        ({"uses_pcp_sharded_layout": True}, "PCP/DCP"),
+        ({"num_spec_decodes": 2}, "speculative"),
+        ({"max_query_len": 4}, "single-token"),
+        ({"num_decode_tokens": 8}, "disagrees"),
+        ({"skip_topk": True}, "skip_topk"),
+    ):
+        with pytest.raises(UnsupportedDecode, match=match):
+            extract_mla_step_metadata(layer, _make_md(**bad_kw), pos, actual_rows=4, max_rows=8)
+
+    sess.close()
+
+
+def test_mla_full_graph_direct_link_custom_op_eviction_and_status_guard():
+    import pytest
+
+    MegaKernelCollectiveError = _MODS["mega_kernel_collectives"].MegaKernelCollectiveError
+    _OutputBank = _SESSION._OutputBank
+
+    dev = torch.device("cpu")
+    pool = SharedStepBufferPool(dev, max_cached_geometries=2, control_device=dev)
+    fail_next = [False]
+    prepare_calls = []
+
+    class _EchoHandle:
+        def __init__(self, inputs, outputs):
+            self.inputs = inputs
+            self.outputs = outputs
+            self._ws = torch.empty((4096,), dtype=torch.uint8, device=dev)
+            self.closed = False
+
+        def workspace(self):
+            return self._ws
+
+        def run(self):
+            # Echo inputs[0..3] -> outputs[0..3]
+            self.outputs[0].copy_(self.inputs[0])
+            self.outputs[1].copy_(self.inputs[1])
+            if self.inputs[3] is not None:
+                self.outputs[2].copy_(self.inputs[3])
+            if self.inputs[2] is not None:
+                self.outputs[3].copy_(self.inputs[2])
+            self.outputs[4].zero_()
+            self.outputs[5].zero_()
+            self.outputs[6].fill_(1 if fail_next[0] else 0)
+
+        def close(self):
+            self.closed = True
+
+    def fake_prepare(inputs, outputs, iattrs, fattrs, tp_n, ep_n, tp_a, ep_a, ep_rank, shared_ws=None):
+        bt_idx = MLA_INPUT_NAMES.index("block_table")
+        ibt_idx = MLA_INPUT_NAMES.index("idx_block_table")
+        prepare_calls.append((inputs[bt_idx].shape[1], inputs[ibt_idx].shape[1]))
+        return _EchoHandle(inputs, outputs)
+
+    cfg = MlaSessionConfig("tp", "ep", "a", "b", 0, 2, dev, mla_mode=1, enable_mhc=True, kda_heads_for_bank=8)
+    sess = MegaKernelMlaTorchSession(
+        cfg, layer_idx=7, layer_ordinal=1, static_weights={}, buffer_pool=pool, op=None, prepare_fn=fake_prepare
+    )
+
+    # 1. KDA -> MLA direct_link must ignore garbage custom-op stub inputs and ALWAYS read direct_prev_bank!
+    pool.get_or_create_bucket(4, 0)
+    prev_bank = _OutputBank(8, 4, dev)
+    prev_bank.non_status[37].fill_(3.0)
+    prev_bank.non_status[15].fill_(5.0)
+    prev_bank.non_status[17][:, :4].fill_(0.25)
+    prev_bank.non_status[18][:, :16].fill_(0.5)
+    binding = sess.ensure_geometry(4, stream=None, direct_prev_bank=prev_bank, max_kv_blocks=16, max_idx_blocks=16)
+
+    layer = _make_fake_mla_layer(layer_idx=7, is_mtp=False)
+    backend = MegaKernelMlaBackend(sess, {})
+
+    # Simulate FULL graph capture with use_custom_op=True:
+    # (a) Next layer 8 is in direct_prev_layers AND aux_hidden_state_layers (so 7 NOT in direct_next_layers):
+    #     custom_op_forward must return real tensors AND still mirror post/comb into binding.bank[17]/[18]!
+    plan_aux = types.SimpleNamespace(
+        layer_bindings={7: binding},
+        direct_prev_layers=frozenset({7, 8}),
+        direct_next_layers=frozenset(),
+        mla_status_slab_view=binding.status_slab_slice,
+    )
+    active_plan = [plan_aux]
+    fake_gc = types.SimpleNamespace(active_capture_plan=lambda: active_plan[0])
+    adapter = MlaDecodeLayerAdapter(
+        backend,
+        decode_evidence=lambda _: True,
+        metadata_provider=lambda _l, pos: {"active_rows": int(pos.shape[0]), "max_kv_blocks": 16, "max_idx_blocks": 16},
+    )
+    adapter.install(layer, use_custom_op=True, graph_controller=fake_gc)
+
+    garbage_x = torch.full((4, 4096), -99.0, dtype=torch.bfloat16)
+    garbage_r = torch.full((4, 4, 4096), -88.0, dtype=torch.bfloat16)
+    garbage_p = torch.full((4, 4, 1), -77.0, dtype=torch.float32)
+    garbage_c = torch.full((4, 4, 4), -66.0, dtype=torch.float32)
+    out_h, out_r, out_p, out_c = layer.forward(
+        torch.arange(4, dtype=torch.int32), garbage_x, garbage_r, garbage_p, garbage_c
+    )
+    # Must read from prev_bank (3.0 / 5.0 / 0.25 / 0.5), NEVER garbage!
+    assert torch.all(out_h == 3.0)
+    assert torch.all(out_r == 5.0)
+    assert torch.all(out_p == 0.25)
+    assert torch.all(out_c == 0.5)
+    # And binding.bank[17]/[18] must be mirrored for layer 8!
+    assert torch.all(binding.bank.non_status[17][:, :4] == 0.25)
+    assert torch.all(binding.bank.non_status[18][:, :16] == 0.5)
+
+    # (b) Next layer 8 is normal direct_next (7 in direct_next_layers): custom_op_forward must STILL return
+    #     4 tensors (not None!) while skipping redundant copy_() inside the custom op!
+    active_plan[0] = types.SimpleNamespace(
+        layer_bindings={7: binding},
+        direct_prev_layers=frozenset({7, 8}),
+        direct_next_layers=frozenset({7}),
+        mla_status_slab_view=binding.status_slab_slice,
+    )
+    out_h2, out_r2, out_p2, out_c2 = layer.forward(
+        torch.arange(4, dtype=torch.int32), garbage_x, garbage_r, garbage_p, garbage_c
+    )
+    assert all(isinstance(t, torch.Tensor) for t in (out_h2, out_r2, out_p2, out_c2))
+    assert torch.all(binding.outputs[0] == 3.0)
+
+    # 2. Growing max_kv_blocks creates a distinct cached binding; pool eviction closes evicted handles!
+    active_plan[0] = None
+    b_wide = sess.ensure_geometry(4, stream=None, max_kv_blocks=64, max_idx_blocks=64)
+    assert b_wide is not binding and prepare_calls[-1] == (64, 64)
+    # Allocate 2 more row geometries -> LRU evicts bucket (4, 0) and closes its prepared handles!
+    sess.ensure_geometry(8, stream=None, max_kv_blocks=16, max_idx_blocks=16)
+    sess.ensure_geometry(12, stream=None, max_kv_blocks=16, max_idx_blocks=16)
+    assert binding.prepared_handle.closed is True
+
+    # 3. Non-zero status_out in eager/custom-op mode raises MegaKernelCollectiveError and marks session failed!
+    fail_next[0] = True
+    with pytest.raises(MegaKernelCollectiveError, match="MLA status check failed"):
+        layer.forward(torch.arange(4, dtype=torch.int32), garbage_x, garbage_r, garbage_p, garbage_c)
+    assert sess._failed is True
+    with pytest.raises(RuntimeError, match="closed or failed"):
+        sess.ensure_geometry(4, stream=None)
+    sess.close()
+
+
+def test_mla_graph_controller_spec_rejection_and_commit_ordering(tmp_path):
+    import json
+    from unittest.mock import patch
+
+    import pytest
+
+    graph_mod = _MODS["mega_kernel_graph"]
+    MegaKernelCollectiveError = _MODS["mega_kernel_collectives"].MegaKernelCollectiveError
+
+    dev = torch.device("cpu")
+    pool = SharedStepBufferPool(dev, max_cached_geometries=4, control_device=dev)
+    cfg = MlaSessionConfig("tp", "ep", "a", "b", 0, 1, dev, mla_mode=1, enable_mhc=True)
+    mla_layer = _make_fake_mla_layer(layer_idx=7, is_mtp=False, ep_world=1)
+    sess = MegaKernelMlaTorchSession(
+        cfg, layer_idx=7, layer_ordinal=0, static_weights={}, buffer_pool=pool, op=None, prepare_fn=None
+    )
+    backend = MegaKernelMlaBackend(sess, {})
+    abi = types.SimpleNamespace(max_rows_per_source=64, max_total_rows=64)
+    runner = types.SimpleNamespace(
+        vllm_config=types.SimpleNamespace(
+            model_config=types.SimpleNamespace(max_model_len=131072),
+            cache_config=types.SimpleNamespace(block_size=128, use_replayssm=False),
+            speculative_config=None,
+        )
+    )
+    ctrl = graph_mod.MegaKernelGraphController(
+        runner=runner,
+        gate=types.SimpleNamespace(),
+        coordinator=types.SimpleNamespace(),
+        pool=pool,
+        layer_entries=[(mla_layer, backend)],
+        abi=abi,
+        world=1,
+        control_device="cpu",
+        control_group=None,
+        manager_cls=type("_Mgr", (), {}),
+    )
+    # 1. Speculative FULL graph (tokens_per_req > 1) MUST be rejected when MLA layers are present!
+    spec_desc = types.SimpleNamespace(
+        cg_mode=types.SimpleNamespace(name="FULL"),
+        num_ubatches=1,
+        num_active_loras=0,
+        uniform_token_count=2,
+        num_reqs=4,
+        num_tokens=8,
+    )
+    ok_spec, _, _, reason = ctrl.is_desc_eligible(spec_desc)
+    assert ok_spec is False and "tokens_per_req > 1" in reason
+
+    # 2. _commit_replay on direct_live_ssm=False must check MLA status (even when mla_status_slab_view is None)
+    #    BEFORE calling pool.finalize_entries (so KDA states are never committed after an MLA failure)!
+    b_mla = sess.ensure_geometry(4, stream=None, max_kv_blocks=16, max_idx_blocks=16)
+    b_mla.outputs[6].fill_(1)  # simulate MLA failure
+    finalize_called = [False]
+    plan = types.SimpleNamespace(
+        replay_count=0,
+        direct_live_ssm=False,
+        tokens_per_req=1,
+        mla_layers=[(mla_layer, backend)],
+        mla_status_slab_view=None,  # force per-layer fallback check!
+        status_slab_view=None,
+        layer_bindings={7: b_mla},
+    )
+    decoded = [(mla_layer, types.SimpleNamespace(is_mla=True, actual_rows=4, rows=4))]
+    with (
+        patch.object(pool, "finalize_entries", side_effect=lambda *a, **kw: finalize_called.__setitem__(0, True)),
+        patch.object(graph_mod.dist, "all_reduce", lambda *a, **kw: None),
+        pytest.raises(MegaKernelCollectiveError, match="MLA FULL graph status check failed"),
+    ):
+        ctrl._commit_replay(plan, decoded)
+    assert finalize_called[0] is False
+    assert sess._failed is True
+
+    # 3. Bootstrap must reject non-1 mla_mode and single_layer_benchmark under FULL graph mode!
+    bootstrap_mod = _BOOTSTRAP
+
+    class _DummyRunner:
+        def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc, num_active_loras=0):
+            return None
+
+        def execute_model(self, scheduler_output, dummy_run=False, is_profile=False):
+            return None
+
+    header_path = tmp_path / "aclnn_dummy2.h"
+    header_path.write_text("// stub\n", encoding="utf-8")
+
+    def _run_bad_cfg(cfg_override, *, cg_name="NONE", enforce_eager=True):
+        cfg_dict = {
+            "reviewed_generated_header": True,
+            "expert_postprocessed": True,
+            "weights_and_groups_static_for_process": True,
+            "generated_header_path": str(header_path),
+            "accept_loaded_weight_self_consistency": True,
+            "enable_mla": True,
+        }
+        cfg_dict.update(cfg_override)
+        cfg_file = tmp_path / f"bad_{cg_name}_{cfg_dict.get('mla_mode', 1)}.json"
+        cfg_file.write_text(json.dumps(cfg_dict), encoding="utf-8")
+        r = _DummyRunner()
+        r.model = types.SimpleNamespace()
+        r.vllm_config = types.SimpleNamespace(
+            model_config=types.SimpleNamespace(enforce_eager=enforce_eager),
+            compilation_config=types.SimpleNamespace(cudagraph_mode=types.SimpleNamespace(name=cg_name)),
+        )
+        real_device = torch.device
+        fake_group = types.SimpleNamespace(world_size=1, device_group="grp")
+        fake_ps = types.ModuleType("vllm.distributed.parallel_state")
+        fake_ps.get_pp_group = lambda: fake_group  # type: ignore[attr-defined]
+        fake_ps.get_tp_group = lambda: fake_group  # type: ignore[attr-defined]
+        fake_ps.get_ep_group = lambda: fake_group  # type: ignore[attr-defined]
+        fake_vllm = types.ModuleType("vllm")
+        fake_dist = types.ModuleType("vllm.distributed")
+        fake_dist.parallel_state = fake_ps  # type: ignore[attr-defined]
+        fake_vllm.distributed = fake_dist  # type: ignore[attr-defined]
+        bootstrap_mod.install_runner_hooks(_DummyRunner)
+        try:
+            with (
+                patch.dict(
+                    sys.modules,
+                    {"vllm": fake_vllm, "vllm.distributed": fake_dist, "vllm.distributed.parallel_state": fake_ps},
+                ),
+                patch.object(torch, "npu", types.SimpleNamespace(current_device=lambda: 0), create=True),
+                patch.object(
+                    bootstrap_mod.torch,
+                    "device",
+                    lambda *a, **k: real_device("cpu") if a and a[0] == "npu" else real_device(*a, **k),
+                ),
+                patch.object(bootstrap_mod.dist, "is_initialized", return_value=True),
+                patch.object(bootstrap_mod.dist, "get_world_size", return_value=1),
+                patch.object(bootstrap_mod.dist, "get_rank", return_value=0),
+                patch.object(bootstrap_mod.dist, "get_process_group_ranks", return_value=[0]),
+                patch.object(bootstrap_mod, "agree_or_abort", lambda *a, **k: None),
+                patch.object(bootstrap_mod, "_layer_list", return_value=[types.SimpleNamespace(layer_idx=4)]),
+                patch.object(bootstrap_mod, "_mla_layer_list", return_value=[types.SimpleNamespace(layer_idx=7)]),
+            ):
+                bootstrap_mod.bootstrap(r, str(cfg_file))
+        finally:
+            bootstrap_mod.uninstall_runner_hooks()
+
+    with pytest.raises(ValueError, match="mla_mode must be integer 1"):
+        _run_bad_cfg({"mla_mode": 0})
+    with pytest.raises(ValueError, match="single_layer_benchmark requires eager mode"):
+        _run_bad_cfg(
+            {
+                "single_layer_benchmark": {
+                    "layer": 7,
+                    "rows": 32,
+                    "warmup": 1,
+                    "samples": 2,
+                    "output": str(tmp_path / "out_fg.json"),
+                    "event_stream_join_attested": True,
+                }
+            },
+            cg_name="FULL",
+            enforce_eager=False,
+        )
+    sess.close()

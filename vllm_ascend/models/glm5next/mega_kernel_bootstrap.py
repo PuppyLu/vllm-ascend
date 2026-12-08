@@ -347,16 +347,26 @@ def bootstrap(runner: Any, config_path: str):
             manifest = None
         enable_mla = _opt_bool(cfg, "enable_mla", False)
         enable_mtp = _opt_bool(cfg, "enable_mtp", False)
-        mla_mode_cfg = int(cfg.get("mla_mode", 1))
+        mla_mode_raw = cfg.get("mla_mode", 1)
+        if type(mla_mode_raw) is not int or mla_mode_raw != 1:
+            raise ValueError(f"mla_mode must be integer 1 (FULL_MLA), got {mla_mode_raw!r}")
+        mla_mode_cfg = mla_mode_raw
         layers = _layer_list(runner.model)
         ids = [layer.layer_idx for layer in layers]
         mla_layers = _mla_layer_list(runner.model) if enable_mla else []
         mla_ids = [layer.layer_idx for layer in mla_layers]
+        mtp_model = getattr(getattr(runner, "drafter", None), "model", None) if enable_mtp else None
+        mtp_blocks = _mtp_block_list(mtp_model) if enable_mtp else []
+        mtp_ids = [layer.layer_idx for layer in mtp_blocks]
         valid_bench_ids = set(ids) | set(mla_ids)
         bench_cfg = cfg.get("single_layer_benchmark")
         if bench_cfg is not None:
             if not isinstance(bench_cfg, dict):
                 raise ValueError("single_layer_benchmark must be an object")
+            if use_full_graph:
+                raise ValueError(
+                    "single_layer_benchmark requires eager mode (cudagraph_mode NONE / enforce_eager=True)"
+                )
             if (
                 type(bench_cfg.get("layer")) is not int
                 or bench_cfg["layer"] not in valid_bench_ids
@@ -393,6 +403,11 @@ def bootstrap(runner: Any, config_path: str):
         dist.all_gather_object(all_mla_ids, mla_ids, group=control)
         if any(x != mla_ids for x in all_mla_ids):
             raise RuntimeError("target MLA layer lists disagree across ranks")
+    if enable_mtp:
+        all_mtp_ids = [None] * world
+        dist.all_gather_object(all_mtp_ids, mtp_ids, group=control)
+        if any(x != mtp_ids for x in all_mtp_ids):
+            raise RuntimeError("target MTP layer lists disagree across ranks")
     if manifest is None:
         from vllm_ascend.models.glm5next.mega_kernel_manifest import build_loaded_manifest
 
@@ -657,6 +672,29 @@ def bootstrap(runner: Any, config_path: str):
     if enable_mla or enable_mtp:
         mla_op, mla_prepare_fn = load_torch_mla_extension()
         kda_heads_bank = int(layers[0].self_attn.local_num_heads) if layers else 8
+        _MLA_REPLICATED_FIELDS = (
+            "attn_hc_fn",
+            "attn_hc_scale",
+            "attn_hc_base",
+            "input_norm_weight",
+            "qkv_a_weight",
+            "qkv_a_scale",
+            "q_a_norm_weight",
+            "kv_a_norm_weight",
+            "idx_wq_b_weight",
+            "idx_wq_b_scale",
+            "idx_wk_weights_proj",
+            "idx_k_norm_weight",
+            "idx_k_norm_bias",
+            "idx_compress_gate",
+            "idx_compress_ape",
+            "ffn_hc_fn",
+            "ffn_hc_scale",
+            "ffn_hc_base",
+            "ffn_norm_weight",
+            "router_weight",
+            "router_bias",
+        )
         if enable_mla:
             # Reassign layer_ordinal over sorted (KDA + MLA) backbone layers so alternating
             # ping-pong _OutputBank slots enable zero-copy KDA <-> MLA direct_link!
@@ -669,6 +707,7 @@ def bootstrap(runner: Any, config_path: str):
                 backend.session.layer_ordinal = ordinal_by_idx[layer.layer_idx]
             for mla_layer in mla_layers:
                 local_mla_error = None
+                mla_rep_digest = b""
                 try:
                     m_weights = map_mla_static_weights(
                         mla_layer,
@@ -679,6 +718,12 @@ def bootstrap(runner: Any, config_path: str):
                         full_mla=(mla_mode_cfg == 1),
                     )
                     m_weights = _reuse_or_align_weights(m_weights, device, check_abi_tensor, aligned_copy)
+                    mla_rep_fields = [
+                        (name, m_weights[name])
+                        for name in _MLA_REPLICATED_FIELDS
+                        if isinstance(m_weights.get(name), torch.Tensor)
+                    ]
+                    mla_rep_digest = tensor_sha256(mla_rep_fields)
                     m_cfg = _build_mla_session_config(
                         mla_layer,
                         tp_name=tp_name,
@@ -713,6 +758,12 @@ def bootstrap(runner: Any, config_path: str):
                 )
                 if local_mla_error is not None:
                     raise local_mla_error
+                digest_agreement(
+                    mla_rep_digest,
+                    control_device,
+                    control,
+                    f"startup replicated MLA weight contract layer {mla_layer.layer_idx}",
+                )
                 sessions.append(m_session)
                 all_layer_backends.append((mla_layer, m_backend))
                 mla_benchmark = None
@@ -757,6 +808,10 @@ def bootstrap(runner: Any, config_path: str):
                             decode_evidence,
                             metadata_provider=default_mla_metadata_provider,
                             benchmark=mla_benchmark,
+                            coordinate=coordinate,
+                            coordinator=coordinator,
+                            control_group=control,
+                            control_device=control_device,
                         ),
                     )
                 )
@@ -764,9 +819,9 @@ def bootstrap(runner: Any, config_path: str):
             all_layer_backends.sort(key=lambda pair: pair[0].layer_idx)
             ids.sort()
         if enable_mtp:
-            mtp_model = getattr(getattr(runner, "drafter", None), "model", None)
-            for mtp_block in _mtp_block_list(mtp_model):
+            for mtp_block in mtp_blocks:
                 local_mtp_error = None
+                mtp_rep_digest = b""
                 try:
                     mtp_weights = map_mla_static_weights(
                         mtp_block,
@@ -777,6 +832,12 @@ def bootstrap(runner: Any, config_path: str):
                         full_mla=(mla_mode_cfg == 1),
                     )
                     mtp_weights = _reuse_or_align_weights(mtp_weights, device, check_abi_tensor, aligned_copy)
+                    mtp_rep_fields = [
+                        (name, mtp_weights[name])
+                        for name in _MLA_REPLICATED_FIELDS
+                        if isinstance(mtp_weights.get(name), torch.Tensor)
+                    ]
+                    mtp_rep_digest = tensor_sha256(mtp_rep_fields)
                     mtp_cfg = _build_mla_session_config(
                         mtp_block,
                         tp_name=tp_name,
@@ -811,12 +872,23 @@ def bootstrap(runner: Any, config_path: str):
                 )
                 if local_mtp_error is not None:
                     raise local_mtp_error
+                digest_agreement(
+                    mtp_rep_digest,
+                    control_device,
+                    control,
+                    f"startup replicated MTP weight contract layer {mtp_block.layer_idx}",
+                )
                 sessions.append(mtp_session)
                 mla_adapters.append(
                     (
                         mtp_block,
                         MlaDecodeLayerAdapter(
-                            mtp_backend, decode_evidence, metadata_provider=default_mla_metadata_provider
+                            mtp_backend,
+                            decode_evidence,
+                            metadata_provider=default_mla_metadata_provider,
+                            coordinate=coordinate,
+                            control_group=control,
+                            control_device=control_device,
                         ),
                     )
                 )

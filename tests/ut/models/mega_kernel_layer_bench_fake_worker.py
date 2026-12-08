@@ -696,4 +696,23 @@ mla_res_no_idx = m.measure_mla(
 assert mla_res_no_idx["status"] == "PAIRED_LIVE_LAYER_PASS"
 assert torch.equal(mla_kv_cache, mla_kv_before)
 assert torch.equal(mla_tail_storage, mla_tail_storage_before)
+
+# Edge case: MTP spec=3 layout where tail_ring_cap=7 > compress_ratio=4, and idx_tail_slot_mapping uses stride 4
+# while idx_tail_block_table col 0 holds the exact physical block IDs (blocks 2 and 3).
+mtp_tail_storage = torch.randn((5, 16, 256), dtype=torch.float32)
+mtp_tail_view = mtp_tail_storage[:, :7, :]
+mtp_tail_before = mtp_tail_storage.clone()
+mtp_meta = dict(
+    mla_meta,
+    idx_tail_cache=mtp_tail_view,
+    idx_tail_block_table=torch.tensor([[2], [3]], dtype=torch.int32),
+    idx_tail_slot_mapping=torch.tensor([2 * 4 + 1, 3 * 4 + 2], dtype=torch.int64),
+    tail_ring_cap=7,
+)
+snap = m._MlaCacheSnapshot(mtp_meta, expected_rows=2)
+assert snap.tail_blocks is not None and snap.tail_blocks.tolist() == [2, 3]
+mtp_tail_view[2, 5] += 42.0
+mtp_tail_view[3, 6] -= 17.0
+snap.restore()
+assert torch.equal(mtp_tail_storage, mtp_tail_before)
 print("CPU MLA single-layer paired replay smoke: passed")

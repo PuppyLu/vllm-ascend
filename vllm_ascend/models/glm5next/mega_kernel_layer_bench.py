@@ -27,6 +27,7 @@ a rank exception *inside* an already-entered HCCL collective can hang peers.
 from __future__ import annotations
 
 import contextlib
+import logging
 import math
 import os
 import statistics
@@ -40,8 +41,49 @@ import torch.distributed as dist
 from vllm.forward_context import get_forward_context
 
 from vllm_ascend.models.glm5next.mega_kernel_adapter import _copy_live_kda_slots, prepare_decode_inputs
+from vllm_ascend.models.glm5next.mega_kernel_collectives import (
+    MegaKernelCollectiveError,
+    enable_diagnostic_route_capture,
+)
 from vllm_ascend.models.glm5next.mega_kernel_collectives import agree_or_abort as _agree
-from vllm_ascend.models.glm5next.mega_kernel_collectives import enable_diagnostic_route_capture
+
+logger = logging.getLogger(__name__)
+
+
+def _format_close_diagnostics(ref: torch.Tensor, actual: torch.Tensor, *, rtol: float, atol: float) -> str:
+    """Summarize cosine, norms, mismatch count, and worst offending element on assertion failure."""
+    try:
+        ref_f = ref.detach().to(device="cpu", dtype=torch.float32)
+        act_f = actual.detach().to(device="cpu", dtype=torch.float32)
+        diff = (act_f - ref_f).abs()
+        tol = atol + rtol * ref_f.abs()
+        excess = diff - tol
+        mismatched = int((excess > 0).sum().item())
+        total = int(ref_f.numel())
+        flat_idx = int(torch.argmax(excess).item()) if total > 0 else 0
+        coords = tuple(int(c) for c in torch.unravel_index(torch.tensor(flat_idx), ref_f.shape)) if total > 0 else ()
+        ref_v = float(ref_f.reshape(-1)[flat_idx].item()) if total > 0 else 0.0
+        act_v = float(act_f.reshape(-1)[flat_idx].item()) if total > 0 else 0.0
+        abs_v = float(diff.reshape(-1)[flat_idx].item()) if total > 0 else 0.0
+        tol_v = float(tol.reshape(-1)[flat_idx].item()) if total > 0 else 0.0
+        rel_v = abs_v / abs(ref_v) if ref_v != 0.0 else (float("inf") if abs_v > 0.0 else 0.0)
+        ref_flat = ref_f.reshape(-1)
+        act_flat = act_f.reshape(-1)
+        ref_norm = float(torch.linalg.vector_norm(ref_flat).item())
+        act_norm = float(torch.linalg.vector_norm(act_flat).item())
+        cos = (
+            float(torch.dot(act_flat, ref_flat).item() / (act_norm * ref_norm))
+            if ref_norm > 0 and act_norm > 0
+            else 0.0
+        )
+        return (
+            f"[diag mismatched={mismatched}/{total} cos={cos:.6f} "
+            f"norm(ref)={ref_norm:.4f} norm(actual)={act_norm:.4f} "
+            f"worst_idx={coords} ref={ref_v:.6g} actual={act_v:.6g} "
+            f"abs_diff={abs_v:.6g} tol={tol_v:.6g} rel_diff={rel_v:.6g}]"
+        )
+    except Exception:
+        return ""
 
 
 def _clone(value):
@@ -84,6 +126,10 @@ def _assert_pair(original, fused, *, rtol=0.03, atol=0.005, hidden_cosine_min: f
         try:
             torch.testing.assert_close(actual, ref, rtol=rtol, atol=atol)
         except AssertionError as exc:
+            diag = _format_close_diagnostics(ref, actual, rtol=rtol, atol=atol)
+            if diag:
+                logger.warning("MegaKernel layer bench %s mismatch: %s", name, diag)
+                raise AssertionError(f"{name}: {exc}\n{diag}") from exc
             raise AssertionError(f"{name}: {exc}") from exc
 
 
@@ -96,6 +142,10 @@ def _assert_state(ref, actual, *, rtol=0.03, atol=0.005):
         try:
             torch.testing.assert_close(a, r, rtol=rtol, atol=atol)
         except AssertionError as exc:
+            diag = _format_close_diagnostics(r, a, rtol=rtol, atol=atol)
+            if diag:
+                logger.warning("MegaKernel layer bench %s mismatch: %s", name, diag)
+                raise AssertionError(f"{name}: {exc}\n{diag}") from exc
             raise AssertionError(f"{name}: {exc}") from exc
 
 
@@ -118,6 +168,10 @@ def _assert_mla_state(ref, actual, *, rtol=0.03, atol=0.005):
         try:
             torch.testing.assert_close(a, r, rtol=rtol, atol=atol)
         except AssertionError as exc:
+            diag = _format_close_diagnostics(r, a, rtol=rtol, atol=atol)
+            if diag:
+                logger.warning("MegaKernel layer bench %s mismatch: %s", name, diag)
+                raise AssertionError(f"{name}: {exc}\n{diag}") from exc
             raise AssertionError(f"{name}: {exc}") from exc
 
 
@@ -575,25 +629,35 @@ def measure(
                 start, end = torch.npu.Event(enable_timing=True), torch.npu.Event(enable_timing=True)
                 previous_hits = layer._megakernel_stats["hits"]
                 fn = layer._megakernel_original_forward if mode == "original" else layer._megakernel_benchmark_forward
-                with _fp32_bf16_tp_allreduce(mode == "original" and capture and use_fp32_ref) as patched:
-                    if patched:
-                        fp32_ref_applied = True
-                    begin = time.perf_counter_ns()
-                    start.record(stream)
-                    out = fn(pos_in, hid_in, res_in, post_in, comb_in)
-                device_values = None
-                if capture:
-                    if not isinstance(out, tuple) or len(out) != 4:
-                        raise ValueError("model layer must return four values")
-                    # Observe the output through a later device operation
-                    # before any diagnostic host read. Not a substitute for
-                    # checking the actual next layer and multi-step inference.
-                    device_values = tuple(x.detach().clone() if isinstance(x, torch.Tensor) else x for x in out)
-                consumer_ready(mode, out)
-                end.record(stream)
-                torch.npu.synchronize()
-                host_ms = (time.perf_counter_ns() - begin) / 1e6
-                event_ms = float(start.elapsed_time(end))
+                if mode == "fused":
+                    layer._megakernel_benchmark_defer_status = True
+                try:
+                    with _fp32_bf16_tp_allreduce(mode == "original" and capture and use_fp32_ref) as patched:
+                        if patched:
+                            fp32_ref_applied = True
+                        begin = time.perf_counter_ns()
+                        start.record(stream)
+                        out = fn(pos_in, hid_in, res_in, post_in, comb_in)
+                    device_values = None
+                    if capture:
+                        if not isinstance(out, tuple) or len(out) != 4:
+                            raise ValueError("model layer must return four values")
+                        # Observe the output through a later device operation
+                        # before any diagnostic host read. Not a substitute for
+                        # checking the actual next layer and multi-step inference.
+                        device_values = tuple(x.detach().clone() if isinstance(x, torch.Tensor) else x for x in out)
+                    consumer_ready(mode, out)
+                    end.record(stream)
+                    torch.npu.synchronize()
+                    host_ms = (time.perf_counter_ns() - begin) / 1e6
+                    event_ms = float(start.elapsed_time(end))
+                finally:
+                    if mode == "fused":
+                        layer._megakernel_benchmark_defer_status = False
+                if mode == "fused":
+                    pool = getattr(session, "pool", None)
+                    if pool is not None and hasattr(pool, "check_pending_statuses_local"):
+                        pool.check_pending_statuses_local()
                 hits = layer._megakernel_stats["hits"] - previous_hits
                 if hits != (1 if mode == "fused" else 0):
                     raise RuntimeError(f"{mode} model call did not take the expected path: hits={hits}")
@@ -627,6 +691,10 @@ def measure(
                 stats[mode]["consumer_ready_ms"].append(host_ms)
             return values, state, routed, original_indices
         finally:
+            if mode == "fused":
+                pool = getattr(session, "pool", None)
+                if pool is not None and hasattr(pool, "_pending"):
+                    pool._pending = []
             if has_moe_layer_index:
                 forward_context.moe_layer_index = saved_moe_layer_index
             if capture_routes_changed and prior_capture_routes is not None:
@@ -870,22 +938,40 @@ def measure_mla(
                 start, end = torch.npu.Event(enable_timing=True), torch.npu.Event(enable_timing=True)
                 previous_hits = layer._megakernel_stats["hits"]
                 fn = layer._megakernel_original_forward if mode == "original" else layer._megakernel_benchmark_forward
-                with _fp32_bf16_tp_allreduce(mode == "original" and capture and use_fp32_ref) as patched:
-                    if patched:
-                        fp32_ref_applied = True
-                    begin = time.perf_counter_ns()
-                    start.record(stream)
-                    out = fn(pos_in, hid_in, res_in, post_in, comb_in)
-                device_values = None
-                if capture:
-                    if not isinstance(out, tuple) or len(out) != 4:
-                        raise ValueError("model layer must return four values")
-                    device_values = tuple(x.detach().clone() if isinstance(x, torch.Tensor) else x for x in out)
-                consumer_ready(mode, out)
-                end.record(stream)
-                torch.npu.synchronize()
-                host_ms = (time.perf_counter_ns() - begin) / 1e6
-                event_ms = float(start.elapsed_time(end))
+                if mode == "fused":
+                    layer._megakernel_benchmark_defer_status = True
+                    if session is not None:
+                        session._pending_benchmark_status = None
+                try:
+                    with _fp32_bf16_tp_allreduce(mode == "original" and capture and use_fp32_ref) as patched:
+                        if patched:
+                            fp32_ref_applied = True
+                        begin = time.perf_counter_ns()
+                        start.record(stream)
+                        out = fn(pos_in, hid_in, res_in, post_in, comb_in)
+                    device_values = None
+                    if capture:
+                        if not isinstance(out, tuple) or len(out) != 4:
+                            raise ValueError("model layer must return four values")
+                        device_values = tuple(x.detach().clone() if isinstance(x, torch.Tensor) else x for x in out)
+                    consumer_ready(mode, out)
+                    end.record(stream)
+                    torch.npu.synchronize()
+                    host_ms = (time.perf_counter_ns() - begin) / 1e6
+                    event_ms = float(start.elapsed_time(end))
+                finally:
+                    if mode == "fused":
+                        layer._megakernel_benchmark_defer_status = False
+                if mode == "fused" and session is not None:
+                    pending_status = getattr(session, "_pending_benchmark_status", None)
+                    session._pending_benchmark_status = None
+                    if isinstance(pending_status, torch.Tensor) and bool(torch.any(pending_status != 0).item()):
+                        pool = getattr(session, "pool", None)
+                        if pool is not None and hasattr(pool, "_mark_sessions_failed"):
+                            pool._mark_sessions_failed()
+                        raise MegaKernelCollectiveError(
+                            f"MLA status check failed on layer {layer.layer_idx}; abort job"
+                        )
                 hits = layer._megakernel_stats["hits"] - previous_hits
                 if hits != (1 if mode == "fused" else 0):
                     raise RuntimeError(f"{mode} model call did not take the expected path: hits={hits}")
@@ -913,6 +999,10 @@ def measure_mla(
                 stats[mode]["consumer_ready_ms"].append(host_ms)
             return values, state, routed, original_indices
         finally:
+            if mode == "fused":
+                pool = getattr(session, "pool", None)
+                if pool is not None and hasattr(pool, "_pending"):
+                    pool._pending = []
             if has_moe_layer_index:
                 forward_context.moe_layer_index = saved_moe_layer_index
             if capture_routes_changed and prior_capture_routes is not None:

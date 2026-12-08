@@ -1280,6 +1280,7 @@ class DecodeLayerAdapter:
                         step_comb,
                         execution_mode=exec_mode,
                         scheduler_pure_decode=adapter.decode_evidence(this),
+                        step_cache=step_cache,
                         compact_strided_conv=use_compact_conv,
                         expected_physical_rows=exp_phys_rows,
                         expected_actual_rows=exp_actual_rows,
@@ -1292,18 +1293,24 @@ class DecodeLayerAdapter:
                         adapter.backend.validate(this, inputs, step_hidden, step_residual, step_post, step_comb)
                     except Exception as exc:
                         local_error = exc
-                accepted = adapter.coordinate(this, local_error)
-                if type(accepted) is not bool:
-                    raise RuntimeError("coordinator returned no definite decision")
-                if not accepted:
-                    stats["group_fallback"] += 1
-                    if stats["group_fallback"] == 1:
-                        logger.warning(
-                            "MegaKernel layer %s used group fallback; local reason: %s", this.layer_idx, local_error
-                        )
-                    return original(positions, hidden_states, residual, post, comb)
-                if local_error is not None or inputs is None:
-                    raise RuntimeError("coordinator accepted an unsupported local call")
+                if adapter._benchmark_active:
+                    if local_error is not None or inputs is None:
+                        raise (local_error or RuntimeError("benchmark layer preflight failed"))
+                else:
+                    accepted = adapter.coordinate(this, local_error)
+                    if type(accepted) is not bool:
+                        raise RuntimeError("coordinator returned no definite decision")
+                    if not accepted:
+                        stats["group_fallback"] += 1
+                        if stats["group_fallback"] == 1:
+                            logger.warning(
+                                "MegaKernel layer %s used group fallback; local reason: %s",
+                                this.layer_idx,
+                                local_error,
+                            )
+                        return original(positions, hidden_states, residual, post, comb)
+                    if local_error is not None or inputs is None:
+                        raise RuntimeError("coordinator accepted an unsupported local call")
 
             if adapter.benchmark is not None and not adapter._benchmark_active and not adapter._benchmark_done:
                 adapter._benchmark_active = True
@@ -1339,6 +1346,16 @@ class DecodeLayerAdapter:
                 and isinstance(adapter.backend, MegaKernelModelBackend)
             )
             if adapter._benchmark_active:
+                defer_status = bool(getattr(this, "_megakernel_benchmark_defer_status", False)) and isinstance(
+                    adapter.backend, MegaKernelModelBackend
+                )
+                bench_kwargs: dict[str, Any] = {
+                    "defer_commit": False,
+                    "capture_routes": None,
+                    "clone_outputs": False,
+                }
+                if defer_status:
+                    bench_kwargs["commit_without_sync"] = True
                 out = adapter.backend(
                     this,
                     positions,
@@ -1347,9 +1364,7 @@ class DecodeLayerAdapter:
                     step_post,
                     step_comb,
                     inputs,
-                    defer_commit=False,
-                    capture_routes=None,
-                    clone_outputs=True,
+                    **bench_kwargs,
                 )
             elif coord is not None:
                 backend_kwargs: dict[str, Any] = {
@@ -1640,6 +1655,7 @@ class MegaKernelModelBackend:
         capture_routes: bool | None = None,
         clone_outputs: bool = False,
         defer_final_contract: bool = False,
+        commit_without_sync: bool = False,
     ) -> tuple[Any, Any, Any, Any]:
         del positions
         import torch
@@ -1670,6 +1686,8 @@ class MegaKernelModelBackend:
                 "defer_commit": defer_commit,
                 "clone_outputs": clone_outputs,
             }
+            if commit_without_sync:
+                forward_kwargs["commit_without_sync"] = True
             actual_rows = getattr(decode, "actual_rows", 0) or decode.rows
             tokens_per_req = getattr(decode, "tokens_per_req", 1)
             if actual_rows != decode.rows or tokens_per_req > 1:
@@ -1680,6 +1698,8 @@ class MegaKernelModelBackend:
                 forward_kwargs["spec_rec_slots_i64"] = decode.spec_rec_slots_i64
             result = self.session.forward_layer(**forward_kwargs)
             if layer.layer_idx == layer.num_hidden_layers - 1 and not defer_final_contract:
+                if commit_without_sync:
+                    return _finish_final_layer(layer, result, hidden_states.device, sync_stream=False)
                 final_error: Exception | None = None
                 try:
                     result = _finish_final_layer(layer, result, hidden_states.device)
@@ -2016,26 +2036,31 @@ def extract_mla_step_metadata(
     }
 
 
-def default_mla_metadata_provider(layer: Any, positions: Any) -> dict[str, Any] | None:
-    """Default vLLM ForwardContext metadata provider for Eager/Piecewise MLA/MTP execution."""
+def default_mla_metadata_provider(layer: Any, positions: Any) -> dict[str, Any]:
+    """Default vLLM ForwardContext metadata provider for Eager/Piecewise MLA/MTP execution.
+
+    Propagates UnsupportedDecode with its concrete reason so MlaDecodeLayerAdapter logs
+    the exact fallback cause instead of collapsing it into a generic message.
+    """
     try:
         from vllm.forward_context import get_forward_context
 
         ctx = get_forward_context()
-        attn_metadata = getattr(ctx, "attn_metadata", None)
-        max_rows = int(positions.shape[0]) if hasattr(positions, "shape") else 0
-        actual_rows = max_rows
-        if isinstance(attn_metadata, dict):
-            attn = layer.self_attn
-            mla_inner = getattr(getattr(attn, "mla_attn", None), "mla_attn", None)
-            mla_prefix = _resolve_mla_metadata_key(attn, mla_inner)
-            mla_meta = attn_metadata.get(mla_prefix) if isinstance(mla_prefix, str) else None
-            num_actual = getattr(mla_meta, "num_actual_tokens", None)
-            if type(num_actual) is int and num_actual > 0:
-                actual_rows = num_actual
-        return extract_mla_step_metadata(layer, attn_metadata, positions, actual_rows=actual_rows, max_rows=max_rows)
-    except UnsupportedDecode:
-        return None
+    except Exception as exc:
+        raise UnsupportedDecode(f"vLLM ForwardContext unavailable: {exc}") from exc
+
+    attn_metadata = getattr(ctx, "attn_metadata", None)
+    max_rows = int(positions.shape[0]) if hasattr(positions, "shape") else 0
+    actual_rows = max_rows
+    if isinstance(attn_metadata, dict):
+        attn = layer.self_attn
+        mla_inner = getattr(getattr(attn, "mla_attn", None), "mla_attn", None)
+        mla_prefix = _resolve_mla_metadata_key(attn, mla_inner)
+        mla_meta = attn_metadata.get(mla_prefix) if isinstance(mla_prefix, str) else None
+        num_actual = getattr(mla_meta, "num_actual_tokens", None)
+        if type(num_actual) is int and num_actual > 0:
+            actual_rows = num_actual
+    return extract_mla_step_metadata(layer, attn_metadata, positions, actual_rows=actual_rows, max_rows=max_rows)
 
 
 class MegaKernelMlaBackend:
@@ -2274,6 +2299,12 @@ class MlaDecodeLayerAdapter:
                     )
             elif local_error is not None or binding is None or meta is None:
                 stats["group_fallback"] += 1
+                if stats["group_fallback"] == 1:
+                    logger.warning(
+                        "MegaKernel MLA layer %s used local fallback; reason: %s",
+                        this.layer_idx,
+                        local_error,
+                    )
                 return original(positions, hidden_states, residual, post, comb)
 
             if adapter.benchmark is not None and not adapter._benchmark_active and not adapter._benchmark_done:
@@ -2305,21 +2336,26 @@ class MlaDecodeLayerAdapter:
                 comb=comb,
                 reset_status=True,
             )
-            local_bad = int(bool(torch.any(binding.outputs[6] != 0).item()))
-            if adapter.control_group is not None and dist.is_initialized():
-                ctrl_dev = (
-                    torch.device(adapter.control_device) if adapter.control_device is not None else torch.device("cpu")
-                )
-                flag = torch.tensor([local_bad], dtype=torch.int32, device=ctrl_dev)
-                dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=adapter.control_group)
-                any_bad = bool(flag.item())
+            if adapter._benchmark_active and getattr(this, "_megakernel_benchmark_defer_status", False):
+                adapter.backend.session._pending_benchmark_status = binding.outputs[6]
             else:
-                any_bad = bool(local_bad)
-            if any_bad:
-                pool = getattr(adapter.backend.session, "pool", None)
-                if pool is not None and hasattr(pool, "_mark_sessions_failed"):
-                    pool._mark_sessions_failed()
-                raise MegaKernelCollectiveError(f"MLA status check failed on layer {this.layer_idx}; abort job")
+                local_bad = int(bool(torch.any(binding.outputs[6] != 0).item()))
+                if adapter.control_group is not None and dist.is_initialized():
+                    ctrl_dev = (
+                        torch.device(adapter.control_device)
+                        if adapter.control_device is not None
+                        else torch.device("cpu")
+                    )
+                    flag = torch.tensor([local_bad], dtype=torch.int32, device=ctrl_dev)
+                    dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=adapter.control_group)
+                    any_bad = bool(flag.item())
+                else:
+                    any_bad = bool(local_bad)
+                if any_bad:
+                    pool = getattr(adapter.backend.session, "pool", None)
+                    if pool is not None and hasattr(pool, "_mark_sessions_failed"):
+                        pool._mark_sessions_failed()
+                    raise MegaKernelCollectiveError(f"MLA status check failed on layer {this.layer_idx}; abort job")
             stats["hits"] += 1
             if not adapter._benchmark_active:
                 _advance_moe_layer_index(this)

@@ -32,6 +32,7 @@ collectives_spec = importlib.util.spec_from_file_location("live_collectives_cpu_
 actual_collectives = importlib.util.module_from_spec(collectives_spec)
 collectives_spec.loader.exec_module(actual_collectives)
 collectives.enable_diagnostic_route_capture = actual_collectives.enable_diagnostic_route_capture
+collectives.MegaKernelCollectiveError = actual_collectives.MegaKernelCollectiveError
 context = install("vllm.forward_context")
 context.get_forward_context = lambda: N()
 install("vllm.distributed")

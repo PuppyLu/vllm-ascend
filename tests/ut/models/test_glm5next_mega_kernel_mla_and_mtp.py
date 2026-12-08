@@ -994,3 +994,195 @@ def test_mla_graph_controller_spec_rejection_and_commit_ordering(tmp_path):
             enforce_eager=False,
         )
     sess.close()
+
+
+def test_default_mla_metadata_provider_propagates_specific_unsupported_reason(caplog):
+    """default_mla_metadata_provider must propagate the concrete UnsupportedDecode reason (not collapse to None)."""
+    import logging
+    import sys
+    from unittest.mock import patch
+
+    import pytest
+
+    layer = _make_fake_mla_layer(layer_idx=7, is_mtp=False)
+    layer.self_attn.prefix = "model.layers.7.self_attn"
+    # Simulate hybrid page-padded non-contiguous kv_cache (stride(0) > block_size * 512)
+    padded_kv = torch.zeros(4, 20, 512, dtype=torch.bfloat16)
+    layer.self_attn.mla_attn = types.SimpleNamespace(
+        mla_attn=types.SimpleNamespace(kv_cache=[padded_kv[:, :16, :]], layer_name="model.layers.7.self_attn")
+    )
+    layer.self_attn.indexer.k_cache = types.SimpleNamespace(
+        kv_cache=[torch.zeros(4, 16, 128, dtype=torch.bfloat16)], layer_name="model.layers.7.self_attn.indexer.k_cache"
+    )
+    layer.self_attn.indexer.tail_cache = types.SimpleNamespace(
+        kv_cache=[torch.zeros(4, 4, 256, dtype=torch.float32)], layer_name="model.layers.7.self_attn.indexer.tail_cache"
+    )
+
+    rows = 2
+    mla_meta = types.SimpleNamespace(
+        num_prefills=0,
+        num_spec_decodes=0,
+        max_query_len=1,
+        num_decodes=rows,
+        num_decode_tokens=rows,
+        num_actual_tokens=rows,
+        block_table=torch.zeros(rows, 4, dtype=torch.int32),
+        seq_lens=torch.full((rows,), 8, dtype=torch.int32),
+        slot_mapping=torch.arange(rows, dtype=torch.int64),
+    )
+    fc = types.SimpleNamespace(attn_metadata={layer.self_attn.prefix: mla_meta})
+    fake_fc_mod = types.ModuleType("vllm.forward_context")
+    fake_fc_mod.get_forward_context = lambda: fc
+
+    positions = torch.zeros(rows, dtype=torch.int32)
+    with patch.dict(sys.modules, {"vllm.forward_context": fake_fc_mod}):
+        with pytest.raises(_ADAPTER.UnsupportedDecode, match="contiguous kv_cache"):
+            _ADAPTER.default_mla_metadata_provider(layer, positions)
+
+        coord_reasons: list[Exception | None] = []
+
+        def fake_coord(_layer, err):
+            coord_reasons.append(err)
+            return False
+
+        backend = types.SimpleNamespace(session=types.SimpleNamespace())
+        mla_adapter = MlaDecodeLayerAdapter(
+            backend,
+            lambda _l: True,
+            metadata_provider=_ADAPTER.default_mla_metadata_provider,
+            coordinate=fake_coord,
+        )
+        mla_adapter.install(layer, use_custom_op=False)
+        with caplog.at_level(logging.WARNING, logger=_ADAPTER.logger.name):
+            layer.forward(
+                positions,
+                torch.zeros(rows, 4096, dtype=torch.bfloat16),
+                torch.zeros(rows, 4, 4096, dtype=torch.bfloat16),
+                torch.zeros(rows, 4, 1, dtype=torch.float32),
+                torch.zeros(rows, 4, 4, dtype=torch.float32),
+            )
+    assert len(coord_reasons) == 1
+    assert isinstance(coord_reasons[0], _ADAPTER.UnsupportedDecode)
+    assert "contiguous kv_cache" in str(coord_reasons[0])
+    assert any("contiguous kv_cache" in rec.message for rec in caplog.records)
+
+
+def test_layer_bench_assert_pair_includes_diagnostics_on_failure():
+    """_assert_pair must append exact element/cosine/norm diagnostics when assert_close fails."""
+    import sys
+    from unittest.mock import patch
+
+    import pytest
+
+    fake_fc = types.ModuleType("vllm.forward_context")
+    fake_fc.get_forward_context = lambda: types.SimpleNamespace()
+    with patch.dict(sys.modules, {"vllm.forward_context": fake_fc}):
+        import vllm_ascend.models.glm5next.mega_kernel_layer_bench as bench_mod
+
+    ref = torch.ones(2, 4, dtype=torch.bfloat16)
+    actual = ref.clone()
+    actual[1, 2] = ref[1, 2] + 0.25
+    with pytest.raises(AssertionError) as exc_info:
+        bench_mod._assert_pair((ref, None, None, None), (actual, None, None, None), rtol=0.03, atol=0.005)
+    msg = str(exc_info.value)
+    assert "mismatched=1/8" in msg
+    assert "worst_idx=(1, 2)" in msg
+    assert "cos=" in msg
+    assert "norm(ref)=" in msg
+    assert "abs_diff=" in msg
+
+
+def test_benchmark_deferred_status_and_pool_local_check():
+    """Benchmark mode skips in-window Gloo coordinate, passes clone_outputs=False, and checks status post-sync."""
+    from unittest.mock import patch
+
+    import pytest
+
+    pool = SharedStepBufferPool(torch.device("cpu"))
+    ok_status = torch.zeros(8, dtype=torch.int32)
+    bad_status = torch.tensor([0, 7, 0, 0, 0, 0, 0, 0], dtype=torch.int32)
+    fake_session = types.SimpleNamespace(_failed=False)
+    pool.register_session(fake_session)
+
+    def _entry(st):
+        return _SESSION._PendingCommit(
+            session=fake_session,
+            prov_conv=torch.zeros(1),
+            prov_rec=torch.zeros(1),
+            dst_conv=torch.zeros(1),
+            dst_rec=torch.zeros(1),
+            conv_slots=torch.zeros(1, dtype=torch.int64),
+            rec_slots=torch.zeros(1, dtype=torch.int64),
+            conv_writeback=None,
+            status_buffers=(st,),
+        )
+
+    pool.record_pending(_entry(ok_status))
+    pool.check_pending_statuses_local()
+    assert pool._pending == []
+    assert fake_session._failed is False
+
+    pool.record_pending(_entry(bad_status))
+    with pytest.raises(_ADAPTER.MegaKernelCollectiveError, match="status or execution check failed"):
+        pool.check_pending_statuses_local()
+    assert pool._pending == []
+    assert fake_session._failed is True
+
+    # Verify MlaDecodeLayerAdapter defers status check when _benchmark_active + _megakernel_benchmark_defer_status
+    layer = _make_fake_mla_layer(layer_idx=7, is_mtp=False)
+    st_out = torch.zeros(8, dtype=torch.int32)
+    fake_binding = types.SimpleNamespace(outputs=[None, None, None, None, None, None, st_out])
+
+    class _FakeMlaSess:
+        def __init__(self):
+            self._pending_benchmark_status = None
+
+        def ensure_geometry(self, *a, **kw):
+            return fake_binding
+
+        def stage_step_metadata(self, *a, **kw):
+            pass
+
+        def run_binding(self, *a, **kw):
+            rows = kw["hidden_states"].shape[0]
+            return (
+                torch.zeros(rows, 4096, dtype=torch.bfloat16),
+                torch.zeros(rows, 4, 4096, dtype=torch.bfloat16),
+                torch.zeros(rows, 4, 1, dtype=torch.float32),
+                torch.zeros(rows, 4, 4, dtype=torch.float32),
+            )
+
+    mla_sess = _FakeMlaSess()
+    coord_calls = [0]
+    mla_adapter = MlaDecodeLayerAdapter(
+        types.SimpleNamespace(session=mla_sess),
+        lambda _l: True,
+        metadata_provider=lambda _l, pos: {"active_rows": int(pos.shape[0])},
+        coordinate=lambda _l, _e: (coord_calls.__setitem__(0, coord_calls[0] + 1) or True),
+        control_group=object(),
+        control_device="cpu",
+    )
+    mla_adapter.install(layer, use_custom_op=False)
+    mla_adapter._benchmark_active = True
+    layer._megakernel_benchmark_defer_status = True
+    try:
+        with (
+            patch.object(torch.distributed, "is_initialized", return_value=True),
+            patch.object(
+                torch.distributed,
+                "all_reduce",
+                side_effect=AssertionError("must not call all_reduce inside timed window"),
+            ),
+        ):
+            layer._megakernel_benchmark_forward(
+                torch.zeros(2, dtype=torch.int32),
+                torch.zeros(2, 4096, dtype=torch.bfloat16),
+                torch.zeros(2, 4, 4096, dtype=torch.bfloat16),
+                torch.zeros(2, 4, 1, dtype=torch.float32),
+                torch.zeros(2, 4, 4, dtype=torch.float32),
+            )
+    finally:
+        mla_adapter._benchmark_active = False
+        layer._megakernel_benchmark_defer_status = False
+    assert coord_calls[0] == 0
+    assert mla_sess._pending_benchmark_status is st_out

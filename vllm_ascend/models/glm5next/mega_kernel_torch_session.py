@@ -1005,6 +1005,74 @@ class SharedStepBufferPool:
         for entry in writebacks:
             entry.conv_writeback.copy_(entry.dst_conv)
 
+    def _check_entries_status_bad(
+        self,
+        entries: list[_PendingCommit],
+        *,
+        status_slab_view: torch.Tensor | None = None,
+    ) -> int:
+        if not entries:
+            return 0
+        if status_slab_view is not None:
+            return int(bool(torch.any(status_slab_view != 0).item()))
+        auto_slab = None
+        if all(_entry_matches_status_slab(entry) for entry in entries):
+            auto_slab = _contiguous_status_slab_view(
+                [entry.status_slab_slice for entry in entries],
+                [entry.status_slab_owner for entry in entries],
+            )
+        if auto_slab is not None:
+            return int(bool(torch.any(auto_slab != 0).item()))
+        checks = []
+        for entry in entries:
+            for status_tensor in entry.status_buffers:
+                checks.append(torch.any(status_tensor != 0))
+        return int(bool(torch.any(torch.stack(checks)).item())) if checks else 0
+
+    def check_pending_statuses_local(self) -> None:
+        """Verify all pending entries' device status outputs locally (caller performs collective agreement)."""
+        if not self._pending:
+            return
+        entries = self._pending
+        self._pending = []
+        try:
+            if self._check_entries_status_bad(entries):
+                raise MegaKernelCollectiveError("MC2 step status or execution check failed locally; abort job")
+        except BaseException:
+            self._mark_sessions_failed()
+            raise
+
+    def verify_pending_statuses(self, control_device: Any, control_group: Any) -> None:
+        """Verify all pending entries' device status outputs across ranks without re-committing state."""
+        if not self._pending:
+            return
+        entries = self._pending
+        self._pending = []
+        ctrl_device = torch.device(control_device)
+        scratch = self.get_agree_scratch() if ctrl_device == self.control_device else None
+        try:
+            check_error: Exception | None = None
+            local_bad = 1
+            try:
+                local_bad = self._check_entries_status_bad(entries)
+            except Exception as exc:
+                check_error = exc
+                local_bad = 1
+            if control_group is not None and torch.distributed.is_initialized():
+                flag = scratch if scratch is not None else torch.empty(1, dtype=torch.int32, device=ctrl_device)
+                flag[0] = local_bad
+                torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MAX, group=control_group)
+                any_bad = bool(flag.item())
+            else:
+                any_bad = bool(local_bad)
+            if any_bad:
+                raise MegaKernelCollectiveError(
+                    "MC2 step status or execution check failed on at least one rank; abort job"
+                ) from check_error
+        except BaseException:
+            self._mark_sessions_failed()
+            raise
+
     def finalize_entries(
         self,
         entries: list[_PendingCommit],
@@ -1024,23 +1092,7 @@ class SharedStepBufferPool:
             local_bad = 1
             if local_error is None and entries:
                 try:
-                    if status_slab_view is not None:
-                        local_bad = int(bool(torch.any(status_slab_view != 0).item()))
-                    else:
-                        auto_slab = None
-                        if all(_entry_matches_status_slab(entry) for entry in entries):
-                            auto_slab = _contiguous_status_slab_view(
-                                [entry.status_slab_slice for entry in entries],
-                                [entry.status_slab_owner for entry in entries],
-                            )
-                        if auto_slab is not None:
-                            local_bad = int(bool(torch.any(auto_slab != 0).item()))
-                        else:
-                            checks = []
-                            for entry in entries:
-                                for status_tensor in entry.status_buffers:
-                                    checks.append(torch.any(status_tensor != 0))
-                            local_bad = int(bool(torch.any(torch.stack(checks)).item())) if checks else 0
+                    local_bad = self._check_entries_status_bad(entries, status_slab_view=status_slab_view)
                 except Exception as exc:
                     check_error = exc
                     local_bad = 1
@@ -1766,6 +1818,7 @@ class MegaKernelTorchSession:
         capture_routes: bool | None = None,
         defer_commit: bool | None = None,
         clone_outputs: bool = False,
+        commit_without_sync: bool = False,
         active_rows: int | None = None,
         tokens_per_req: int = 1,
         conv_offsets_i64: torch.Tensor | None = None,
@@ -1835,10 +1888,16 @@ class MegaKernelTorchSession:
                     status_slab_slice=binding.status_slab_slice,
                     status_slab_owner=binding.status_slab_owner,
                 )
-            if defer:
+            if commit_without_sync:
+                # Benchmark-only path: enqueue live state scatter on-stream (matching production
+                # per-layer device work) and record entry so the harness verifies status across
+                # all ranks right after stream synchronization outside the timed window.
+                self.pool._commit_entries([entry])
+                self.pool.record_pending(entry)
+            elif defer:
                 self.pool.record_pending(entry)
             else:
-                # Diagnostic / benchmark mode: isolate single layer status check & commit.
+                # Diagnostic / isolated mode: verify single layer status & commit immediately.
                 single_tx_pending = self.pool._pending
                 self.pool._pending = [entry]
                 try:

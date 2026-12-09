@@ -337,6 +337,53 @@ class SchedulerTests(unittest.TestCase):
         with self.assertRaises(module.EvidenceUnavailable):
             self.classify()
 
+    def test_skip_non_decode_predicate_preserves_eager_decode_and_local_error(self):
+        case = self
+
+        class Runner:
+            pcp_manager = None
+            vllm_config = case.runner.vllm_config
+
+            def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc, num_active_loras):
+                if getattr(scheduler_output, "fail_prepare", False):
+                    raise RuntimeError("prepare boom")
+                return case.batch
+
+            def execute_model(self, scheduler_output, dummy_run=False, is_profile=False):
+                self.prepare_inputs(scheduler_output, case.req, case.desc, 0)
+                return gate.is_pure_decode()
+
+        gate = module.V2SchedulerEvidence(Runner, capture_guard=lambda: True)
+        with self.assertRaises(TypeError):
+            gate.set_skip_non_decode_predicate("not-callable")  # type: ignore[arg-type]
+        votes = []
+        gate.set_step_agreement(lambda accepted, digest, rows, err: votes.append(accepted) or accepted)
+        gate.set_skip_non_decode_predicate(lambda desc: getattr(getattr(desc, "cg_mode", None), "name", None) != "FULL")
+        gate.install()
+        try:
+            runner = Runner()
+            # Prefill step (cg_mode=NONE, is_prefilling=True): skips Gloo agreement and stays non-decode.
+            self.req.is_prefilling_np[0] = True
+            self.assertFalse(runner.execute_model(self.sched))
+            self.assertEqual(votes, [])
+
+            # Eager pure-decode step (cg_mode=NONE, pure=True): MUST still run Gloo agreement.
+            self.req.is_prefilling_np[0] = False
+            self.assertTrue(runner.execute_model(self.sched))
+            self.assertEqual(votes, [True])
+
+            # Local prepare error fails fast without entering Gloo agreement.
+            bad_sched = NS(
+                num_scheduled_tokens=dict.fromkeys(self.ids, 1),
+                scheduled_spec_decode_tokens={},
+                fail_prepare=True,
+            )
+            with self.assertRaisesRegex(RuntimeError, "prepare boom"):
+                runner.execute_model(bad_sched)
+            self.assertEqual(votes, [True])
+        finally:
+            gate.uninstall()
+
 
 if __name__ == "__main__":
     unittest.main()

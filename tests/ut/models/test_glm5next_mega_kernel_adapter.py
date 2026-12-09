@@ -1685,6 +1685,128 @@ class GraphAndMtpAdapterTests(unittest.TestCase):
             module._advance_moe_layer_index(mla_layer7_v211)
             self.assertEqual(fc.moe_layer_index, 3)
 
+    def test_returning_custom_op_zero_copy_on_prefill_and_alias_safe(self):
+        module._ensure_custom_ops_registered()
+
+        def make_layer(idx: int, total: int, *, alias_input: bool = False):
+            layer = NS(
+                layer_idx=idx,
+                num_hidden_layers=total,
+                n=4,
+                mhc=True,
+                is_mtp_layer=False,
+                self_attn=NS(prefix=f"model.layers.{idx}.kda"),
+            )
+
+            def orig_forward(pos, h, r=None, p=None, c=None):
+                del pos, r, p, c
+                if alias_input:
+                    return (
+                        h,
+                        torch.zeros(h.shape[0], 4, h.shape[1], dtype=h.dtype),
+                        torch.zeros(h.shape[0], 4, 1, dtype=torch.float32),
+                        torch.zeros(h.shape[0], 4, 4, dtype=torch.float32),
+                    )
+                if idx == total - 1:
+                    return h + 3.0, None, None, None
+                return (
+                    h + 2.0,
+                    torch.full((h.shape[0], 4, h.shape[1]), float(idx + 1), dtype=h.dtype),
+                    torch.full((h.shape[0], 4, 1), 0.25, dtype=torch.float32),
+                    torch.full((h.shape[0], 4, 4), 0.5, dtype=torch.float32),
+                )
+
+            layer.forward = orig_forward
+            return layer
+
+        def dummy_backend(*a, **k):
+            raise AssertionError("nondecode prefill should execute original layer forward")
+
+        l0 = make_layer(0, 2)
+        l1 = make_layer(1, 2)
+        for lyr in (l0, l1):
+            module.DecodeLayerAdapter(
+                dummy_backend,
+                lambda _l, _e: True,
+                lambda: "eager",
+                lambda _l: False,
+            ).install(lyr, use_custom_op=True, needs_output_buffer=False)
+
+        class _TwoLayerModel(torch.nn.Module):
+            def forward(self, pos, h):
+                h, r, p, c = l0.forward(pos, h, None, None, None)
+                h, _, _, _ = l1.forward(pos, h, r, p, c)
+                return h
+
+        model = _TwoLayerModel()
+        torch._dynamo.reset()
+        compiled = torch.compile(model, fullgraph=True, backend="eager")
+
+        orig_copy = torch.Tensor.copy_
+        copy_calls = [0]
+
+        def _counting_copy(self_t, *args, **kwargs):
+            copy_calls[0] += 1
+            return orig_copy(self_t, *args, **kwargs)
+
+        with patch.object(torch.Tensor, "copy_", _counting_copy):
+            for seq_len in (3, 7):
+                pos = torch.zeros(seq_len, dtype=torch.int64)
+                inp = torch.ones(seq_len, 16, dtype=torch.bfloat16)
+                out = compiled(pos, inp)
+                torch.testing.assert_close(out, inp + 5.0)
+        # Zero D2D copy_() calls across both prefill layers on both dynamic sequence lengths.
+        self.assertEqual(copy_calls[0], 0)
+
+        # Piecewise needs_output_buffer=True keeps using _with_output path cleanly.
+        l_pw = make_layer(0, 2)
+        module.DecodeLayerAdapter(
+            dummy_backend,
+            lambda _l, _e: True,
+            lambda: "piecewise_graph",
+            lambda _l: False,
+        ).install(l_pw, use_custom_op=True, needs_output_buffer=True)
+        h_pw = torch.ones(2, 16, dtype=torch.bfloat16)
+        out_pw, out_r_pw, out_p_pw, out_c_pw = l_pw.forward(torch.zeros(2, dtype=torch.int64), h_pw)
+        torch.testing.assert_close(out_pw, h_pw + 2.0)
+        self.assertEqual(tuple(out_r_pw.shape), (2, 4, 16))
+        self.assertEqual(tuple(out_p_pw.shape), (2, 4, 1))
+        self.assertEqual(tuple(out_c_pw.shape), (2, 4, 4))
+
+        # Alias-returning fallback (e.g., identity mock or in-place residual) is cloned safely without RuntimeError.
+        l_alias = make_layer(0, 2, alias_input=True)
+        module.DecodeLayerAdapter(
+            dummy_backend,
+            lambda _l, _e: True,
+            lambda: "eager",
+            lambda _l: False,
+        ).install(l_alias, use_custom_op=True, needs_output_buffer=False)
+        h_alias = torch.ones(2, 16, dtype=torch.bfloat16)
+        out_alias, _, _, _ = l_alias.forward(torch.zeros(2, dtype=torch.int64), h_alias)
+        torch.testing.assert_close(out_alias, h_alias)
+        self.assertNotEqual(out_alias.untyped_storage().data_ptr(), h_alias.untyped_storage().data_ptr())
+
+        # Non-mHC / MTP returning op (glm5next_megakernel_nomhc_layer_forward) handles residual==hidden_states safely.
+        mtp_layer = NS(
+            layer_idx=45,
+            num_hidden_layers=45,
+            n=4,
+            mhc=False,
+            is_mtp_layer=True,
+            self_attn=NS(prefix="model.layers.45.self_attn"),
+        )
+        mtp_layer.forward = lambda pos, h, r=None, p=None, c=None: (h + 1.0, h, None, None)
+        module.MlaDecodeLayerAdapter(
+            NS(session=None),
+            decode_evidence=lambda _l: False,
+        ).install(mtp_layer, use_custom_op=True, needs_output_buffer=False)
+        h_mtp = torch.ones(2, 16, dtype=torch.bfloat16)
+        out_h_mtp, out_r_mtp, out_p_mtp, out_c_mtp = mtp_layer.forward(torch.zeros(2, dtype=torch.int64), h_mtp)
+        torch.testing.assert_close(out_h_mtp, h_mtp + 1.0)
+        torch.testing.assert_close(out_r_mtp, h_mtp)
+        self.assertIsNone(out_p_mtp)
+        self.assertIsNone(out_c_mtp)
+
 
 if __name__ == "__main__":
     unittest.main()

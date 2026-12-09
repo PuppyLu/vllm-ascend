@@ -213,6 +213,12 @@ class MegaKernelGraphController:
             return False
         return not (self.status_check_interval > 0 and (plan.replay_count + 1) % self.status_check_interval == 0)
 
+    def can_skip_non_decode_step_agreement(self, desc: Any) -> bool:
+        """Return True when a non-FULL step (prefill/mixed chunk) may skip per-step Gloo agreement."""
+        if not self.fast_full_graph_replay or desc is None:
+            return False
+        return _cg_mode_name(getattr(desc, "cg_mode", None)) != "FULL"
+
     def _resolve_capture_stream(self, manager: Any, desc: Any) -> Any:
         stream_fn = getattr(manager, "_capture_stream", None)
         if callable(stream_fn):

@@ -304,12 +304,19 @@ def bootstrap(runner: Any, config_path: str):
             raise ValueError("repeatable MC2 requires explicitly disabling weight refit and group replacement")
         enforce_eager = getattr(runner.vllm_config.model_config, "enforce_eager", None)
         compilation_cfg = getattr(runner.vllm_config, "compilation_config", None)
-        cg_mode_name = getattr(getattr(compilation_cfg, "cudagraph_mode", None), "name", "NONE")
+        cg_mode_obj = getattr(compilation_cfg, "cudagraph_mode", None)
+        cg_mode_name = getattr(cg_mode_obj, "name", "NONE")
         if cg_mode_name not in ("NONE", "PIECEWISE", "FULL", "FULL_DECODE_ONLY", "FULL_AND_PIECEWISE"):
             raise ValueError(f"unsupported cudagraph_mode for experimental Decode layer kernel: {cg_mode_name}")
         if enforce_eager is True and cg_mode_name != "NONE":
             raise ValueError("inconsistent enforce_eager=True and cudagraph_mode configuration")
         use_custom_op = (cg_mode_name != "NONE") or (enforce_eager is False)
+        has_piecewise_fn = getattr(cg_mode_obj, "has_piecewise_cudagraphs", None)
+        needs_output_buffer = (
+            bool(has_piecewise_fn())
+            if callable(has_piecewise_fn)
+            else cg_mode_name in ("PIECEWISE", "FULL_AND_PIECEWISE")
+        )
         use_full_graph = (enforce_eager is False) and cg_mode_name in (
             "FULL",
             "FULL_DECODE_ONLY",
@@ -914,11 +921,22 @@ def bootstrap(runner: Any, config_path: str):
         controller.install()
         if skip_steady_state_step_agreement:
             _gate.set_steady_state_predicate(controller.is_verified_fast_replay)
+            _gate.set_skip_non_decode_predicate(controller.can_skip_non_decode_step_agreement)
 
     for layer, adapter in adapters:
-        adapter.install(layer, use_custom_op=use_custom_op, graph_controller=controller)
+        adapter.install(
+            layer,
+            use_custom_op=use_custom_op,
+            needs_output_buffer=needs_output_buffer,
+            graph_controller=controller,
+        )
     for layer, adapter in mla_adapters:
-        adapter.install(layer, use_custom_op=use_custom_op, graph_controller=controller)
+        adapter.install(
+            layer,
+            use_custom_op=use_custom_op,
+            needs_output_buffer=needs_output_buffer,
+            graph_controller=controller,
+        )
     runner._megakernel_graph_controller = controller
     runner._megakernel_sessions = sessions
     torch.npu.synchronize(device)

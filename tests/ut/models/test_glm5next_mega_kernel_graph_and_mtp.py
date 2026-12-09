@@ -2912,3 +2912,180 @@ def test_strided_hybrid_direct_live_ssm_skips_triton_and_prov_pools() -> None:
             h.controller.close()
             for sess in h.sessions:
                 sess.close()
+
+
+def test_kda_mla_boundary_exit_zero_copy_and_prefill_skips_gloo() -> None:
+    """Verify FULL_DECODE_ONLY returning custom op skips hidden/residual exit copies and prefill skips Gloo."""
+    import numpy as np
+
+    adapter_mod = MODS["mega_kernel_adapter"]
+    graph_mod = MODS["mega_kernel_graph"]
+    sched_mod = MODS["mega_kernel_scheduler"]
+
+    h = _build_controller_harness(mods=MODS, world=1, control_group=None, allow_prepared_capture=True)
+    # Harness has KDA layers 0 and 2 separated by native MLA layer 1, so layer 0 is a KDA->MLA exit boundary.
+    l0 = h.layer0
+    for idx, (lyr, backend) in enumerate(h.entries):
+        for ad_attr in ("_megakernel_original_forward", "_megakernel_layer_key", "_megakernel_stats"):
+            if hasattr(lyr, ad_attr):
+                delattr(lyr, ad_attr)
+        lyr.forward = lambda pos, x, r=None, p=None, c=None, _i=idx: (
+            x + 10.0,
+            torch.full((x.shape[0], 4, x.shape[1]), 1.0, dtype=x.dtype),
+            torch.full((x.shape[0], 4, 1), 0.25, dtype=torch.float32),
+            torch.full((x.shape[0], 4, 4), 0.5, dtype=torch.float32),
+        )
+        adapter_mod.DecodeLayerAdapter(
+            backend,
+            lambda _l, _e: True,
+            h.gate.execution_mode,
+            h.gate.is_pure_decode,
+            coordinator=h.coord,
+        ).install(lyr, use_custom_op=True, needs_output_buffer=False, graph_controller=h.controller)
+
+    h.controller.direct_live_ssm = True
+    h.controller.fast_full_graph_replay = True
+    h.controller.status_check_interval = 0
+    desc_4 = _FakeGraphDesc(_FakeCUDAGraphMode.FULL, num_reqs=4, uniform_token_count=1, num_tokens=4)
+    desc_none = _FakeGraphDesc(_FakeCUDAGraphMode.NONE, num_reqs=2, uniform_token_count=None, num_tokens=513)
+
+    # 1. Verify controller.can_skip_non_decode_step_agreement skips Gloo on prefill/mixed BEFORE any FULL replay.
+    class _StepRunner:
+        pcp_manager = None
+
+        def __init__(self, vllm_config: Any):
+            self.vllm_config = vllm_config
+            self._next_req_state = None
+            self._next_desc = None
+            self._next_batch = None
+
+        def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc, num_active_loras=0):
+            del scheduler_output, batch_req_state, batch_desc, num_active_loras
+            return self._next_batch
+
+        def execute_model(self, scheduler_output, dummy_run=False, is_profile=False):
+            del dummy_run, is_profile
+            self.prepare_inputs(scheduler_output, self._next_req_state, self._next_desc, 0)
+            return real_gate.is_pure_decode()
+
+    vllm_cfg = NS(
+        model_config=NS(enforce_eager=False),
+        compilation_config=NS(cudagraph_mode=_FakeCUDAGraphMode.FULL_DECODE_ONLY),
+        speculative_config=None,
+        cache_config=NS(use_replayssm=False),
+    )
+    step_runner = _StepRunner(vllm_cfg)
+    real_gate = sched_mod.V2SchedulerEvidence(_StepRunner, capture_guard=lambda: True)
+    real_gate.install()
+    agree_calls: list[bool] = []
+    real_gate.set_max_rows_per_source(64)
+    real_gate.set_step_agreement(
+        lambda accepted, digest, rows, err=None: agree_calls.append(bool(accepted)) or accepted
+    )
+    real_gate.set_steady_state_predicate(h.controller.is_verified_fast_replay)
+    real_gate.set_skip_non_decode_predicate(h.controller.can_skip_non_decode_step_agreement)
+
+    stubs = _runtime_stubs(mods=MODS)
+    with (
+        patch.dict(sys.modules, stubs),
+        patch.object(torch, "npu", h.npu_env, create=True),
+        patch.object(torch.distributed, "all_reduce", side_effect=lambda *a, **k: None),
+    ):
+        try:
+            # Prefill step before any FULL graph replay -> ZERO Gloo agreement calls.
+            step_runner._next_req_state = NS(
+                req_ids=["p0", "p1"],
+                num_scheduled_tokens=np.array([512, 512], dtype=np.int32),
+                is_prefilling_np=np.array([True, True], dtype=np.bool_),
+                prefill_len_np=np.array([512, 512], dtype=np.int32),
+                num_computed_prefill_tokens_np=np.array([0, 0], dtype=np.int32),
+            )
+            step_runner._next_desc = desc_none
+            step_runner._next_batch = NS(
+                is_dummy=False,
+                req_ids=["p0", "p1"],
+                num_reqs=2,
+                num_tokens=1024,
+                num_draft_tokens=0,
+                num_tokens_after_padding=1024,
+                num_computed_tokens_np=np.array([0, 0], dtype=np.int32),
+            )
+            sched_prefill = NS(
+                num_scheduled_tokens={"p0": 512, "p1": 512},
+                scheduled_spec_decode_tokens={"p0": [], "p1": []},
+            )
+            assert step_runner.execute_model(sched_prefill) is False
+            assert agree_calls == []
+
+            # Mixed chunked-prefill step (non-uniform counts) -> ZERO Gloo agreement calls.
+            step_runner._next_req_state = NS(
+                req_ids=["p0", "d1"],
+                num_scheduled_tokens=np.array([512, 1], dtype=np.int32),
+                is_prefilling_np=np.array([True, False], dtype=np.bool_),
+                prefill_len_np=np.array([512, 512], dtype=np.int32),
+                num_computed_prefill_tokens_np=np.array([0, 512], dtype=np.int32),
+            )
+            step_runner._next_batch = NS(
+                is_dummy=False,
+                req_ids=["p0", "d1"],
+                num_reqs=2,
+                num_tokens=513,
+                num_draft_tokens=0,
+                num_tokens_after_padding=513,
+                num_computed_tokens_np=np.array([0, 512], dtype=np.int32),
+            )
+            sched_mixed = NS(
+                num_scheduled_tokens={"p0": 512, "d1": 1},
+                scheduled_spec_decode_tokens={"p0": [], "d1": []},
+            )
+            assert step_runner.execute_model(sched_mixed) is False
+            assert agree_calls == []
+
+            # Eager pure-decode step (cg_mode=NONE, pure=True) -> MUST still agree via Gloo.
+            step_runner._next_req_state = NS(
+                req_ids=["d0", "d1"],
+                num_scheduled_tokens=np.array([1, 1], dtype=np.int32),
+                is_prefilling_np=np.array([False, False], dtype=np.bool_),
+                prefill_len_np=np.array([512, 512], dtype=np.int32),
+                num_computed_prefill_tokens_np=np.array([512, 512], dtype=np.int32),
+            )
+            step_runner._next_batch = NS(
+                is_dummy=False,
+                req_ids=["d0", "d1"],
+                num_reqs=2,
+                num_tokens=2,
+                num_draft_tokens=0,
+                num_tokens_after_padding=2,
+                num_computed_tokens_np=np.array([512, 512], dtype=np.int32),
+            )
+            sched_eager = NS(
+                num_scheduled_tokens={"d0": 1, "d1": 1},
+                scheduled_spec_decode_tokens={"d0": [], "d1": []},
+            )
+            assert step_runner.execute_model(sched_eager) is True
+            assert agree_calls == [True]
+
+            # 2. Verify KDA->MLA boundary exit returns bank[37]/[15] zero-copy and contiguous compact_post/comb.
+            stream = h.npu_env.current_stream(torch.device("cpu"))
+            plan = h.controller.prepare_capture_plan(desc_4, stream)
+            assert plan is not None
+            assert 0 not in plan.direct_next_layers
+            b0 = plan.layer_bindings[0]
+            tok = h.controller._active_capture_plan.set(plan)
+            try:
+                out_h, out_r, out_p, out_c = l0.forward(
+                    torch.zeros(4, dtype=torch.int64),
+                    torch.ones(4, 4096, dtype=torch.bfloat16),
+                )
+            finally:
+                h.controller._active_capture_plan.reset(tok)
+            assert out_h.data_ptr() == b0.bank.non_status[37].data_ptr()
+            assert out_r.data_ptr() == b0.bank.non_status[15].data_ptr()
+            assert out_p.data_ptr() == b0.bank.compact_post.data_ptr() and out_p.is_contiguous()
+            assert out_c.data_ptr() == b0.bank.compact_comb.data_ptr() and out_c.is_contiguous()
+            assert isinstance(graph_mod.MegaKernelGraphController, type)
+        finally:
+            real_gate.uninstall()
+            h.controller.close()
+            for sess in h.sessions:
+                sess.close()

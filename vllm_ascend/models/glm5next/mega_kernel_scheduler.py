@@ -306,6 +306,7 @@ class V2SchedulerEvidence:
         self._step_agreement_arity = 0
         self._step_agreement_third_is_error = False
         self._steady_state_predicate: Callable[[Any], bool] | None = None
+        self._skip_non_decode_predicate: Callable[[Any], bool] | None = None
         self._max_rows_per_source: int | None = None
         self._execute_lock = threading.Lock()
 
@@ -313,6 +314,11 @@ class V2SchedulerEvidence:
         if predicate is not None and not callable(predicate):
             raise TypeError("steady_state_predicate must be callable or None")
         self._steady_state_predicate = predicate
+
+    def set_skip_non_decode_predicate(self, predicate: Callable[[Any], bool] | None) -> None:
+        if predicate is not None and not callable(predicate):
+            raise TypeError("skip_non_decode_predicate must be callable or None")
+        self._skip_non_decode_predicate = predicate
 
     def set_max_rows_per_source(self, max_rows: int | None) -> None:
         if max_rows is not None and (type(max_rows) is not int or max_rows < 1):
@@ -527,6 +533,17 @@ class V2SchedulerEvidence:
                 local_error = exc
                 frame.reason = "step_preparation_failed"
             skip_agreement_candidate = False
+            skip_non_decode_candidate = False
+            if frame.batch_desc is not None:
+                try:
+                    if gate._steady_state_predicate is not None:
+                        skip_agreement_candidate = bool(gate._steady_state_predicate(frame.batch_desc))
+                    if gate._skip_non_decode_predicate is not None:
+                        skip_non_decode_candidate = bool(gate._skip_non_decode_predicate(frame.batch_desc))
+                except Exception as exc:
+                    if local_error is None:
+                        local_error = exc
+                        frame.reason = "step_preparation_failed"
             if local_error is None:
                 try:
                     assert bound is not None
@@ -534,8 +551,6 @@ class V2SchedulerEvidence:
                         frame.reason = "scheduler object changed"
                     else:
                         req_state = bound.arguments["batch_req_state"]
-                        if gate._steady_state_predicate is not None:
-                            skip_agreement_candidate = bool(gate._steady_state_predicate(frame.batch_desc))
                         classified = _classify_step(
                             runner,
                             frame.scheduler_output,
@@ -564,14 +579,16 @@ class V2SchedulerEvidence:
                 except Exception as exc:
                     local_error = exc
                     frame.reason = "step_preparation_failed"
-            skip_step_agreement = (
-                skip_agreement_candidate
-                and local_error is None
-                and frame.pure
-                and frame.execution_mode == "full_graph"
-                and (gate._max_rows_per_source is None or 1 <= frame.rows <= gate._max_rows_per_source)
+            skip_step_agreement = local_error is None and (
+                (
+                    skip_agreement_candidate
+                    and frame.pure
+                    and frame.execution_mode == "full_graph"
+                    and (gate._max_rows_per_source is None or 1 <= frame.rows <= gate._max_rows_per_source)
+                )
+                or (skip_non_decode_candidate and not frame.pure)
             )
-            if skip_agreement_candidate and local_error is not None:
+            if (skip_agreement_candidate or skip_non_decode_candidate) and local_error is not None:
                 raise local_error
             if gate._step_agreement is not None and not skip_step_agreement:
                 # All ranks must execute the same ordinary model step here.

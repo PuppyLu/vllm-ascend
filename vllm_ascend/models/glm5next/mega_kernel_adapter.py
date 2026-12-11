@@ -2153,11 +2153,15 @@ def extract_mla_step_metadata(
         raise UnsupportedDecode("MLA MegaKernel does not support speculative multi-token decode")
     if getattr(mla_meta, "max_query_len", 1) not in (1, None):
         raise UnsupportedDecode("MLA MegaKernel requires single-token decode (max_query_len == 1)")
+    # Note: AscendSFAMetadataBuilder unconditionally aliases `pcp_slot_mapping` to
+    # `common_attn_metadata.slot_mapping` even when PCP/DCP is disabled (`pcp_size=1`,
+    # `dcp_size=1`, `uses_pcp_sharded_layout=False`), so do not treat non-None
+    # `pcp_slot_mapping` as an active PCP/DCP signal.
     if (
         getattr(mla_meta, "pcp_context", None) is not None
         or getattr(mla_meta, "dcp_context", None) is not None
         or getattr(mla_meta, "uses_pcp_sharded_layout", False)
-        or getattr(mla_meta, "pcp_slot_mapping", None) is not None
+        or getattr(mla_meta, "pcp_has_global_prefill", False)
         or getattr(mla_meta, "pcp_hidden_restore_indices", None) is not None
     ):
         raise UnsupportedDecode("MLA MegaKernel does not support PCP/DCP")

@@ -1186,3 +1186,67 @@ def test_benchmark_deferred_status_and_pool_local_check():
         layer._megakernel_benchmark_defer_status = False
     assert coord_calls[0] == 0
     assert mla_sess._pending_benchmark_status is st_out
+
+
+def test_extract_mla_step_metadata_allows_unconditional_sfa_pcp_slot_mapping():
+    import pytest
+
+    layer = _make_fake_mla_layer(layer_idx=7, is_mtp=False)
+    layer.self_attn.pcp_size = 1
+    layer.self_attn.dcp_size = 1
+    layer.self_attn.mla_attn.mla_attn.prefix = "model.layers.7.self_attn.mla_attn"
+    layer.self_attn.indexer.k_cache.prefix = "model.layers.7.self_attn.indexer.k_cache"
+    layer.self_attn.indexer.tail_cache.prefix = "model.layers.7.self_attn.indexer.tail_cache"
+
+    slot_mapping = torch.tensor([0, 1], dtype=torch.int32)
+    block_table = torch.zeros((2, 4), dtype=torch.int32)
+    seq_lens = torch.tensor([16, 24], dtype=torch.int32)
+    positions = torch.tensor([15, 23], dtype=torch.int32)
+    mla_meta = types.SimpleNamespace(
+        num_prefills=0,
+        num_spec_decodes=0,
+        max_query_len=1,
+        num_decodes=2,
+        pcp_context=None,
+        dcp_context=None,
+        uses_pcp_sharded_layout=False,
+        pcp_has_global_prefill=False,
+        pcp_slot_mapping=slot_mapping,
+        pcp_hidden_restore_indices=None,
+        skip_topk=False,
+        index_share_for_mtp_iteration=False,
+        block_table=block_table,
+        seq_lens=seq_lens,
+        slot_mapping=slot_mapping,
+    )
+    idx_meta = types.SimpleNamespace(
+        indexer_row_shard=None,
+        write_metadata=None,
+        skip_topk=False,
+        index_share_for_mtp_iteration=False,
+        block_table=block_table,
+        slot_mapping=slot_mapping,
+    )
+    tail_meta = types.SimpleNamespace(
+        block_table=block_table,
+        slot_mapping=slot_mapping,
+        block_size=4,
+    )
+    attn_metadata = {
+        layer.self_attn.mla_attn.mla_attn.prefix: mla_meta,
+        layer.self_attn.indexer.k_cache.prefix: idx_meta,
+        layer.self_attn.indexer.tail_cache.prefix: tail_meta,
+    }
+
+    extracted = _ADAPTER.extract_mla_step_metadata(layer, attn_metadata, positions, actual_rows=2)
+    assert extracted["active_rows"] == 2
+    assert extracted["slot_mapping"].data_ptr() == slot_mapping.data_ptr()
+
+    mla_meta.uses_pcp_sharded_layout = True
+    with pytest.raises(_ADAPTER.UnsupportedDecode, match="PCP/DCP"):
+        _ADAPTER.extract_mla_step_metadata(layer, attn_metadata, positions, actual_rows=2)
+
+    mla_meta.uses_pcp_sharded_layout = False
+    mla_meta.pcp_has_global_prefill = True
+    with pytest.raises(_ADAPTER.UnsupportedDecode, match="PCP/DCP"):
+        _ADAPTER.extract_mla_step_metadata(layer, attn_metadata, positions, actual_rows=2)

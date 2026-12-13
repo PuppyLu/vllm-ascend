@@ -2178,10 +2178,26 @@ def extract_mla_step_metadata(
         raise UnsupportedDecode("MLA MegaKernel does not support PCP/DCP")
     if getattr(mla_meta, "skip_topk", False) or getattr(mla_meta, "index_share_for_mtp_iteration", False):
         raise UnsupportedDecode("MLA MegaKernel does not support skip_topk or MTP index sharing")
-    for count_field in ("num_decodes", "num_decode_tokens", "num_actual_tokens"):
-        val = getattr(mla_meta, count_field, None)
-        if val is not None and int(val) != int(actual_rows):
-            raise UnsupportedDecode(f"MLA {count_field}={val} disagrees with single-token actual_rows={actual_rows}")
+    num_actual = getattr(mla_meta, "num_actual_tokens", None)
+    if num_actual is not None and int(num_actual) != int(actual_rows):
+        raise UnsupportedDecode(
+            f"MLA num_actual_tokens={num_actual} disagrees with single-token actual_rows={actual_rows}"
+        )
+    allowed_decode_counts = {int(actual_rows)}
+    if max_rows is not None and int(max_rows) >= int(actual_rows):
+        allowed_decode_counts.add(int(max_rows))
+    num_decodes = getattr(mla_meta, "num_decodes", None)
+    num_decode_tokens = getattr(mla_meta, "num_decode_tokens", None)
+    if num_decodes is not None and int(num_decodes) not in allowed_decode_counts:
+        raise UnsupportedDecode(
+            f"MLA num_decodes={num_decodes} disagrees with actual_rows={actual_rows} / max_rows={max_rows}"
+        )
+    if num_decode_tokens is not None and int(num_decode_tokens) not in allowed_decode_counts:
+        raise UnsupportedDecode(
+            f"MLA num_decode_tokens={num_decode_tokens} disagrees with actual_rows={actual_rows} / max_rows={max_rows}"
+        )
+    if num_decodes is not None and num_decode_tokens is not None and int(num_decodes) != int(num_decode_tokens):
+        raise UnsupportedDecode(f"MLA num_decodes={num_decodes} disagrees with num_decode_tokens={num_decode_tokens}")
     decode_meta = getattr(mla_meta, "decode", None) or mla_meta
     block_table = getattr(decode_meta, "block_table", None)
     if block_table is None:
@@ -2240,19 +2256,39 @@ def extract_mla_step_metadata(
         raise UnsupportedDecode("MLA MegaKernel requires positions tensor")
     if actual_rows < 1 or (max_rows is not None and actual_rows > max_rows):
         raise UnsupportedDecode("MLA active_rows out of range")
-    if (
-        int(block_table.shape[0]) < actual_rows
-        or int(seq_lens.shape[0]) < actual_rows
-        or int(slot_mapping.shape[0]) < actual_rows
-        or int(eff_pos.shape[0]) < actual_rows
-        or int(idx_bt.shape[0]) < actual_rows
-        or int(idx_slots.shape[0]) < actual_rows
-        or int(tail_bt.shape[0]) < actual_rows
-        or int(tail_slots.shape[0]) < actual_rows
+    for vec_name, vec in (
+        ("seq_lens", seq_lens),
+        ("slot_mapping", slot_mapping),
+        ("positions", eff_pos),
+        ("idx_slot_mapping", idx_slots),
+        ("idx_tail_slot_mapping", tail_slots),
     ):
-        raise UnsupportedDecode("MLA runtime metadata rows smaller than actual_rows")
+        if vec.ndim != 1:
+            raise UnsupportedDecode(f"MLA {vec_name} must be 1D, got ndim={vec.ndim} shape={tuple(vec.shape)}")
+        if int(vec.shape[0]) < actual_rows:
+            raise UnsupportedDecode(f"MLA {vec_name} rows ({vec.shape[0]}) smaller than actual_rows ({actual_rows})")
+    for tbl_name, tbl in (
+        ("block_table", block_table),
+        ("idx_block_table", idx_bt),
+        ("idx_tail_block_table", tail_bt),
+    ):
+        if tbl.ndim != 2 or int(tbl.shape[1]) < 1:
+            raise UnsupportedDecode(
+                f"MLA {tbl_name} must be 2D with width >= 1, got ndim={tbl.ndim} shape={tuple(tbl.shape)}"
+            )
+        if int(tbl.shape[0]) < actual_rows:
+            raise UnsupportedDecode(f"MLA {tbl_name} rows ({tbl.shape[0]}) smaller than actual_rows ({actual_rows})")
 
-    tail_ring_cap = int(getattr(tail_meta, "block_size", int(idx_tail_cache.shape[1])))
+    raw_tail_cap = getattr(tail_meta, "block_size", int(idx_tail_cache.shape[1]))
+    if isinstance(raw_tail_cap, bool) or not isinstance(raw_tail_cap, int):
+        raise UnsupportedDecode(f"MLA tail_ring_cap must be an integer, got {raw_tail_cap!r}")
+    tail_ring_cap = int(raw_tail_cap)
+    if tail_ring_cap < 1 or tail_ring_cap > 0x7FFFFFFF:
+        raise UnsupportedDecode(f"MLA tail_ring_cap={tail_ring_cap} out of positive int32 range")
+    if tail_ring_cap > int(idx_tail_cache.shape[1]):
+        raise UnsupportedDecode(
+            f"MLA tail_ring_cap={tail_ring_cap} exceeds live idx_tail_cache ring slots ({idx_tail_cache.shape[1]})"
+        )
     return {
         "active_rows": int(actual_rows),
         "kv_cache": kv_cache,
@@ -2398,6 +2434,8 @@ class MlaDecodeLayerAdapter:
         coordinator: StepDecodeCoordinator | None = None,
         control_group: Any = None,
         control_device: Any = None,
+        max_rows_per_source: int | None = None,
+        max_total_rows: int | None = None,
     ) -> None:
         self.backend = backend
         self.decode_evidence = decode_evidence
@@ -2407,6 +2445,8 @@ class MlaDecodeLayerAdapter:
         self.coordinator = coordinator
         self.control_group = control_group
         self.control_device = control_device
+        self.max_rows_per_source = int(max_rows_per_source) if max_rows_per_source is not None else None
+        self.max_total_rows = int(max_total_rows) if max_total_rows is not None else None
         self._benchmark_active = False
         self._benchmark_done = False
 
@@ -2478,15 +2518,83 @@ class MlaDecodeLayerAdapter:
 
             local_error: Exception | None = None
             meta: dict[str, Any] | None = None
+            kv_cache = idx_k_cache = idx_tail_cache = None
+            rows = 0
+            agreed_rows = 0
+            sess_cfg = getattr(getattr(adapter.backend, "session", None), "config", None)
+            ep_world = int(getattr(sess_cfg, "ep_world", 1) or 1)
+            enable_mhc = bool(getattr(sess_cfg, "enable_mhc", not getattr(this, "is_mtp_layer", False)))
             try:
                 meta = adapter.metadata_provider(this, positions) if adapter.metadata_provider is not None else None
                 if meta is None:
                     raise UnsupportedDecode("MLA runtime step metadata unavailable")
+                kv_cache, idx_k_cache, idx_tail_cache = _extract_mla_kv_caches(this)
+                if not isinstance(hidden_states, torch.Tensor) or hidden_states.ndim != 2:
+                    raise UnsupportedDecode("MLA hidden_states must be a 2D BF16 tensor [rows, 4096]")
+                rows = int(hidden_states.shape[0])
+                if int(hidden_states.shape[1]) != 4096 or hidden_states.dtype != torch.bfloat16:
+                    raise UnsupportedDecode(
+                        f"MLA hidden_states must be BF16 [rows, 4096], got {hidden_states.dtype} "
+                        f"{tuple(hidden_states.shape)}"
+                    )
+                if enable_mhc:
+                    if (
+                        not isinstance(residual, torch.Tensor)
+                        or tuple(residual.shape) != (rows, 4, 4096)
+                        or residual.dtype != torch.bfloat16
+                        or residual.device != hidden_states.device
+                    ):
+                        raise UnsupportedDecode("MLA mHC residual must be BF16 [rows, 4, 4096] on hidden_states device")
+                    if (
+                        not isinstance(post, torch.Tensor)
+                        or post.dtype != torch.float32
+                        or post.device != hidden_states.device
+                        or tuple(post.shape) not in ((rows, 4, 1), (rows, 4))
+                    ):
+                        raise UnsupportedDecode("MLA mHC post must be FP32 [rows, 4, 1] or [rows, 4]")
+                    try:
+                        _ = post.view(rows, 4, 1)
+                    except RuntimeError as view_exc:
+                        raise UnsupportedDecode(f"MLA mHC post is not viewable as ({rows}, 4, 1)") from view_exc
+                    if (
+                        not isinstance(comb, torch.Tensor)
+                        or comb.dtype != torch.float32
+                        or comb.device != hidden_states.device
+                        or tuple(comb.shape) not in ((rows, 4, 4), (rows, 16))
+                    ):
+                        raise UnsupportedDecode("MLA mHC comb must be FP32 [rows, 4, 4] or [rows, 16]")
+                    try:
+                        _ = comb.view(rows, 4, 4)
+                    except RuntimeError as view_exc:
+                        raise UnsupportedDecode(f"MLA mHC comb is not viewable as ({rows}, 4, 4)") from view_exc
+                elif residual is not None:
+                    if (
+                        not isinstance(residual, torch.Tensor)
+                        or tuple(residual.shape) != (rows, 4096)
+                        or residual.dtype != torch.bfloat16
+                        or residual.device != hidden_states.device
+                    ):
+                        raise UnsupportedDecode("MLA MTP residual must be BF16 [rows, 4096] on hidden_states device")
             except Exception as exc:
                 local_error = exc
 
-            kv_cache, idx_k_cache, idx_tail_cache = _extract_mla_kv_caches(this)
-            rows = int(hidden_states.shape[0])
+            if local_error is None:
+                if rows < 1 or rows >= 2**31:
+                    local_error = UnsupportedDecode(f"MLA rows={rows} is outside positive int32 range")
+                elif adapter.max_rows_per_source is not None and rows > adapter.max_rows_per_source:
+                    local_error = UnsupportedDecode(
+                        f"MLA rows={rows} exceeds reviewed max_rows_per_source={adapter.max_rows_per_source}"
+                    )
+                elif adapter.max_total_rows is not None and rows * ep_world > adapter.max_total_rows:
+                    local_error = UnsupportedDecode(
+                        f"MLA rows*ep_world={rows * ep_world} exceeds reviewed max_total_rows={adapter.max_total_rows}"
+                    )
+                elif coord is not None and not adapter._benchmark_active:
+                    agreed_rows = int(coord.gate.current_step_rows())
+                    if agreed_rows > 0 and rows != agreed_rows:
+                        local_error = UnsupportedDecode(
+                            f"MLA rows={rows} disagrees with agreed step rows={agreed_rows}"
+                        )
             binding = None
             if local_error is None:
                 assert meta is not None
@@ -2506,6 +2614,11 @@ class MlaDecodeLayerAdapter:
                         max_idx_blocks=int(meta.get("max_idx_blocks", 1024)),
                         tail_ring_cap=int(meta.get("tail_ring_cap", 4)),
                     )
+                    x_buf = getattr(binding, "x_buf", None)
+                    if isinstance(x_buf, torch.Tensor) and hidden_states.device != x_buf.device:
+                        raise UnsupportedDecode(
+                            f"MLA hidden_states device {hidden_states.device} != binding device {x_buf.device}"
+                        )
                     adapter.backend.session.stage_step_metadata(
                         binding,
                         active_rows=int(meta.get("active_rows", rows)),
@@ -2519,7 +2632,10 @@ class MlaDecodeLayerAdapter:
                         idx_tail_block_table=meta.get("idx_tail_block_table"),
                         tail_ring_cap=meta.get("tail_ring_cap"),
                     )
-                except (UnsupportedDecode, ValueError) as exc:
+                except ValueError as exc:
+                    local_error = exc if isinstance(exc, UnsupportedDecode) else UnsupportedDecode(str(exc))
+                    binding = None
+                except Exception as exc:
                     local_error = exc
                     binding = None
 
@@ -2549,6 +2665,32 @@ class MlaDecodeLayerAdapter:
                         local_error,
                     )
                 return original(positions, hidden_states, residual, post, comb)
+
+            # Enforce lockstep EP row-count agreement before launching HCCL EP AlltoAll strictly
+            # when no backbone step coordinator has already proven uniform step rows (e.g. MTP).
+            if (
+                not adapter._benchmark_active
+                and adapter.control_group is not None
+                and dist.is_initialized()
+                and (coord is None or agreed_rows <= 0)
+            ):
+                ctrl_dev = (
+                    torch.device(adapter.control_device) if adapter.control_device is not None else torch.device("cpu")
+                )
+                row_bounds = torch.tensor([rows, -rows], dtype=torch.int32, device=ctrl_dev)
+                dist.all_reduce(row_bounds, op=dist.ReduceOp.MAX, group=adapter.control_group)
+                if int(row_bounds[0].item()) != -int(row_bounds[1].item()):
+                    stats["group_fallback"] += 1
+                    if stats["group_fallback"] == 1:
+                        logger.warning(
+                            "MegaKernel MLA layer %s used group fallback; "
+                            "EP row count mismatch (local=%s, range=[%s,%s])",
+                            this.layer_idx,
+                            rows,
+                            -int(row_bounds[1].item()),
+                            int(row_bounds[0].item()),
+                        )
+                    return original(positions, hidden_states, residual, post, comb)
 
             if adapter.benchmark is not None and not adapter._benchmark_active and not adapter._benchmark_done:
                 adapter._benchmark_active = True

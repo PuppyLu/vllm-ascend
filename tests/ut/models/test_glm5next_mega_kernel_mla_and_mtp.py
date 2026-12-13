@@ -203,12 +203,62 @@ def test_mla_abi_contract_counts():
     assert MLA_PROTOCOL == "megakernel-mhc-mla-moe-v1"
     assert len(MLA_INPUT_NAMES) == 51
     assert len(MLA_OUTPUT_NAMES) == 7
-    assert len(MLA_INT_ATTR_NAMES) == 15
+    assert len(MLA_INT_ATTR_NAMES) == 16
+    assert MLA_INT_ATTR_NAMES[-2:] == ("ep_world_size", "tp_world_size")
     assert len(MLA_FLOAT_ATTR_NAMES) == 6
     specs_mhc = mla_output_specs(32, enable_mhc=True)
     specs_mtp = mla_output_specs(32, enable_mhc=False)
     assert specs_mhc[1] == ((32, 4, 4096), torch.bfloat16)
     assert specs_mtp[1] == ((32, 4096), torch.bfloat16)
+
+
+def test_mla_tp_world_size_attr_and_reduce_attn_tp_contract():
+    import pytest
+
+    dev = torch.device("cpu")
+    pool = SharedStepBufferPool(dev, max_cached_geometries=4, control_device=dev)
+    for ep_w, tp_w, exp_reduce, exp_tp_attr in (
+        (2, 0, 1, 0),  # legacy tp_world=0 -> tp=ep=2
+        (2, 1, 0, 1),  # DP2+TP1+EP2 -> reduce_attn_tp forced 0 even if reduce_attn_tp=True
+        (8, 4, 1, 4),  # DP2+TP4+EP8
+        (16, 8, 1, 8),  # DP2+TP8+EP16
+        (16, 4, 1, 4),  # DP4+TP4+EP16
+    ):
+        cfg = MlaSessionConfig(
+            tp_group_name="tp",
+            ep_group_name="ep",
+            tp_algorithm="a",
+            ep_algorithm="b",
+            ep_rank=0,
+            ep_world=ep_w,
+            compute_device=dev,
+            tp_world=tp_w,
+            reduce_attn_tp=True,
+        )
+        sess = MegaKernelMlaTorchSession(
+            cfg, layer_idx=7, layer_ordinal=0, static_weights={}, buffer_pool=pool, op=None, prepare_fn=None
+        )
+        iattrs = sess._int_attrs()
+        assert len(iattrs) == 16
+        assert iattrs[2] == exp_reduce
+        assert iattrs[-2] == ep_w
+        assert iattrs[-1] == exp_tp_attr
+
+    for bad_tp in (-1, 3, 16):
+        bad_cfg = MlaSessionConfig(
+            tp_group_name="tp",
+            ep_group_name="ep",
+            tp_algorithm="a",
+            ep_algorithm="b",
+            ep_rank=0,
+            ep_world=8,
+            compute_device=dev,
+            tp_world=bad_tp,
+        )
+        with pytest.raises(ValueError):
+            MegaKernelMlaTorchSession(
+                bad_cfg, layer_idx=7, layer_ordinal=0, static_weights={}, buffer_pool=pool, op=None, prepare_fn=None
+            )
 
 
 def test_map_mla_static_weights_zero_copy_backbone_and_mtp():
@@ -255,7 +305,7 @@ def test_mla_session_shared_pool_padding_safety_and_mtp_unsummed_return():
     def fake_prepare(inputs, outputs, iattrs, fattrs, tp_n, ep_n, tp_a, ep_a, ep_rank, shared_ws=None):
         assert len(inputs) == 51
         assert len(outputs) == 7
-        assert len(iattrs) == 15
+        assert len(iattrs) == 16
         assert len(fattrs) == 6
         return _FakeHandle(inputs, outputs)
 

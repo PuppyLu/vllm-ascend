@@ -434,7 +434,8 @@ class SessionAndPoolTests(unittest.TestCase):
             self.assertEqual(handles[1].close_calls, 1)
             self.assertEqual(handles[2].close_calls, 0)
 
-            # consumer_readback=True triggers D2H on outputs 37 and 48; capture_routes=True populates route tensors.
+            # consumer_readback=True triggers D2H on live output 37 (skipping dead out[48]);
+            # capture_routes=True populates route tensors.
             c = torch.zeros(8, 3, 384, dtype=torch.bfloat16)
             r = torch.zeros(8, 1, 128, 128, dtype=torch.float32)
             slots = torch.tensor([0, 1], dtype=torch.int64)
@@ -455,7 +456,7 @@ class SessionAndPoolTests(unittest.TestCase):
                     capture_routes=True,
                     defer_commit=False,
                 )
-            self.assertEqual(len(cpu_reads), 2)
+            self.assertEqual(cpu_reads, [2 * 4096])
             self.assertIsNotNone(sess.last_route_ids)
             self.assertIsNotNone(sess.last_route_weights)
 

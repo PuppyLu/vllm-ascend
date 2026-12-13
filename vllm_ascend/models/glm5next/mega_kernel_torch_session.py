@@ -64,7 +64,14 @@ _FAILED_LAUNCHES: list[Any] = []
 def _current_npu_stream_ptr(device: torch.device) -> tuple[Any, int | None]:
     npu_mod = getattr(torch, "npu", None)
     cur_stream_fn = getattr(npu_mod, "current_stream", None)
-    cur_stream = cur_stream_fn(device) if callable(cur_stream_fn) else None
+    if not callable(cur_stream_fn):
+        return npu_mod, None
+    try:
+        cur_stream = cur_stream_fn(device)
+    except ValueError:
+        if getattr(device, "type", None) != "npu":
+            return npu_mod, None
+        raise
     cur_ptr = int(cur_stream.npu_stream) if cur_stream is not None and hasattr(cur_stream, "npu_stream") else None
     return npu_mod, cur_ptr
 
@@ -1791,7 +1798,6 @@ class MegaKernelTorchSession:
                 in_graph_scatter_op(recurrent_state, rec_slots_i64, binding.prov_rec)
             if readback:
                 _ = out[37].detach().cpu()
-                _ = out[48].detach().cpu()
             output = out[37]
             ffn_residual = out[15].view(rows, 4, 4096)
             if skip_output_compact:
@@ -1845,7 +1851,6 @@ class MegaKernelTorchSession:
             out = self._invoke_binding_runner(binding, sync=sync, allow_dynamic_stream_op=allow_dynamic_stream_op)
             if readback:
                 _ = out[37].detach().cpu()
-                _ = out[48].detach().cpu()
             for dst_status, src_status in zip(spec_buf.status_snaps[t], binding.status_buffers.values()):
                 dst_status.copy_(src_status)
             spec_out.hidden[:, t].copy_(out[37])
@@ -2260,6 +2265,7 @@ class MlaSessionConfig:
     softmax_scale: float = 0.0625
     kda_heads_for_bank: int = 8
     protocol: str = MLA_PROTOCOL
+    tp_world: int = 0
 
 
 @dataclass
@@ -2316,6 +2322,10 @@ class MegaKernelMlaTorchSession:
         prepare_fn: Any,
     ) -> None:
         self.config = config
+        if type(config.tp_world) is not int or config.tp_world < 0:
+            raise ValueError(f"invalid MLA tp_world={config.tp_world!r}")
+        if config.tp_world > 0 and (config.tp_world > config.ep_world or config.ep_world % config.tp_world != 0):
+            raise ValueError(f"MLA tp_world={config.tp_world} must evenly divide ep_world={config.ep_world}")
         self.layer_idx = int(layer_idx)
         self.layer_ordinal = int(layer_ordinal)
         self.heads_per_shard = int(config.kda_heads_for_bank)
@@ -2345,10 +2355,11 @@ class MegaKernelMlaTorchSession:
 
     def _int_attrs(self) -> list[int]:
         c = self.config
+        eff_tp = int(c.tp_world) if c.tp_world > 0 else int(c.ep_world)
         values = {
             "mla_mode": int(c.mla_mode),
             "enable_mhc": 1 if c.enable_mhc else 0,
-            "reduce_attn_tp": 1 if c.reduce_attn_tp else 0,
+            "reduce_attn_tp": 1 if (c.reduce_attn_tp and eff_tp > 1) else 0,
             "hc_mult": int(c.hc_mult),
             "sinkhorn_iters": int(c.sinkhorn_iters),
             "num_local_heads": int(c.num_local_heads),
@@ -2361,6 +2372,7 @@ class MegaKernelMlaTorchSession:
             "index_kpool": int(c.index_kpool),
             "index_topk": int(c.index_topk),
             "ep_world_size": int(c.ep_world),
+            "tp_world_size": int(c.tp_world),
         }
         return [values[name] for name in MLA_INT_ATTR_NAMES]
 
@@ -2418,13 +2430,27 @@ class MegaKernelMlaTorchSession:
         kv_ptr = int(kv_cache.data_ptr()) if kv_cache is not None else 0
         ik_ptr = int(idx_k_cache.data_ptr()) if idx_k_cache is not None else 0
         it_ptr = int(bound_tail_cache.data_ptr()) if bound_tail_cache is not None else 0
+
+        def _layout_sig(t: torch.Tensor | None) -> tuple[Any, ...] | None:
+            if t is None:
+                return None
+            return (
+                int(t.data_ptr()),
+                tuple(int(s) for s in t.shape),
+                tuple(int(s) for s in t.stride()),
+                str(t.dtype),
+                str(t.device),
+            )
+
         prev_id = id(direct_prev_bank) if direct_prev_bank is not None else 0
         key = (
             int(rows),
             stream_ptr,
-            kv_ptr,
-            ik_ptr,
-            it_ptr,
+            _layout_sig(kv_cache),
+            _layout_sig(idx_k_cache),
+            _layout_sig(bound_tail_cache),
+            eff_ring_cap,
+            eff_page_rows,
             prev_id,
             eff_kv_blocks,
             eff_idx_blocks,

@@ -792,6 +792,7 @@ MLA_INT_ATTR_NAMES = (
     "index_kpool",
     "index_topk",
     "ep_world_size",
+    "tp_world_size",
 )
 
 MLA_FLOAT_ATTR_NAMES = (

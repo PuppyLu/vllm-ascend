@@ -266,6 +266,158 @@ def _make_bootstrap_kda_layer(
     )
 
 
+def _make_bootstrap_mla_layer(
+    *,
+    layer_idx: int,
+    ep_rank: int,
+    ep_world: int,
+    tp_rank: int,
+    tp_size: int,
+    is_mtp: bool = False,
+    bad_shared_tp: bool = False,
+):
+    """Build a synthetic MLA/MTP layer stub matching DPxTP=EP bootstrap contracts."""
+    model_heads = 64
+    local_heads = model_heads // tp_size
+    local_shared = 2048 // tp_size
+    e_local = 288 // ep_world
+    lo, hi = ep_rank * e_local, (ep_rank + 1) * e_local
+    q_rank, kv_rank, qk_nope, v_dim = 1536, 512, 256, 256
+    idx_h, idx_d, idx_kpool = 32, 128, 4
+
+    def _lin(out_dim: int, in_dim: int, fill: float = 0.0):
+        return types.SimpleNamespace(weight=torch.full((out_dim, in_dim), fill, dtype=torch.bfloat16), bias=None)
+
+    class _UnquantMethod:
+        pass
+
+    _UnquantMethod.__name__ = "AscendUnquantizedFusedMoEMethod"
+    _UnquantMethod.__module__ = "vllm_ascend.ops.fused_moe.routed_experts"
+
+    expert_map = torch.tensor([i - lo if lo <= i < hi else -1 for i in range(288)], dtype=torch.int32)
+    routed_experts = types.SimpleNamespace(
+        ascend_expert_map=expert_map,
+        quant_method=_UnquantMethod(),
+        w13_weight=torch.zeros((e_local, 4096, 4096), dtype=torch.bfloat16),
+        w2_weight=torch.zeros((e_local, 2048, 4096), dtype=torch.bfloat16),
+        router=None,
+        moe_config=types.SimpleNamespace(swiglu_limit=10.0),
+    )
+    eff_shared_tp = 1 if bad_shared_tp else tp_size
+    gate_up = _lin(local_shared * 2, 4096, 0.1)
+    gate_up.tp_rank = 0 if bad_shared_tp else tp_rank
+    gate_up.tp_size = eff_shared_tp
+    gate_up.output_sizes = [2048, 2048]
+    gate_up.output_size = 4096
+    down_proj = _lin(4096, local_shared, 0.2)
+    down_proj.tp_rank = 0 if bad_shared_tp else tp_rank
+    down_proj.tp_size = eff_shared_tp
+    down_proj.input_size = 2048
+    down_proj.input_size_per_partition = local_shared
+    shared_experts = types.SimpleNamespace(
+        gate_up_proj=gate_up,
+        down_proj=down_proj,
+        intermediate_size=2048,
+        swiglu_limit=10.0,
+    )
+    gate = _lin(288, 4096, 0.05)
+    gate.e_score_correction_bias = torch.zeros(288, dtype=torch.float32)
+
+    indexer = types.SimpleNamespace(
+        n_head=idx_h,
+        head_dim=idx_d,
+        index_kpool=idx_kpool,
+        topk_tokens=2048,
+        wq_b=_lin(idx_h * idx_d, q_rank),
+        wk_weights_proj=_lin(idx_d + idx_h, 4096),
+        k_norm=types.SimpleNamespace(
+            weight=torch.ones((idx_d,), dtype=torch.float32), bias=torch.zeros((idx_d,), dtype=torch.float32)
+        ),
+        index_kpool_compress_gate=torch.zeros((idx_d, 4096), dtype=torch.bfloat16),
+        index_kpool_compress_ape=torch.zeros((idx_kpool, idx_d), dtype=torch.float32),
+        k_cache=types.SimpleNamespace(
+            kv_cache=[torch.tensor([])], prefix=f"model.layers.{layer_idx}.self_attn.k_cache"
+        ),
+        tail_cache=types.SimpleNamespace(
+            kv_cache=[torch.tensor([])], prefix=f"model.layers.{layer_idx}.self_attn.tail_cache"
+        ),
+    )
+    mla_inner = types.SimpleNamespace(
+        W_UK_T=torch.zeros((local_heads, qk_nope, kv_rank), dtype=torch.bfloat16),
+        W_UV=torch.zeros((local_heads, kv_rank, v_dim), dtype=torch.bfloat16),
+        kv_cache=[torch.tensor([])],
+        prefix=f"model.layers.{layer_idx}.self_attn.mla_attn",
+    )
+    self_attn = types.SimpleNamespace(
+        num_heads=model_heads,
+        num_local_heads=local_heads,
+        tp_rank=tp_rank,
+        tp_size=tp_size,
+        q_lora_rank=q_rank,
+        kv_lora_rank=kv_rank,
+        qk_nope_head_dim=qk_nope,
+        qk_rope_head_dim=0,
+        v_head_dim=v_dim,
+        scaling=qk_nope**-0.5,
+        pcp_size=1,
+        dcp_size=1,
+        prefix=f"model.layers.{layer_idx}.self_attn",
+        fused_qkv_a_proj=_lin(q_rank + kv_rank, 4096),
+        q_a_layernorm=types.SimpleNamespace(weight=torch.ones((q_rank,), dtype=torch.bfloat16)),
+        kv_a_layernorm=types.SimpleNamespace(weight=torch.ones((kv_rank,), dtype=torch.bfloat16)),
+        q_b_proj=_lin(local_heads * qk_nope, q_rank),
+        o_proj=_lin(4096, local_heads * v_dim),
+        indexer=indexer,
+        mla_attn=types.SimpleNamespace(mla_attn=mla_inner),
+    )
+    layer = types.SimpleNamespace(
+        layer_idx=layer_idx,
+        num_hidden_layers=4,
+        layer_kind="mla",
+        _mlp_is_moe=True,
+        mhc=not is_mtp,
+        is_mtp_layer=is_mtp,
+        is_sequence_parallel=False,
+        hidden_size=4096,
+        mhc_num_residual_streams=4,
+        n=4,
+        mhc_sinkhorn_iterations=20,
+        hc_eps=1e-6,
+        rms_norm_eps=1e-6,
+        mhc_post_mult_value=2.0,
+        input_layernorm=types.SimpleNamespace(weight=torch.ones(4096, dtype=torch.bfloat16), variance_epsilon=1e-6),
+        post_attention_layernorm=types.SimpleNamespace(
+            weight=torch.ones(4096, dtype=torch.bfloat16), variance_epsilon=1e-6
+        ),
+        self_attn=self_attn,
+        mlp=types.SimpleNamespace(
+            enable_eplb=False,
+            n_redundant_experts=0,
+            n_routed_experts=288,
+            ep_size=ep_world,
+            ep_rank=ep_rank,
+            physical_expert_start=lo,
+            physical_expert_end=hi,
+            shared_experts=shared_experts,
+            experts=types.SimpleNamespace(routed_experts=routed_experts),
+            gate=gate,
+            routed_scaling_factor=2.5,
+        ),
+        forward=lambda *a, **k: None,
+    )
+    if not is_mtp:
+        layer.hc_attn_fn = torch.zeros((24, 16384), dtype=torch.float32)
+        layer.hc_attn_scale = torch.ones(3, dtype=torch.float32)
+        layer.hc_attn_base = torch.zeros(24, dtype=torch.float32)
+        layer.hc_ffn_fn = torch.zeros((24, 16384), dtype=torch.float32)
+        layer.hc_ffn_scale = torch.ones(3, dtype=torch.float32)
+        layer.hc_ffn_base = torch.zeros(24, dtype=torch.float32)
+    return layer
+
+
+_DEFAULT_MLA_PREPARE = lambda *a, **k: None  # noqa: E731
+
+
 def _run_bootstrap_simulation(
     tmp_path: Path,
     *,
@@ -274,11 +426,16 @@ def _run_bootstrap_simulation(
     rank: int,
     enable_mla: bool = False,
     enable_mtp: bool = False,
+    bad_mla_shared_tp: bool = False,
     cudagraph_mode_name: str = "FULL_DECODE_ONLY",
     enforce_eager: bool = False,
     fast_full_graph_replay: bool = True,
     dp_async_status_check: bool | None = None,
     bench_layer: int | None = None,
+    mla_prepare_fn: Any = _DEFAULT_MLA_PREPARE,
+    peer_mla_expert_contract: tuple[Any, ...] | None = None,
+    peer_mtp_expert_contract: tuple[Any, ...] | None = None,
+    agree_or_abort_hook: Any = None,
 ):
     dp_size = world // tp_size
     dp_rank = rank // tp_size
@@ -292,7 +449,18 @@ def _run_bootstrap_simulation(
     header_sha = hashlib.sha256(header_path.read_bytes()).hexdigest()
 
     kda_layer = _make_bootstrap_kda_layer(layer_idx=0, ep_rank=rank, ep_world=world, tp_rank=tp_rank, tp_size=tp_size)
-    mla_layer = types.SimpleNamespace(layer_idx=3)
+    mla_layer = _make_bootstrap_mla_layer(
+        layer_idx=3,
+        ep_rank=rank,
+        ep_world=world,
+        tp_rank=tp_rank,
+        tp_size=tp_size,
+        is_mtp=False,
+        bad_shared_tp=bad_mla_shared_tp,
+    )
+    mtp_block = _make_bootstrap_mla_layer(
+        layer_idx=45, ep_rank=rank, ep_world=world, tp_rank=tp_rank, tp_size=tp_size, is_mtp=True
+    )
     mapped_w = _MODS["mega_kernel_weights"].map_static_weights(
         kda_layer, ep_rank=rank, ep_world=world, allow_nz=False, expert_postprocessed=True
     )
@@ -397,6 +565,8 @@ def _run_bootstrap_simulation(
         group_ranks[gid] = list(ranks)
         return gid
 
+    mla_contract_gather_idx = [0]
+
     def _all_gather_object(out_list, obj, group=None):
         del group
         if isinstance(obj, dict) and {"rank", "error", "topo"}.issubset(obj):
@@ -409,6 +579,25 @@ def _run_bootstrap_simulation(
         elif isinstance(obj, tuple) and len(obj) == 2 and isinstance(obj[0], str) and obj[0].startswith("hccl_tp_"):
             for r in range(world):
                 out_list[r] = (f"hccl_tp_{r // tp_size}", obj[1])
+        elif (
+            isinstance(obj, tuple)
+            and len(obj) == 2
+            and isinstance(obj[0], int)
+            and isinstance(obj[1], tuple)
+            and len(obj[1]) == 6
+        ):
+            call_i = mla_contract_gather_idx[0]
+            mla_contract_gather_idx[0] += 1
+            for r in range(world):
+                out_list[r] = obj
+            peer_override = (
+                peer_mla_expert_contract
+                if (enable_mla and call_i == 0)
+                else (peer_mtp_expert_contract if enable_mtp else None)
+            )
+            if peer_override is not None and world > 1:
+                peer_rank = 1 if rank == 0 else 0
+                out_list[peer_rank] = (obj[0], peer_override)
         else:
             for r in range(world):
                 out_list[r] = obj
@@ -467,13 +656,18 @@ def _run_bootstrap_simulation(
             patch.object(_BOOTSTRAP.dist, "new_group", side_effect=_new_group),
             patch.object(_BOOTSTRAP.dist, "all_gather_object", side_effect=_all_gather_object),
             patch.object(_BOOTSTRAP.dist, "all_reduce", side_effect=_all_reduce),
-            patch.object(_BOOTSTRAP, "agree_or_abort", lambda *a, **k: None),
+            patch.object(
+                _BOOTSTRAP,
+                "agree_or_abort",
+                agree_or_abort_hook if agree_or_abort_hook is not None else (lambda *a, **k: None),
+            ),
             patch.object(_BOOTSTRAP, "digest_agreement", lambda *a, **k: None),
             patch.object(_BOOTSTRAP, "HcclDomainInspector", _FakeInspector),
             patch.object(_BOOTSTRAP, "load_torch_mc2_extension", return_value=(lambda *a, **k: None, None)),
+            patch.object(_BOOTSTRAP, "load_torch_mla_extension", return_value=(lambda *a, **k: None, mla_prepare_fn)),
             patch.object(_BOOTSTRAP, "_layer_list", return_value=[kda_layer]),
             patch.object(_BOOTSTRAP, "_mla_layer_list", return_value=[mla_layer]),
-            patch.object(_BOOTSTRAP, "_mtp_block_list", return_value=[]),
+            patch.object(_BOOTSTRAP, "_mtp_block_list", return_value=[mtp_block] if enable_mtp else []),
         ):
             ids = _BOOTSTRAP.bootstrap(runner, str(cfg_file))
             gate = _BOOTSTRAP._gate
@@ -485,7 +679,7 @@ def _run_bootstrap_simulation(
         _BOOTSTRAP.uninstall_runner_hooks()
 
 
-def test_bootstrap_dp2_tp8_ep16_and_mla_isolation(tmp_path: Path):
+def test_bootstrap_dp2_tp8_ep16_with_mla_and_mtp_takeover(tmp_path: Path):
     ids, runner, created_groups, gate = _run_bootstrap_simulation(
         tmp_path,
         world=16,
@@ -497,17 +691,31 @@ def test_bootstrap_dp2_tp8_ep16_and_mla_isolation(tmp_path: Path):
         enforce_eager=False,
         fast_full_graph_replay=True,
     )
-    # MLA/MTP skipped cleanly under DP=2; KDA layer 0 active
-    assert ids == [0]
-    assert len(runner._megakernel_sessions) == 1
-    sess = runner._megakernel_sessions[0]
-    assert sess.stage_limit == 28
-    assert sess.protocol == _ABI.NATIVE_SHARED_PROTOCOL
-    assert sess.config.shared_tp_sharded is True
-    assert sess.config.native_shared is True
-    assert sess.config.propagation_rounds == _COLLECTIVES.admission_control(1, 8, True)
-    assert sess.config.local_head_range == (6, 8)  # 16 heads / 8 TP = 2 heads/rank, tp_rank=3 -> [6, 8)
-    assert sess.config.ep_rank == 11
+    # KDA layer 0 + MLA layer 3 + MTP block 45 ALL bootstrap cleanly under DP=2, TP=8, EP=16!
+    assert ids == [0, 3]
+    assert len(runner._megakernel_sessions) == 3
+    kda_sess, mla_sess, mtp_sess = runner._megakernel_sessions
+    assert kda_sess.stage_limit == 28
+    assert kda_sess.protocol == _ABI.NATIVE_SHARED_PROTOCOL
+    assert kda_sess.config.shared_tp_sharded is True
+    assert kda_sess.config.native_shared is True
+    assert kda_sess.config.propagation_rounds == _COLLECTIVES.admission_control(1, 8, True)
+    assert kda_sess.config.local_head_range == (6, 8)  # 16 heads / 8 TP = 2 heads/rank, tp_rank=3 -> [6, 8)
+    assert kda_sess.config.ep_rank == 11
+    # Alternating backbone ordinals enable ping-pong direct_link between KDA(0) and MLA(3)
+    assert (kda_sess.layer_ordinal, mla_sess.layer_ordinal) == (0, 1)
+    assert mla_sess.config.ep_world == 16
+    assert mla_sess.config.tp_world == 8
+    assert mla_sess.config.ep_rank == 11
+    assert mla_sess.config.reduce_attn_tp is True
+    assert mla_sess.config.enable_mhc is True
+    assert mla_sess._int_attrs()[-2:] == [16, 8]
+    assert mtp_sess.config.ep_world == 16
+    assert mtp_sess.config.tp_world == 8
+    assert mtp_sess.config.ep_rank == 11
+    assert mtp_sess.config.reduce_attn_tp is True
+    assert mtp_sess.config.enable_mhc is False
+    assert mtp_sess._int_attrs()[-2:] == [16, 8]
     # Communicator group creation order: control (gloo), 2 tp (hccl), 1 ep (hccl) — zero tp_control Gloo subgroups!
     assert created_groups == [
         ("gloo", list(range(16))),
@@ -515,9 +723,10 @@ def test_bootstrap_dp2_tp8_ep16_and_mla_isolation(tmp_path: Path):
         ("hccl", list(range(8, 16))),
         ("hccl", list(range(16))),
     ]
-    # Graph controller uses unified single-collective EP agreement under DP > 1
+    # Graph controller covers BOTH KDA + MLA and uses unified single-collective EP agreement under DP > 1
     ctrl = runner._megakernel_graph_controller
     assert ctrl is not None and ctrl.dp_size == 2
+    assert len(ctrl.layer_entries) == 2
     assert ctrl.dp_async_status_check is True
     assert gate._steady_state_predicate is None
     assert gate._skip_non_decode_predicate is None
@@ -530,12 +739,26 @@ def test_bootstrap_dp2_tp8_ep16_and_mla_isolation(tmp_path: Path):
         is False
     )
 
+    # MK-05 parity: replicated shared experts (tp_size=1 under TP=8) on MLA MUST be rejected!
+    with pytest.raises(ValueError, match="disagrees with TP size 8"):
+        _run_bootstrap_simulation(
+            tmp_path,
+            world=16,
+            tp_size=8,
+            rank=11,
+            enable_mla=True,
+            bad_mla_shared_tp=True,
+            cudagraph_mode_name="NONE",
+            enforce_eager=True,
+        )
+
     # Explicit opt-out keeps strict synchronous per-step status checks under fast_full_graph_replay=True
     _, runner_sync, _, _ = _run_bootstrap_simulation(
         tmp_path,
         world=16,
         tp_size=8,
         rank=11,
+        enable_mla=True,
         cudagraph_mode_name="FULL_DECODE_ONLY",
         enforce_eager=False,
         fast_full_graph_replay=True,
@@ -543,7 +766,18 @@ def test_bootstrap_dp2_tp8_ep16_and_mla_isolation(tmp_path: Path):
     )
     assert runner_sync._megakernel_graph_controller.dp_async_status_check is False
 
-    # Targeting an MLA layer for single-layer benchmark under DP=2 must be rejected cleanly
+    # Targeting MLA layer 3 for single-layer benchmark under DP=2 eager mode is accepted; unknown layer 99 rejected
+    ids_bench, _, _, _ = _run_bootstrap_simulation(
+        tmp_path,
+        world=16,
+        tp_size=8,
+        rank=11,
+        enable_mla=True,
+        cudagraph_mode_name="NONE",
+        enforce_eager=True,
+        bench_layer=3,
+    )
+    assert ids_bench == [0, 3]
     with pytest.raises(ValueError, match="invalid single-layer benchmark config"):
         _run_bootstrap_simulation(
             tmp_path,
@@ -553,7 +787,7 @@ def test_bootstrap_dp2_tp8_ep16_and_mla_isolation(tmp_path: Path):
             enable_mla=True,
             cudagraph_mode_name="NONE",
             enforce_eager=True,
-            bench_layer=3,
+            bench_layer=99,
         )
 
 
@@ -563,12 +797,14 @@ def test_bootstrap_dp2_tp1_ep2_uses_stage25_padding_protocol(tmp_path: Path):
         world=2,
         tp_size=1,
         rank=1,  # dp_rank=1, tp_rank=0
+        enable_mla=True,
         cudagraph_mode_name="NONE",
         enforce_eager=True,
         fast_full_graph_replay=False,
     )
-    assert ids == [0]
-    sess = runner._megakernel_sessions[0]
+    assert ids == [0, 3]
+    assert len(runner._megakernel_sessions) == 2
+    sess, mla_sess = runner._megakernel_sessions
     assert sess.stage_limit == 25
     assert sess.protocol == _ABI.PADDING_PROTOCOL
     assert sess.config.shared_tp_sharded is False
@@ -576,6 +812,12 @@ def test_bootstrap_dp2_tp1_ep2_uses_stage25_padding_protocol(tmp_path: Path):
     assert sess.config.propagation_rounds == _COLLECTIVES.admission_control(1, 1, True)
     assert sess.config.local_head_range == (0, 16)
     assert sess.config.ep_rank == 1
+    assert mla_sess.config.ep_world == 2
+    assert mla_sess.config.tp_world == 1
+    assert mla_sess.config.ep_rank == 1
+    assert mla_sess.config.reduce_attn_tp is False
+    assert mla_sess._int_attrs()[2] == 0
+    assert mla_sess._int_attrs()[-2:] == [2, 1]
     assert gate._dp_execute_gate is None
     assert gate._dp_unified_agreement is not None
     # tp_size == 1 does not allocate redundant per-TP Gloo groups
@@ -3449,3 +3691,916 @@ def test_dp_tp_ep_real_multiprocess_gloo(world: int, tp_size: int):
     )
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert f"DP_TP_EP_GLOO_WORKER_PASS world={world} tp={tp_size} dp={world // tp_size}" in proc.stdout
+
+
+def test_dp2_unified_full_graph_mla_preflight_and_async_status_ring():
+    """Verify DP > 1 unified FULL preflight + combined KDA/MLA async status ring (1 Gloo/step) and MLA fail-closed."""
+    dev = torch.device("cpu")
+    pool = _MODS["mega_kernel_torch_session"].SharedStepBufferPool(dev, max_cached_geometries=4, control_device=dev)
+    kda_layer = _make_bootstrap_kda_layer(layer_idx=0, ep_rank=0, ep_world=2, tp_rank=0, tp_size=1)
+    mla_layer = _make_bootstrap_mla_layer(layer_idx=1, ep_rank=0, ep_world=2, tp_rank=0, tp_size=1)
+    # Bind live KDA & MLA caches
+    conv_state = torch.zeros((16, 3, 16 * 384), dtype=torch.bfloat16)
+    rec_state = torch.zeros((16, 16, 128, 128), dtype=torch.float32)
+    kda_layer.self_attn.kv_cache = (conv_state, rec_state)
+    kda_layer.self_attn._conv_state_dim_first = False
+    kda_layer.self_attn.pcp_size = 1
+    kv_cache = torch.zeros((4, 128, 512), dtype=torch.bfloat16)
+    idx_k_cache = torch.zeros((4, 128, 128), dtype=torch.bfloat16)
+    idx_tail_cache = torch.zeros((4, 4, 256), dtype=torch.float32)
+    mla_layer.self_attn.mla_attn.mla_attn.kv_cache = [kv_cache]
+    mla_layer.self_attn.indexer.k_cache.kv_cache = [idx_k_cache]
+    mla_layer.self_attn.indexer.tail_cache.kv_cache = [idx_tail_cache]
+
+    mla_cfg = _MODS["mega_kernel_torch_session"].MlaSessionConfig(
+        tp_group_name="tp0",
+        ep_group_name="ep0",
+        tp_algorithm="AllReduce=ring",
+        ep_algorithm="AlltoAll=alltoall",
+        ep_rank=0,
+        ep_world=2,
+        compute_device=dev,
+        tp_world=1,
+        reduce_attn_tp=False,
+        num_local_heads=64,
+        kda_heads_for_bank=16,
+    )
+    mla_sess = _MODS["mega_kernel_torch_session"].MegaKernelMlaTorchSession(
+        mla_cfg, layer_idx=1, layer_ordinal=1, static_weights={}, buffer_pool=pool, op=None, prepare_fn=None
+    )
+    mla_backend = _MODS["mega_kernel_adapter"].MegaKernelMlaBackend(mla_sess, {})
+    mla_binding = mla_sess.ensure_geometry(
+        8,
+        stream=types.SimpleNamespace(npu_stream=101),
+        kv_cache=kv_cache,
+        idx_k_cache=idx_k_cache,
+        idx_tail_cache=idx_tail_cache,
+        max_kv_blocks=1024,
+        max_idx_blocks=1024,
+        tail_bt_cols=2,
+        total_layers_hint=1,
+    )
+    assert mla_binding.block_table_buf is not None and mla_binding.block_table_buf.shape == (8, 1024)
+    assert mla_binding.status_slab_slice is not None and mla_binding.status_slab_slice.shape == (8,)
+
+    kda_status_slab = torch.zeros(16, dtype=torch.int32)
+    mla_status_slab = mla_binding.status_slab_slice
+    kda_binding = types.SimpleNamespace(
+        bucket=mla_binding.bucket,
+        status_buffers={8: kda_status_slab},
+        status_slab_slice=kda_status_slab,
+        status_slab_owner=kda_status_slab,
+    )
+    kda_backend = types.SimpleNamespace(
+        session=types.SimpleNamespace(heads_per_shard=16, layer_ordinal=0, forward_layer_graph=lambda *a, **k: None),
+        validate_static_once=lambda _l: None,
+    )
+
+    class _HashableDesc:
+        cg_mode = types.SimpleNamespace(name="FULL")
+        num_ubatches = 1
+        num_active_loras = 0
+        uniform_token_count = 1
+        num_reqs = 8
+        num_tokens = 8
+
+    desc = _HashableDesc()
+    actual_rows = 3
+    conv_slots = torch.tensor([0, 1, 2], dtype=torch.int64)
+    rec_slots = torch.tensor([0, 1, 2], dtype=torch.int64)
+    positions = torch.tensor([10, 20, 30], dtype=torch.int32)
+    block_table = torch.zeros((actual_rows, 4), dtype=torch.int32)
+    seq_lens = torch.tensor([11, 21, 31], dtype=torch.int32)
+    slot_mapping = torch.tensor([1, 2, 3], dtype=torch.int64)
+    tail_bt = torch.zeros((actual_rows, 1), dtype=torch.int32)
+
+    kda_meta = types.SimpleNamespace(
+        pcp_context=None,
+        num_prefills=0,
+        num_spec_decodes=0,
+        num_decodes=actual_rows,
+        num_actual_tokens=actual_rows,
+        num_decode_tokens=actual_rows,
+        non_spec_state_indices_tensor=rec_slots,
+        non_spec_decode_metadata=types.SimpleNamespace(
+            causal_conv1d=types.SimpleNamespace(cache_indices=conv_slots),
+        ),
+    )
+    mla_meta = types.SimpleNamespace(
+        num_prefills=0,
+        num_spec_decodes=0,
+        max_query_len=1,
+        num_decodes=actual_rows,
+        num_decode_tokens=actual_rows,
+        num_actual_tokens=actual_rows,
+        block_table=block_table,
+        seq_lens=seq_lens,
+        slot_mapping=slot_mapping,
+    )
+    idx_meta = types.SimpleNamespace(block_table=block_table, slot_mapping=slot_mapping)
+    tail_meta = types.SimpleNamespace(block_table=tail_bt, slot_mapping=slot_mapping, block_size=4)
+    attn_metadata = {
+        kda_layer.self_attn.prefix: kda_meta,
+        mla_layer.self_attn.mla_attn.mla_attn.prefix: mla_meta,
+        mla_layer.self_attn.indexer.k_cache.prefix: idx_meta,
+        mla_layer.self_attn.indexer.tail_cache.prefix: tail_meta,
+    }
+    runner = types.SimpleNamespace(
+        model_state=types.SimpleNamespace(attn_metadata=attn_metadata),
+        input_buffers=types.SimpleNamespace(positions=positions),
+        vllm_config=types.SimpleNamespace(
+            model_config=types.SimpleNamespace(max_model_len=131072),
+            cache_config=types.SimpleNamespace(block_size=128, use_replayssm=False),
+            speculative_config=None,
+        ),
+    )
+    ctrl = _GRAPH.MegaKernelGraphController(
+        runner=runner,
+        gate=types.SimpleNamespace(),
+        coordinator=None,
+        pool=pool,
+        layer_entries=[(kda_layer, kda_backend), (mla_layer, mla_backend)],
+        abi=types.SimpleNamespace(max_rows_per_source=64, max_total_rows=128),
+        world=2,
+        control_device=dev,
+        control_group="ctrl",
+        dp_size=2,
+        manager_cls=type("_MgrMlaDp", (), {"capture": lambda *a: None, "run_fullgraph": lambda *a: None}),
+        direct_live_ssm=True,
+        fast_full_graph_replay=True,
+        dp_async_status_check=True,
+    )
+    slot_bufs = _GRAPH.SlotGroupBuffers(
+        conv_slots_i64=torch.zeros(8, dtype=torch.int64),
+        rec_init_slots_i64=torch.zeros(8, dtype=torch.int64),
+        conv_offsets_i64=None,
+        spec_rec_slots_i64=None,
+        state_indices_i32=torch.full((8, 2), -1, dtype=torch.int32),
+    )
+    plan = _GRAPH.FullGraphPlan(
+        desc=desc,
+        padded_rows=8,
+        tokens_per_req=1,
+        padded_tokens=8,
+        stream_ptr=101,
+        bucket_key=(8, 101),
+        bucket=mla_binding.bucket,
+        layer_bindings={0: kda_binding, 1: mla_binding},
+        conv_slots_i64=slot_bufs.conv_slots_i64,
+        rec_init_slots_i64=slot_bufs.rec_init_slots_i64,
+        conv_offsets_i64=None,
+        spec_rec_slots_i64=None,
+        layer_slot_groups={0: ("layer", 0), 1: ("layer", 1)},
+        slot_groups={("layer", 0): slot_bufs, ("layer", 1): slot_bufs},
+        status_slab_view=kda_status_slab,
+        mla_status_slab_view=mla_status_slab,
+        direct_live_ssm=True,
+        mla_layers=[(mla_layer, mla_backend)],
+        rep_live_ptrs={0: (int(conv_state.data_ptr()), int(rec_state.data_ptr()))},
+        mla_live_ptrs={1: (int(kv_cache.data_ptr()), int(idx_k_cache.data_ptr()), int(idx_tail_cache.data_ptr()))},
+    )
+    ctrl._plans[desc] = plan
+    ctrl._captured_mk_descs.add(desc)
+
+    frame = types.SimpleNamespace(
+        local_dummy=False,
+        dp_local_pure=True,
+        execution_mode="full_graph",
+        actual_rows=actual_rows,
+        rows=8,
+        tokens_per_req=1,
+        step_metadata_cache={},
+        input_batch=types.SimpleNamespace(positions=positions),
+    )
+
+    with (
+        patch.dict(sys.modules, _pkg_stubs(_MODS)),
+        patch.object(
+            _GRAPH,
+            "prepare_decode_inputs",
+            return_value=types.SimpleNamespace(
+                conv_slots_i64=conv_slots,
+                recurrent_slots_i64=rec_slots,
+                conv_state=conv_state,
+                recurrent_state=rec_state,
+                conv_offsets_i64=None,
+                spec_rec_slots_i64=None,
+                actual_rows=actual_rows,
+                rows=8,
+            ),
+        ),
+    ):
+        # Step 1: verified_once=False -> local_need_sync_status=True; both KDA + MLA preflight cleanly!
+        ok1, need_sync1, cache1, err1 = ctrl.prepare_dp_unified_preflight(desc, frame)
+        assert ok1 is True and need_sync1 is True and err1 is None and cache1 is not None
+        assert len(cache1[3]) == 2 and getattr(cache1[3][1][1], "is_mla", False) is True
+        ctrl._stage_replay_buffers(plan, cache1[3], force_status_reset=True, skip_stream_sync=True)
+        # Padding rows [3..8) must have row_valid=0, slot=-1, seq_len=0
+        assert mla_binding.row_valid_buf.tolist() == [1, 1, 1, 0, 0, 0, 0, 0]
+        assert mla_binding.slot_mapping_buf[3:].tolist() == [-1, -1, -1, -1, -1]
+        assert int(kda_status_slab[0]) == -(2**31) and int(mla_status_slab[0]) == -(2**31)
+        # Simulate clean kernel execution on Step 1
+        kda_status_slab.zero_()
+        mla_status_slab.zero_()
+        with patch.object(_GRAPH.dist, "all_reduce", lambda t, op=None, group=None: None):
+            ctrl._commit_replay(plan, cache1[3], force_sync_status=True)
+        assert plan.verified_once is True
+
+        # Step 2: steady-state 1-Gloo async mode (need_sync=False)!
+        ok2, need_sync2, cache2, err2 = ctrl.prepare_dp_unified_preflight(desc, frame)
+        assert ok2 is True and need_sync2 is False and err2 is None
+        ctrl._stage_replay_buffers(plan, cache2[3], force_status_reset=True, skip_stream_sync=True)
+        kda_status_slab.zero_()
+        mla_status_slab.zero_()
+        ctrl._commit_replay(plan, cache2[3], force_sync_status=False)
+        assert ctrl._sticky_async_status_error is None
+
+        # Step 3: MLA-ONLY status failure (KDA status == 0, MLA status[3] == 1) MUST be caught asynchronously!
+        ok3, need_sync3, cache3, err3 = ctrl.prepare_dp_unified_preflight(desc, frame)
+        assert ok3 is True and need_sync3 is False and err3 is None
+        ctrl._stage_replay_buffers(plan, cache3[3], force_status_reset=True, skip_stream_sync=True)
+        kda_status_slab.zero_()
+        mla_status_slab.zero_()
+        mla_status_slab[3] = 1  # MLA-only failure!
+        ctrl._commit_replay(plan, cache3[3], force_sync_status=False)
+
+        # Step 4 preflight polls ring -> surfaces sticky MegaKernelCollectiveError for next EP vote!
+        _, _, _, err4 = ctrl.prepare_dp_unified_preflight(desc, frame)
+        assert isinstance(err4, _COLLECTIVES.MegaKernelCollectiveError)
+        assert mla_sess._failed is True
+
+        # Reset sticky error & verify fail-closed when mla_status_slab_view is None on a plan with mla_layers!
+        ctrl._sticky_async_status_error = None
+        mla_sess._failed = False
+        plan.mla_status_slab_view = None
+        ok_noslab, need_sync_noslab, _, _ = ctrl.prepare_dp_unified_preflight(desc, frame)
+        assert ok_noslab is True and need_sync_noslab is True
+        ctrl._enqueue_async_status_check(plan)
+        assert isinstance(ctrl._sticky_async_status_error, _COLLECTIVES.MegaKernelCollectiveError)
+
+        # Verify MLA cache pointer drift rejects local preflight cleanly (no crash -> UnsupportedDecode -> ok=False)
+        ctrl._sticky_async_status_error = None
+        plan.mla_status_slab_view = mla_status_slab
+        mla_layer.self_attn.mla_attn.mla_attn.kv_cache = [torch.zeros((4, 128, 512), dtype=torch.bfloat16)]
+        ok_drift, _, _, err_drift = ctrl.prepare_dp_unified_preflight(desc, frame)
+        assert ok_drift is False and err_drift is None
+
+    # Verify set_inactive_capture_rows sanitizes MLA buffers too
+    mla_binding.row_valid_buf.fill_(1)
+    mla_binding.slot_mapping_buf.fill_(7)
+    plan.set_inactive_capture_rows()
+    assert mla_binding.row_valid_buf.tolist() == [0] * 8
+    assert mla_binding.slot_mapping_buf.tolist() == [-1] * 8
+
+    # Verify _fast_preflight_replay on an MLA-only plan (group_rep_layers=[]) skips KDA loop cleanly!
+    mla_layer.self_attn.mla_attn.mla_attn.kv_cache = [kv_cache]
+    mla_only_ctrl = _GRAPH.MegaKernelGraphController(
+        runner=runner,
+        gate=types.SimpleNamespace(
+            is_pure_decode=lambda: True,
+            execution_mode=lambda: "full_graph",
+            current_step_actual_rows=lambda: actual_rows,
+            current_step_rows=lambda: 8,
+            current_step_tokens_per_req=lambda: 1,
+            current_step_batch=lambda: types.SimpleNamespace(positions=positions),
+        ),
+        coordinator=None,
+        pool=pool,
+        layer_entries=[(mla_layer, mla_backend)],
+        abi=types.SimpleNamespace(max_rows_per_source=64, max_total_rows=128),
+        world=1,
+        control_device=dev,
+        control_group="ctrl",
+        dp_size=1,
+        manager_cls=type("_MgrMlaOnly", (), {"capture": lambda *a: None, "run_fullgraph": lambda *a: None}),
+        direct_live_ssm=True,
+        fast_full_graph_replay=True,
+    )
+    mla_only_plan = _GRAPH.FullGraphPlan(
+        desc=desc,
+        padded_rows=8,
+        tokens_per_req=1,
+        padded_tokens=8,
+        stream_ptr=101,
+        bucket_key=(8, 101),
+        bucket=mla_binding.bucket,
+        layer_bindings={1: mla_binding},
+        conv_slots_i64=slot_bufs.conv_slots_i64,
+        rec_init_slots_i64=slot_bufs.rec_init_slots_i64,
+        conv_offsets_i64=None,
+        spec_rec_slots_i64=None,
+        mla_status_slab_view=mla_status_slab,
+        direct_live_ssm=True,
+        verified_once=True,
+        group_rep_layers=[],
+        mla_layers=[(mla_layer, mla_backend)],
+        mla_live_ptrs={1: (int(kv_cache.data_ptr()), int(idx_k_cache.data_ptr()), int(idx_tail_cache.data_ptr()))},
+    )
+    with patch.dict(sys.modules, _pkg_stubs(_MODS)):
+        ok_fast, _, decoded_fast, err_fast = mla_only_ctrl._fast_preflight_replay(mla_only_plan)
+    assert ok_fast is True and err_fast is None and len(decoded_fast) == 1
+    assert getattr(decoded_fast[0][1], "is_mla", False) is True
+
+
+def test_mla_adapter_dp_row_bounds_and_ep_row_agreement():
+    """MlaDecodeLayerAdapter must enforce ABI bounds, agreed step rows, and EP [rows,-rows] agreement on MTP/DP>1."""
+    orig_calls = [0]
+    run_calls = [0]
+
+    def _make_mtp_layer():
+        layer = _make_bootstrap_mla_layer(layer_idx=45, ep_rank=0, ep_world=2, tp_rank=0, tp_size=1, is_mtp=True)
+
+        def _orig(positions, hidden_states, residual=None, post=None, comb=None):
+            orig_calls[0] += 1
+            return (hidden_states, residual, None, None)
+
+        layer.forward = _orig
+        return layer
+
+    st_ok = torch.zeros(8, dtype=torch.int32)
+    fake_binding = types.SimpleNamespace(outputs=[None, None, None, None, None, None, st_ok])
+
+    class _FakeSess:
+        def __init__(self, ep_world: int, tp_world: int):
+            self.config = types.SimpleNamespace(ep_world=ep_world, tp_world=tp_world)
+            self.pool = None
+
+        def ensure_geometry(self, *a, **k):
+            return fake_binding
+
+        def stage_step_metadata(self, *a, **k):
+            return None
+
+        def run_binding(self, binding, **k):
+            run_calls[0] += 1
+            h = k["hidden_states"]
+            return (h, h, None, None)
+
+    # 1. MTP (coord=None) under DP2+TP1+EP2: mismatched DP rows (local=3, peer=5) MUST fall back before run_binding!
+    layer_mtp = _make_mtp_layer()
+    adapter_mtp = _MODS["mega_kernel_adapter"].MlaDecodeLayerAdapter(
+        types.SimpleNamespace(session=_FakeSess(ep_world=2, tp_world=1)),
+        lambda _l: True,
+        metadata_provider=lambda _l, pos: {"active_rows": int(pos.shape[0])},
+        coordinate=lambda _l, err: err is None,
+        coordinator=None,
+        control_group="ctrl",
+        control_device="cpu",
+        max_rows_per_source=8,
+        max_total_rows=16,
+    )
+    adapter_mtp.install(layer_mtp, use_custom_op=False)
+
+    def _fake_ar_mismatch(t, op=None, group=None):
+        del op, group
+        # Simulate peer rank having rows=5 while local has rows=3 -> MAX([3, -3], [5, -5]) = [5, -3]
+        if t.numel() == 2:
+            t[0] = max(int(t[0].item()), 5)
+            t[1] = max(int(t[1].item()), -5)
+
+    with (
+        patch.object(torch.distributed, "is_initialized", return_value=True),
+        patch.object(torch.distributed, "all_reduce", side_effect=_fake_ar_mismatch),
+    ):
+        layer_mtp.forward(torch.zeros(3, dtype=torch.int32), torch.zeros(3, 4096, dtype=torch.bfloat16))
+    assert orig_calls[0] == 1 and run_calls[0] == 0
+
+    # 2. Matching DP rows (local=5, peer=5 -> [5, -5]) launches run_binding cleanly!
+    with (
+        patch.object(torch.distributed, "is_initialized", return_value=True),
+        patch.object(torch.distributed, "all_reduce", side_effect=_fake_ar_mismatch),
+    ):
+        layer_mtp.forward(torch.zeros(5, dtype=torch.int32), torch.zeros(5, 4096, dtype=torch.bfloat16))
+    assert orig_calls[0] == 1 and run_calls[0] == 1
+
+    # 3. ABI max_rows_per_source violation (rows=9 > 8) falls back cleanly via coordinate BEFORE run_binding!
+    layer_mtp.forward(torch.zeros(9, dtype=torch.int32), torch.zeros(9, 4096, dtype=torch.bfloat16))
+    assert orig_calls[0] == 2 and run_calls[0] == 1
+
+    # 4. Backbone eager MLA with coord present: rows != agreed_rows (rows=3 != agreed=8) falls back cleanly!
+    layer_bb = _make_mtp_layer()
+    coord_stub = types.SimpleNamespace(
+        gate=types.SimpleNamespace(get_step_preflight=lambda: "accept", current_step_rows=lambda: 8)
+    )
+    adapter_bb = _MODS["mega_kernel_adapter"].MlaDecodeLayerAdapter(
+        types.SimpleNamespace(session=_FakeSess(ep_world=2, tp_world=1)),
+        lambda _l: True,
+        metadata_provider=lambda _l, pos: {"active_rows": int(pos.shape[0])},
+        coordinate=lambda _l, err: err is None,
+        coordinator=coord_stub,
+        control_group="ctrl",
+        control_device="cpu",
+        max_rows_per_source=64,
+        max_total_rows=128,
+    )
+    adapter_bb.install(layer_bb, use_custom_op=False)
+    layer_bb.forward(torch.zeros(3, dtype=torch.int32), torch.zeros(3, 4096, dtype=torch.bfloat16))
+    assert orig_calls[0] == 3 and run_calls[0] == 1
+
+
+def test_lock01_mla_metadata_ndim_and_exception_coordination():
+    """LOCK-01: extract_mla_step_metadata rejects wrong ndim before unified vote; adapter coordinates all exceptions."""
+    UnsupportedDecode = _MODS["mega_kernel_adapter"].UnsupportedDecode
+    extract_mla_step_metadata = _MODS["mega_kernel_adapter"].extract_mla_step_metadata
+    layer = _make_bootstrap_mla_layer(layer_idx=1, ep_rank=0, ep_world=2, tp_rank=0, tp_size=1, is_mtp=False)
+    layer.self_attn.mla_attn.mla_attn.prefix = "l1_mla"
+    layer.self_attn.mla_attn.mla_attn.kv_cache = [torch.zeros((4, 128, 512), dtype=torch.bfloat16)]
+    layer.self_attn.indexer.k_cache.prefix = "l1_idx_k"
+    layer.self_attn.indexer.k_cache.kv_cache = [torch.zeros((4, 128, 128), dtype=torch.bfloat16)]
+    layer.self_attn.indexer.tail_cache.prefix = "l1_idx_tail"
+    layer.self_attn.indexer.tail_cache.kv_cache = [torch.zeros((4, 4, 256), dtype=torch.float32)]
+
+    def _base_meta():
+        return {
+            "l1_mla": types.SimpleNamespace(
+                num_prefills=0,
+                num_spec_decodes=0,
+                max_query_len=1,
+                num_decodes=4,
+                num_decode_tokens=4,
+                num_actual_tokens=4,
+                block_table=torch.zeros((4, 2), dtype=torch.int32),
+                seq_lens=torch.full((4,), 16, dtype=torch.int32),
+                slot_mapping=torch.arange(4, dtype=torch.int64),
+            ),
+            "l1_idx_k": types.SimpleNamespace(
+                block_table=torch.zeros((4, 2), dtype=torch.int32),
+                slot_mapping=torch.arange(4, dtype=torch.int64),
+            ),
+            "l1_idx_tail": types.SimpleNamespace(
+                block_table=torch.zeros((4, 1), dtype=torch.int32),
+                slot_mapping=torch.arange(4, dtype=torch.int64),
+                block_size=4,
+            ),
+        }
+
+    pos = torch.arange(4, dtype=torch.int32)
+    # Valid 1D vectors & 2D tables pass cleanly
+    ok = extract_mla_step_metadata(layer, _base_meta(), pos, actual_rows=4, max_rows=8)
+    assert ok["active_rows"] == 4
+
+    # 2D slot_mapping / seq_lens / positions MUST raise UnsupportedDecode
+    md_2d_slot = _base_meta()
+    md_2d_slot["l1_mla"].slot_mapping = torch.zeros((4, 1), dtype=torch.int64)
+    with pytest.raises(UnsupportedDecode, match="slot_mapping must be 1D"):
+        extract_mla_step_metadata(layer, md_2d_slot, pos, actual_rows=4, max_rows=8)
+
+    md_2d_seq = _base_meta()
+    md_2d_seq["l1_mla"].seq_lens = torch.zeros((4, 1), dtype=torch.int32)
+    with pytest.raises(UnsupportedDecode, match="seq_lens must be 1D"):
+        extract_mla_step_metadata(layer, md_2d_seq, pos, actual_rows=4, max_rows=8)
+
+    with pytest.raises(UnsupportedDecode, match="positions must be 1D"):
+        extract_mla_step_metadata(
+            layer, _base_meta(), torch.zeros((4, 1), dtype=torch.int32), actual_rows=4, max_rows=8
+        )
+
+    # 1D or 0-width block_table / idx_tail_block_table MUST raise UnsupportedDecode
+    md_1d_bt = _base_meta()
+    md_1d_bt["l1_mla"].block_table = torch.zeros((4,), dtype=torch.int32)
+    with pytest.raises(UnsupportedDecode, match="block_table must be 2D"):
+        extract_mla_step_metadata(layer, md_1d_bt, pos, actual_rows=4, max_rows=8)
+
+    md_0col_tbt = _base_meta()
+    md_0col_tbt["l1_idx_tail"].block_table = torch.zeros((4, 0), dtype=torch.int32)
+    with pytest.raises(UnsupportedDecode, match="idx_tail_block_table must be 2D"):
+        extract_mla_step_metadata(layer, md_0col_tbt, pos, actual_rows=4, max_rows=8)
+
+    # Unexpected RuntimeError inside ensure_geometry MUST route through coordinate() (never bypass group sync!)
+    coord_seen: list[Exception | None] = []
+
+    class _ExplodingSess:
+        config = types.SimpleNamespace(ep_world=2, tp_world=1)
+        pool = None
+
+        def ensure_geometry(self, *a, **k):
+            raise RuntimeError("boom_in_ensure_geometry")
+
+    def _coord(_l, err):
+        coord_seen.append(err)
+        if err is not None and not isinstance(err, UnsupportedDecode):
+            raise _COLLECTIVES.MegaKernelCollectiveError("coordinated abort") from err
+        return err is None
+
+    mtp_l = _make_bootstrap_mla_layer(layer_idx=45, ep_rank=0, ep_world=2, tp_rank=0, tp_size=1, is_mtp=True)
+    mtp_l.forward = lambda *a, **k: ("orig",)
+    adapter = _MODS["mega_kernel_adapter"].MlaDecodeLayerAdapter(
+        types.SimpleNamespace(session=_ExplodingSess()),
+        lambda _l: True,
+        metadata_provider=lambda _l, p: {"active_rows": int(p.shape[0])},
+        coordinate=_coord,
+    )
+    adapter.install(mtp_l, use_custom_op=False)
+    with pytest.raises(_COLLECTIVES.MegaKernelCollectiveError, match="coordinated abort"):
+        mtp_l.forward(torch.zeros(4, dtype=torch.int32), torch.zeros(4, 4096, dtype=torch.bfloat16))
+    assert len(coord_seen) == 1 and isinstance(coord_seen[0], RuntimeError)
+    assert "boom_in_ensure_geometry" in str(coord_seen[0])
+
+
+def test_lock02_mla_and_mtp_routed_expert_nz_nd_agreement(tmp_path: Path):
+    """LOCK-02: EP bootstrap MUST abort when any rank disagrees on routed-expert dtype or NZ vs ND layout."""
+    nz_peer = ("torch.int8", "fractal_nz", "torch.int8", "fractal_nz", "torch.float32", "torch.float32")
+    int8_dense_peer = ("torch.int8", "dense", "torch.int8", "dense", "torch.float32", "torch.float32")
+
+    with pytest.raises(RuntimeError, match="MLA routed-expert dtype/layout disagrees"):
+        _run_bootstrap_simulation(
+            tmp_path,
+            world=16,
+            tp_size=8,
+            rank=0,
+            enable_mla=True,
+            enable_mtp=False,
+            peer_mla_expert_contract=nz_peer,
+        )
+
+    with pytest.raises(RuntimeError, match="MTP routed-expert dtype/layout disagrees"):
+        _run_bootstrap_simulation(
+            tmp_path,
+            world=16,
+            tp_size=8,
+            rank=0,
+            enable_mla=False,
+            enable_mtp=True,
+            peer_mtp_expert_contract=int8_dense_peer,
+        )
+
+
+def test_lock03_mla_session_config_positional_backward_compat():
+    """LOCK-03: Legacy positional MlaSessionConfig(..., mla_mode, enable_mhc) must not bind mla_mode to tp_world."""
+    MlaSessionConfig = _MODS["mega_kernel_torch_session"].MlaSessionConfig
+    legacy = MlaSessionConfig("tp", "ep", "ta", "ea", 0, 4, torch.device("cpu"), 1, False)
+    assert legacy.mla_mode == 1
+    assert legacy.enable_mhc is False
+    assert legacy.tp_world == 0
+
+    kw_cfg = MlaSessionConfig("tp", "ep", "ta", "ea", 0, 4, torch.device("cpu"), mla_mode=1, tp_world=2)
+    assert kw_cfg.mla_mode == 1
+    assert kw_cfg.tp_world == 2
+
+
+def test_lock04_mla_cache_layout_sig_in_geometry_and_full_preflight():
+    """LOCK-04: Re-viewing cache storage at the same data_ptr() with new shape/stride must invalidate key & plan."""
+    sess_mod = _MODS["mega_kernel_torch_session"]
+    UnsupportedDecode = _MODS["mega_kernel_adapter"].UnsupportedDecode
+    dev = torch.device("cpu")
+    pool = sess_mod.SharedStepBufferPool(dev, max_cached_geometries=4, control_device=dev)
+    prepare_calls = [0]
+
+    def _fake_prepare(*a, **k):
+        prepare_calls[0] += 1
+        return types.SimpleNamespace(run=lambda: None, workspace=lambda: None, close=lambda: None)
+
+    cfg = sess_mod.MlaSessionConfig("tp", "ep", "a", "b", 0, 2, dev, tp_world=1, reduce_attn_tp=False)
+    sess = sess_mod.MegaKernelMlaTorchSession(
+        cfg, layer_idx=1, layer_ordinal=1, static_weights={}, buffer_pool=pool, op=None, prepare_fn=_fake_prepare
+    )
+
+    # Same backing storage & data_ptr(), different shape/stride views!
+    kv_storage = torch.zeros(4 * 128 * 512, dtype=torch.bfloat16)
+    kv_v1 = kv_storage.view(4, 128, 512)
+    kv_v2 = kv_storage[: 2 * 128 * 512].view(2, 128, 512)
+    assert kv_v1.data_ptr() == kv_v2.data_ptr() and kv_v1.shape != kv_v2.shape
+
+    idx_k = torch.zeros(4, 128, 128, dtype=torch.bfloat16)
+    idx_tail = torch.zeros(4, 4, 256, dtype=torch.float32)
+
+    b1 = sess.ensure_geometry(4, None, kv_cache=kv_v1, idx_k_cache=idx_k, idx_tail_cache=idx_tail, tail_bt_cols=2)
+    b1_again = sess.ensure_geometry(4, None, kv_cache=kv_v1, idx_k_cache=idx_k, idx_tail_cache=idx_tail, tail_bt_cols=2)
+    b2 = sess.ensure_geometry(4, None, kv_cache=kv_v2, idx_k_cache=idx_k, idx_tail_cache=idx_tail, tail_bt_cols=2)
+    assert b1 is b1_again
+    assert b2 is not b1 and prepare_calls[0] == 2
+
+    # FULL graph preflight must also reject same-data_ptr() layout change AND oversized idx_tail_block_table width!
+    mla_layer = _make_bootstrap_mla_layer(layer_idx=1, ep_rank=0, ep_world=2, tp_rank=0, tp_size=1, is_mtp=False)
+    mla_layer.self_attn.mla_attn.mla_attn.kv_cache = [kv_v1]
+    mla_layer.self_attn.mla_attn.mla_attn.prefix = "l1_mla"
+    mla_layer.self_attn.indexer.k_cache.kv_cache = [idx_k]
+    mla_layer.self_attn.indexer.k_cache.prefix = "l1_idx_k"
+    mla_layer.self_attn.indexer.tail_cache.kv_cache = [idx_tail]
+    mla_layer.self_attn.indexer.tail_cache.prefix = "l1_idx_tail"
+
+    plan = _GRAPH.FullGraphPlan(
+        desc=types.SimpleNamespace(cg_mode=types.SimpleNamespace(name="FULL"), num_reqs=4, num_tokens=4),
+        padded_rows=4,
+        tokens_per_req=1,
+        padded_tokens=4,
+        stream_ptr=0,
+        bucket_key=(4, 0),
+        bucket=b1.bucket,
+        layer_bindings={1: b1},
+        conv_slots_i64=torch.zeros(4, dtype=torch.int64),
+        rec_init_slots_i64=torch.zeros(4, dtype=torch.int64),
+        conv_offsets_i64=None,
+        spec_rec_slots_i64=None,
+        mla_layers=[(mla_layer, types.SimpleNamespace(session=sess))],
+        mla_live_ptrs={1: (int(kv_v1.data_ptr()), int(idx_k.data_ptr()), int(idx_tail.data_ptr()))},
+        mla_live_layouts={1: _GRAPH.MegaKernelGraphController._mla_live_cache_layout(kv_v1, idx_k, idx_tail)},
+    )
+    ctrl_stub = _GRAPH.MegaKernelGraphController.__new__(_GRAPH.MegaKernelGraphController)
+    good_meta = {
+        "kv_cache": kv_v1,
+        "idx_k_cache": idx_k,
+        "idx_tail_cache": idx_tail,
+        "block_table": torch.zeros((4, 2), dtype=torch.int32),
+        "idx_block_table": torch.zeros((4, 2), dtype=torch.int32),
+        "idx_tail_block_table": torch.zeros((4, 1), dtype=torch.int32),
+    }
+    ctrl_stub._validate_mla_plan_metadata(plan, mla_layer, good_meta)
+
+    bad_layout_meta = dict(good_meta, kv_cache=kv_v2)
+    with pytest.raises(UnsupportedDecode, match="cache layout changed"):
+        ctrl_stub._validate_mla_plan_metadata(plan, mla_layer, bad_layout_meta)
+
+    bad_tail_cols_meta = dict(good_meta, idx_tail_block_table=torch.zeros((4, 4), dtype=torch.int32))
+    with pytest.raises(UnsupportedDecode, match="idx_tail_block_table width exceeds"):
+        ctrl_stub._validate_mla_plan_metadata(plan, mla_layer, bad_tail_cols_meta)
+
+
+def test_lock05_mla_repeatable_executor_bootstrap_coordination(tmp_path: Path):
+    """LOCK-05: Missing repeatable executor (prepare_fn=None) on ANY rank must abort ALL EP ranks via agree_or_abort."""
+    seen_phases: list[tuple[str, Exception | None]] = []
+
+    def _recording_agree(local_err, _dev, _grp, phase, **_kw):
+        seen_phases.append((phase, local_err))
+        if phase == "MLA/MTP repeatable executor extension bootstrap":
+            # Simulate peer rank reporting missing repeatable executor even when local rank has one!
+            if local_err is not None:
+                raise _COLLECTIVES.MegaKernelCollectiveError(f"{phase} failed") from local_err
+
+    # 1. Local rank lacks repeatable executor -> caught & coordinated via agree_or_abort before installing adapters!
+    with pytest.raises(_COLLECTIVES.MegaKernelCollectiveError, match="repeatable executor"):
+        _run_bootstrap_simulation(
+            tmp_path,
+            world=16,
+            tp_size=8,
+            rank=0,
+            enable_mla=True,
+            enable_mtp=True,
+            mla_prepare_fn=None,
+            agree_or_abort_hook=_recording_agree,
+        )
+    assert any(p == "MLA/MTP repeatable executor extension bootstrap" and err is not None for p, err in seen_phases)
+
+    # 2. Local rank has repeatable executor, peer rank lacks it -> agree_or_abort aborts before MLA/MTP install!
+    def _peer_missing_agree(local_err, _dev, _grp, phase, **_kw):
+        if phase == "MLA/MTP repeatable executor extension bootstrap":
+            raise _COLLECTIVES.MegaKernelCollectiveError("peer missing repeatable executor")
+
+    with pytest.raises(_COLLECTIVES.MegaKernelCollectiveError, match="peer missing repeatable executor"):
+        _run_bootstrap_simulation(
+            tmp_path,
+            world=16,
+            tp_size=8,
+            rank=0,
+            enable_mla=True,
+            enable_mtp=True,
+            mla_prepare_fn=_DEFAULT_MLA_PREPARE,
+            agree_or_abort_hook=_peer_missing_agree,
+        )
+
+
+def test_reg01_and_lock01a_v2_padded_num_decodes_and_tail_ring_cap_bounds():
+    """REG-01 + LOCK-01-A: Accept V2 padded num_decodes==max_rows; reject bad counts and out-of-range tail_ring_cap."""
+    UnsupportedDecode = _MODS["mega_kernel_adapter"].UnsupportedDecode
+    extract_mla_step_metadata = _MODS["mega_kernel_adapter"].extract_mla_step_metadata
+    layer = _make_bootstrap_mla_layer(layer_idx=1, ep_rank=0, ep_world=2, tp_rank=0, tp_size=1, is_mtp=False)
+    layer.self_attn.mla_attn.mla_attn.prefix = "l1_mla"
+    layer.self_attn.mla_attn.mla_attn.kv_cache = [torch.zeros((4, 128, 512), dtype=torch.bfloat16)]
+    layer.self_attn.indexer.k_cache.prefix = "l1_idx_k"
+    layer.self_attn.indexer.k_cache.kv_cache = [torch.zeros((4, 128, 128), dtype=torch.bfloat16)]
+    layer.self_attn.indexer.tail_cache.prefix = "l1_idx_tail"
+    layer.self_attn.indexer.tail_cache.kv_cache = [torch.zeros((4, 4, 256), dtype=torch.float32)]
+
+    def _v2_meta(*, actual_rows: int, num_decodes: int, num_decode_tokens: int, tail_bs: object = 4):
+        return {
+            "l1_mla": types.SimpleNamespace(
+                num_prefills=0,
+                num_spec_decodes=0,
+                max_query_len=1,
+                num_decodes=num_decodes,
+                num_decode_tokens=num_decode_tokens,
+                num_actual_tokens=actual_rows,
+                block_table=torch.zeros((32, 4), dtype=torch.int32),
+                seq_lens=torch.full((32,), 64, dtype=torch.int32),
+                slot_mapping=torch.arange(32, dtype=torch.int64),
+            ),
+            "l1_idx_k": types.SimpleNamespace(
+                block_table=torch.zeros((32, 4), dtype=torch.int32),
+                slot_mapping=torch.arange(32, dtype=torch.int64),
+            ),
+            "l1_idx_tail": types.SimpleNamespace(
+                block_table=torch.zeros((32, 1), dtype=torch.int32),
+                slot_mapping=torch.arange(32, dtype=torch.int64),
+                block_size=tail_bs,
+            ),
+        }
+
+    pos32 = torch.arange(32, dtype=torch.int32)
+    # REG-01: Real V2 FULL_DECODE_ONLY padded batches set num_decodes=padded(32), num_actual_tokens=20/12
+    for active in (20, 12):
+        meta = extract_mla_step_metadata(
+            layer,
+            _v2_meta(actual_rows=active, num_decodes=32, num_decode_tokens=32),
+            pos32,
+            actual_rows=active,
+            max_rows=32,
+        )
+        assert meta["active_rows"] == active and meta["tail_ring_cap"] == 4
+
+    # Mismatched num_decodes or num_decodes != num_decode_tokens MUST still reject!
+    with pytest.raises(UnsupportedDecode, match="num_decodes"):
+        extract_mla_step_metadata(
+            layer, _v2_meta(actual_rows=20, num_decodes=25, num_decode_tokens=25), pos32, actual_rows=20, max_rows=32
+        )
+    with pytest.raises(UnsupportedDecode, match="disagrees with num_decode_tokens"):
+        extract_mla_step_metadata(
+            layer, _v2_meta(actual_rows=20, num_decodes=32, num_decode_tokens=20), pos32, actual_rows=20, max_rows=32
+        )
+
+    # LOCK-01-A: tail_ring_cap <= 0, > int32 max, bool, or > idx_tail_cache.shape[1] MUST reject before vote!
+    for bad_cap in (0, -1, 2**31, True, 8):
+        with pytest.raises(UnsupportedDecode, match="tail_ring_cap"):
+            extract_mla_step_metadata(
+                layer,
+                _v2_meta(actual_rows=20, num_decodes=32, num_decode_tokens=32, tail_bs=bad_cap),
+                pos32,
+                actual_rows=20,
+                max_rows=32,
+            )
+
+
+def test_lock01b_and_red01_mla_adapter_input_validation_and_coord_row_sync():
+    """LOCK-01-B + RED-01: Validate input shapes/dtypes before coordinate(); skip extra row AR when coord agreed."""
+    UnsupportedDecode = _MODS["mega_kernel_adapter"].UnsupportedDecode
+    layer = _make_bootstrap_mla_layer(layer_idx=1, ep_rank=0, ep_world=2, tp_rank=0, tp_size=1, is_mtp=False)
+    orig_calls = [0]
+    layer.forward = lambda pos, h, r=None, p=None, c=None: (
+        orig_calls.__setitem__(0, orig_calls[0] + 1) or (h, r, p, c)
+    )
+
+    st_ok = torch.zeros(8, dtype=torch.int32)
+    fake_binding = types.SimpleNamespace(
+        x_buf=torch.zeros((4, 4096), dtype=torch.bfloat16),
+        outputs=[None, None, None, None, None, None, st_ok],
+    )
+    run_calls = [0]
+
+    class _FakeSess:
+        config = types.SimpleNamespace(ep_world=2, tp_world=1, enable_mhc=True)
+        pool = None
+
+        def ensure_geometry(self, *a, **k):
+            return fake_binding
+
+        def stage_step_metadata(self, *a, **k):
+            return None
+
+        def run_binding(self, binding, **k):
+            run_calls[0] += 1
+            return (k["hidden_states"], k["residual"], k["post"], k["comb"])
+
+    coord_errs: list[Exception | None] = []
+    coord_stub = types.SimpleNamespace(
+        gate=types.SimpleNamespace(get_step_preflight=lambda: "accept", current_step_rows=lambda: 4)
+    )
+    adapter = _MODS["mega_kernel_adapter"].MlaDecodeLayerAdapter(
+        types.SimpleNamespace(session=_FakeSess()),
+        lambda _l: True,
+        metadata_provider=lambda _l, pos: {"active_rows": int(pos.shape[0])},
+        coordinate=lambda _l, err: (coord_errs.append(err) or (err is None)),
+        coordinator=coord_stub,
+        control_group="ctrl",
+        control_device="cpu",
+    )
+    adapter.install(layer, use_custom_op=False)
+
+    pos = torch.arange(4, dtype=torch.int32)
+    good_h = torch.zeros((4, 4096), dtype=torch.bfloat16)
+    good_r = torch.zeros((4, 4, 4096), dtype=torch.bfloat16)
+    good_p = torch.zeros((4, 4, 1), dtype=torch.float32)
+    good_c = torch.zeros((4, 4, 4), dtype=torch.float32)
+
+    # LOCK-01-B: Wrong hidden width, residual shape, post shape, and comb dtype must fail before coordinate!
+    layer.forward(pos, torch.zeros((4, 4095), dtype=torch.bfloat16), good_r, good_p, good_c)
+    layer.forward(pos, good_h, torch.zeros((4, 4096), dtype=torch.bfloat16), good_p, good_c)
+    layer.forward(pos, good_h, good_r, torch.zeros((4, 2), dtype=torch.float32), good_c)
+    layer.forward(pos, good_h, good_r, good_p, torch.zeros((4, 4, 4), dtype=torch.bfloat16))
+    assert len(coord_errs) == 4 and all(isinstance(e, UnsupportedDecode) for e in coord_errs)
+    assert run_calls[0] == 0 and orig_calls[0] == 4
+
+    # RED-01: Valid backbone MLA with coord already agreeing rows=4 MUST skip redundant [rows,-rows] all_reduce!
+    ar_numels: list[int] = []
+    with (
+        patch.object(torch.distributed, "is_initialized", return_value=True),
+        patch.object(
+            torch.distributed, "all_reduce", side_effect=lambda t, op=None, group=None: ar_numels.append(t.numel())
+        ),
+    ):
+        layer.forward(pos, good_h, good_r, good_p, good_c)
+    assert run_calls[0] == 1
+    assert ar_numels == [1]  # ONLY the 1-int status check, ZERO 2-int [rows, -rows] all_reduce!
+
+
+def test_lock04a_multirank_mla_full_graph_disables_uncoordinated_fast_replay():
+    """LOCK-04-A: Multi-rank (world > 1) FULL graph plans with MLA layers MUST NOT use uncoordinated fast replay."""
+    plan_mla = _GRAPH.FullGraphPlan(
+        desc="d_mla",
+        padded_rows=4,
+        tokens_per_req=1,
+        padded_tokens=4,
+        stream_ptr=0,
+        bucket_key=(4, 0),
+        bucket=types.SimpleNamespace(),
+        layer_bindings={},
+        conv_slots_i64=torch.zeros(4, dtype=torch.int64),
+        rec_init_slots_i64=torch.zeros(4, dtype=torch.int64),
+        conv_offsets_i64=None,
+        spec_rec_slots_i64=None,
+        direct_live_ssm=True,
+        verified_once=True,
+        mla_layers=[(types.SimpleNamespace(layer_idx=1, layer_kind="mla"), types.SimpleNamespace())],
+    )
+    plan_kda_only = _GRAPH.FullGraphPlan(
+        desc="d_kda",
+        padded_rows=4,
+        tokens_per_req=1,
+        padded_tokens=4,
+        stream_ptr=0,
+        bucket_key=(4, 0),
+        bucket=types.SimpleNamespace(),
+        layer_bindings={},
+        conv_slots_i64=torch.zeros(4, dtype=torch.int64),
+        rec_init_slots_i64=torch.zeros(4, dtype=torch.int64),
+        conv_offsets_i64=None,
+        spec_rec_slots_i64=None,
+        direct_live_ssm=True,
+        verified_once=True,
+        mla_layers=[],
+    )
+
+    def _make_ctrl(world: int):
+        ctrl = _GRAPH.MegaKernelGraphController(
+            runner=types.SimpleNamespace(model_state=types.SimpleNamespace(attn_metadata={})),
+            gate=types.SimpleNamespace(),
+            coordinator=None,
+            pool=types.SimpleNamespace(
+                device=torch.device("cpu"),
+                get_agree_scratch=lambda: torch.zeros(1, dtype=torch.int32),
+                _mark_sessions_failed=lambda: None,
+            ),
+            layer_entries=[],
+            abi=types.SimpleNamespace(max_rows_per_source=16, max_total_rows=64),
+            world=world,
+            control_device=torch.device("cpu"),
+            control_group="ctrl",
+            dp_size=1,
+            manager_cls=type("_MgrL4", (), {"capture": lambda *a: None, "run_fullgraph": lambda *a: None}),
+            direct_live_ssm=True,
+            fast_full_graph_replay=True,
+        )
+        ctrl._plans["d_mla"] = plan_mla
+        ctrl._plans["d_kda"] = plan_kda_only
+        ctrl._captured_mk_descs.add("d_mla")
+        ctrl._captured_mk_descs.add("d_kda")
+        return ctrl
+
+    plan_mla.mla_status_slab_view = torch.zeros(8, dtype=torch.int32)
+    plan_kda_only.status_slab_view = torch.zeros(8, dtype=torch.int32)
+
+    ctrl_w2 = _make_ctrl(world=2)
+    assert ctrl_w2._can_use_uncoordinated_fast_replay(plan_mla) is False
+    assert ctrl_w2.is_verified_fast_replay("d_mla") is False
+    assert ctrl_w2._can_use_uncoordinated_fast_replay(plan_kda_only) is True
+    assert ctrl_w2.is_verified_fast_replay("d_kda") is True
+
+    # _commit_replay on multi-rank MLA MUST NOT populate _verified_fast_descs!
+    with patch.object(_GRAPH.dist, "all_reduce", lambda t, op=None, group=None: None):
+        ctrl_w2._commit_replay(plan_mla, [], force_sync_status=True)
+        ctrl_w2._commit_replay(plan_kda_only, [], force_sync_status=True)
+    assert "d_mla" not in ctrl_w2._verified_fast_descs
+    assert ctrl_w2._is_verified_fast_desc("d_mla") is False
+    assert "d_kda" in ctrl_w2._verified_fast_descs
+
+    # If plan_mla is lost on one rank, is_verified_fast_replay MUST NOT return True (never skips agreement)!
+    ctrl_w2._plans.pop("d_mla")
+    with pytest.raises(_COLLECTIVES.MegaKernelCollectiveError, match="lost its live plan"):
+        ctrl_w2.is_verified_fast_replay("d_mla")
+
+    ctrl_w1 = _make_ctrl(world=1)
+    assert ctrl_w1._can_use_uncoordinated_fast_replay(plan_mla) is True
+    assert ctrl_w1.is_verified_fast_replay("d_mla") is True
+
+
+def test_reg02_single_layer_benchmark_rejects_piecewise_cudagraph(tmp_path: Path):
+    """REG-02: MLA single_layer_benchmark must require eager mode (cudagraph_mode == NONE), rejecting PIECEWISE."""
+    with pytest.raises(ValueError, match="single_layer_benchmark requires eager mode"):
+        _run_bootstrap_simulation(
+            tmp_path,
+            world=16,
+            tp_size=8,
+            rank=0,
+            enable_mla=True,
+            cudagraph_mode_name="PIECEWISE",
+            enforce_eager=False,
+            bench_layer=3,
+        )

@@ -23,6 +23,7 @@ from vllm_ascend.models.glm5next.mega_kernel_abi import (
     SHARED_FIELDS,
     ReviewedAbi,
     StepIdentity,
+    _is_nz,
     aligned_copy,
     check_abi_tensor,
     expert_bank_digest,
@@ -174,6 +175,8 @@ def _build_mla_session_config(
     is_mtp = bool(getattr(layer, "is_mtp_layer", False))
     enable_mhc = bool(getattr(layer, "mhc", False)) and not is_mtp
     eff_tp_size = ep_world if tp_size is None else int(tp_size)
+    if eff_tp_size < 1 or eff_tp_size > ep_world or ep_world % eff_tp_size != 0:
+        raise ValueError(f"MLA tp_size={eff_tp_size} must evenly divide ep_world={ep_world}")
     return MlaSessionConfig(
         tp_group_name=tp_name,
         ep_group_name=ep_name,
@@ -182,6 +185,7 @@ def _build_mla_session_config(
         ep_rank=ep_rank,
         ep_world=ep_world,
         compute_device=device,
+        tp_world=eff_tp_size,
         mla_mode=int(mla_mode),
         enable_mhc=enable_mhc,
         reduce_attn_tp=(eff_tp_size > 1),
@@ -422,18 +426,8 @@ def bootstrap(runner: Any, config_path: str):
                 raise ValueError("supply a reviewed manifest or explicitly accept a loaded-weight observation")
             manifest_raw = b""
             manifest = None
-        enable_mla_req = _opt_bool(cfg, "enable_mla", False)
-        enable_mtp_req = _opt_bool(cfg, "enable_mtp", False)
-        enable_mla = enable_mla_req and dp_size == 1
-        enable_mtp = enable_mtp_req and dp_size == 1
-        if dp_size > 1 and (enable_mla_req or enable_mtp_req):
-            logger.warning(
-                "MegaKernel MLA/MTP currently requires TP == EP (dp_size=1); skipping MLA/MTP takeover under "
-                "DP=%d TP=%d EP=%d (KDA layers remain active)",
-                dp_size,
-                tp_size,
-                world,
-            )
+        enable_mla = _opt_bool(cfg, "enable_mla", False)
+        enable_mtp = _opt_bool(cfg, "enable_mtp", False)
         mla_mode_raw = cfg.get("mla_mode", 1)
         if type(mla_mode_raw) is not int or mla_mode_raw != 1:
             raise ValueError(f"mla_mode must be integer 1 (FULL_MLA), got {mla_mode_raw!r}")
@@ -450,7 +444,7 @@ def bootstrap(runner: Any, config_path: str):
         if bench_cfg is not None:
             if not isinstance(bench_cfg, dict):
                 raise ValueError("single_layer_benchmark must be an object")
-            if use_full_graph:
+            if use_full_graph or cg_mode_name != "NONE":
                 raise ValueError(
                     "single_layer_benchmark requires eager mode (cudagraph_mode NONE / enforce_eager=True)"
                 )
@@ -907,7 +901,42 @@ def bootstrap(runner: Any, config_path: str):
     all_layer_backends = list(layer_backends)
     mla_adapters: list[tuple[Any, Any]] = []
     if enable_mla or enable_mtp:
-        mla_op, mla_prepare_fn = load_torch_mla_extension()
+
+        def _mla_routed_expert_contract(weights: dict[str, Any]) -> tuple[Any, ...]:
+            up = weights["routed_gate_up_weight"]
+            down = weights["routed_down_weight"]
+            up_scale = weights.get("routed_gate_up_scale")
+            down_scale = weights.get("routed_down_scale")
+            return (
+                str(up.dtype),
+                "fractal_nz" if _is_nz(up) else "dense",
+                str(down.dtype),
+                "fractal_nz" if _is_nz(down) else "dense",
+                str(up_scale.dtype) if isinstance(up_scale, torch.Tensor) else None,
+                str(down_scale.dtype) if isinstance(down_scale, torch.Tensor) else None,
+            )
+
+        local_mla_ext_error = None
+        mla_op = None
+        mla_prepare_fn = None
+        try:
+            mla_op, mla_prepare_fn = load_torch_mla_extension()
+            if mla_prepare_fn is None:
+                raise RuntimeError(
+                    "MLA/MTP MegaKernel requires a torch extension with repeatable executor support "
+                    "(supports_repeatable_executor() == True)"
+                )
+        except Exception as exc:
+            local_mla_ext_error = exc
+        agree_or_abort(
+            local_mla_ext_error,
+            control_device,
+            control,
+            "MLA/MTP repeatable executor extension bootstrap",
+            scratch=pool.get_agree_scratch(),
+        )
+        if local_mla_ext_error is not None:
+            raise local_mla_ext_error
         kda_heads_bank = int(layers[0].self_attn.local_num_heads) if layers else 8
         _MLA_REPLICATED_FIELDS = (
             "attn_hc_fn",
@@ -945,7 +974,16 @@ def bootstrap(runner: Any, config_path: str):
             for mla_layer in mla_layers:
                 local_mla_error = None
                 mla_rep_digest = b""
+                mla_shared_width = 0
+                mla_expert_contract: tuple[Any, ...] = ()
                 try:
+                    mla_attn = mla_layer.self_attn
+                    mla_model_heads = getattr(mla_attn, "num_heads", None)
+                    if type(mla_model_heads) is int and int(mla_attn.num_local_heads) * tp_size != mla_model_heads:
+                        raise ValueError("MLA layer TP head shard disagrees with DPxTP=EP topology")
+                    mla_attn_tp_rank = getattr(mla_attn, "tp_rank", None)
+                    if type(mla_attn_tp_rank) is int and mla_attn_tp_rank != tp_rank:
+                        raise ValueError("MLA layer tp_rank disagrees with DPxTP=EP topology")
                     m_weights = map_mla_static_weights(
                         mla_layer,
                         ep_rank=rank,
@@ -955,6 +993,14 @@ def bootstrap(runner: Any, config_path: str):
                         full_mla=(mla_mode_cfg == 1),
                     )
                     m_weights = _reuse_or_align_weights(m_weights, device, check_abi_tensor, aligned_copy)
+                    mla_shared_width = int(m_weights["shared_down_weight"].shape[1])
+                    mla_expert_contract = _mla_routed_expert_contract(m_weights)
+                    validate_shared_expert_tp_layout(
+                        mla_layer,
+                        tp_rank=tp_rank,
+                        tp_size=tp_size,
+                        local_shared_width=mla_shared_width,
+                    )
                     mla_rep_fields = [
                         (name, m_weights[name])
                         for name in _MLA_REPLICATED_FIELDS
@@ -970,6 +1016,7 @@ def bootstrap(runner: Any, config_path: str):
                         ep_rank=rank,
                         ep_world=world,
                         device=device,
+                        tp_size=tp_size,
                         mla_mode=mla_mode_cfg,
                         kda_heads_for_bank=kda_heads_bank,
                     )
@@ -995,6 +1042,23 @@ def bootstrap(runner: Any, config_path: str):
                 )
                 if local_mla_error is not None:
                     raise local_mla_error
+                all_mla_contracts: list[Any] = [None] * world
+                dist.all_gather_object(all_mla_contracts, (mla_shared_width, mla_expert_contract), group=control)
+                all_mla_shared_widths = [item[0] for item in all_mla_contracts]
+                all_mla_expert_contracts = [item[1] for item in all_mla_contracts]
+                mla_tp0_widths = all_mla_shared_widths[:tp_size]
+                if any(
+                    all_mla_shared_widths[d * tp_size : (d + 1) * tp_size] != mla_tp0_widths for d in range(dp_size)
+                ):
+                    raise RuntimeError(
+                        f"startup MLA shared-expert widths disagree across TP/DP replicas on layer "
+                        f"{mla_layer.layer_idx}"
+                    )
+                if len(set(all_mla_expert_contracts)) != 1:
+                    raise RuntimeError(
+                        f"startup MLA routed-expert dtype/layout disagrees across EP ranks on layer "
+                        f"{mla_layer.layer_idx}: {all_mla_expert_contracts}"
+                    )
                 digest_agreement(
                     mla_rep_digest,
                     control_device,
@@ -1049,6 +1113,8 @@ def bootstrap(runner: Any, config_path: str):
                             coordinator=coordinator,
                             control_group=control,
                             control_device=control_device,
+                            max_rows_per_source=abi.max_rows_per_source,
+                            max_total_rows=abi.max_total_rows,
                         ),
                     )
                 )
@@ -1059,7 +1125,16 @@ def bootstrap(runner: Any, config_path: str):
             for mtp_block in mtp_blocks:
                 local_mtp_error = None
                 mtp_rep_digest = b""
+                mtp_shared_width = 0
+                mtp_expert_contract: tuple[Any, ...] = ()
                 try:
+                    mtp_attn = mtp_block.self_attn
+                    mtp_model_heads = getattr(mtp_attn, "num_heads", None)
+                    if type(mtp_model_heads) is int and int(mtp_attn.num_local_heads) * tp_size != mtp_model_heads:
+                        raise ValueError("MTP layer TP head shard disagrees with DPxTP=EP topology")
+                    mtp_attn_tp_rank = getattr(mtp_attn, "tp_rank", None)
+                    if type(mtp_attn_tp_rank) is int and mtp_attn_tp_rank != tp_rank:
+                        raise ValueError("MTP layer tp_rank disagrees with DPxTP=EP topology")
                     mtp_weights = map_mla_static_weights(
                         mtp_block,
                         ep_rank=rank,
@@ -1069,6 +1144,14 @@ def bootstrap(runner: Any, config_path: str):
                         full_mla=(mla_mode_cfg == 1),
                     )
                     mtp_weights = _reuse_or_align_weights(mtp_weights, device, check_abi_tensor, aligned_copy)
+                    mtp_shared_width = int(mtp_weights["shared_down_weight"].shape[1])
+                    mtp_expert_contract = _mla_routed_expert_contract(mtp_weights)
+                    validate_shared_expert_tp_layout(
+                        mtp_block,
+                        tp_rank=tp_rank,
+                        tp_size=tp_size,
+                        local_shared_width=mtp_shared_width,
+                    )
                     mtp_rep_fields = [
                         (name, mtp_weights[name])
                         for name in _MLA_REPLICATED_FIELDS
@@ -1084,6 +1167,7 @@ def bootstrap(runner: Any, config_path: str):
                         ep_rank=rank,
                         ep_world=world,
                         device=device,
+                        tp_size=tp_size,
                         mla_mode=mla_mode_cfg,
                         kda_heads_for_bank=kda_heads_bank,
                     )
@@ -1109,6 +1193,23 @@ def bootstrap(runner: Any, config_path: str):
                 )
                 if local_mtp_error is not None:
                     raise local_mtp_error
+                all_mtp_contracts: list[Any] = [None] * world
+                dist.all_gather_object(all_mtp_contracts, (mtp_shared_width, mtp_expert_contract), group=control)
+                all_mtp_shared_widths = [item[0] for item in all_mtp_contracts]
+                all_mtp_expert_contracts = [item[1] for item in all_mtp_contracts]
+                mtp_tp0_widths = all_mtp_shared_widths[:tp_size]
+                if any(
+                    all_mtp_shared_widths[d * tp_size : (d + 1) * tp_size] != mtp_tp0_widths for d in range(dp_size)
+                ):
+                    raise RuntimeError(
+                        f"startup MTP shared-expert widths disagree across TP/DP replicas on layer "
+                        f"{mtp_block.layer_idx}"
+                    )
+                if len(set(all_mtp_expert_contracts)) != 1:
+                    raise RuntimeError(
+                        f"startup MTP routed-expert dtype/layout disagrees across EP ranks on layer "
+                        f"{mtp_block.layer_idx}: {all_mtp_expert_contracts}"
+                    )
                 digest_agreement(
                     mtp_rep_digest,
                     control_device,
@@ -1126,6 +1227,8 @@ def bootstrap(runner: Any, config_path: str):
                             coordinate=coordinate,
                             control_group=control,
                             control_device=control_device,
+                            max_rows_per_source=abi.max_rows_per_source,
+                            max_total_rows=abi.max_total_rows,
                         ),
                     )
                 )

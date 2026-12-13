@@ -405,7 +405,7 @@ def bootstrap(runner: Any, config_path: str):
         direct_live_ssm = _opt_bool(cfg, "direct_live_ssm", False)
         fast_full_graph_replay = _opt_bool(cfg, "fast_full_graph_replay", False)
         skip_steady_state_step_agreement = _opt_bool(cfg, "skip_steady_state_step_agreement", fast_full_graph_replay)
-        dp_async_status_check = _opt_bool(cfg, "dp_async_status_check", False)
+        dp_async_status_check = _opt_bool(cfg, "dp_async_status_check", fast_full_graph_replay)
         status_check_interval = cfg.get("status_check_interval", 0)
         if type(status_check_interval) is not int or status_check_interval < 0:
             raise ValueError("status_check_interval must be a non-negative integer")

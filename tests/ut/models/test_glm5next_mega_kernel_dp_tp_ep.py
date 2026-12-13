@@ -277,6 +277,7 @@ def _run_bootstrap_simulation(
     cudagraph_mode_name: str = "FULL_DECODE_ONLY",
     enforce_eager: bool = False,
     fast_full_graph_replay: bool = True,
+    dp_async_status_check: bool | None = None,
     bench_layer: int | None = None,
 ):
     dp_size = world // tp_size
@@ -346,6 +347,8 @@ def _run_bootstrap_simulation(
         "fast_full_graph_replay": fast_full_graph_replay,
         "skip_steady_state_step_agreement": fast_full_graph_replay,
     }
+    if dp_async_status_check is not None:
+        cfg_dict["dp_async_status_check"] = dp_async_status_check
     if bench_layer is not None:
         cfg_dict["single_layer_benchmark"] = {
             "layer": bench_layer,
@@ -515,7 +518,7 @@ def test_bootstrap_dp2_tp8_ep16_and_mla_isolation(tmp_path: Path):
     # Graph controller uses unified single-collective EP agreement under DP > 1
     ctrl = runner._megakernel_graph_controller
     assert ctrl is not None and ctrl.dp_size == 2
-    assert ctrl.dp_async_status_check is False
+    assert ctrl.dp_async_status_check is True
     assert gate._steady_state_predicate is None
     assert gate._skip_non_decode_predicate is None
     assert gate._dp_execute_gate is None
@@ -526,6 +529,19 @@ def test_bootstrap_dp2_tp8_ep16_and_mla_isolation(tmp_path: Path):
         ctrl.can_skip_non_decode_step_agreement(types.SimpleNamespace(cg_mode=types.SimpleNamespace(name="NONE")))
         is False
     )
+
+    # Explicit opt-out keeps strict synchronous per-step status checks under fast_full_graph_replay=True
+    _, runner_sync, _, _ = _run_bootstrap_simulation(
+        tmp_path,
+        world=16,
+        tp_size=8,
+        rank=11,
+        cudagraph_mode_name="FULL_DECODE_ONLY",
+        enforce_eager=False,
+        fast_full_graph_replay=True,
+        dp_async_status_check=False,
+    )
+    assert runner_sync._megakernel_graph_controller.dp_async_status_check is False
 
     # Targeting an MLA layer for single-layer benchmark under DP=2 must be rejected cleanly
     with pytest.raises(ValueError, match="invalid single-layer benchmark config"):

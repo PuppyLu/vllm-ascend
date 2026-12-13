@@ -604,8 +604,6 @@ def _build_controller_harness(
             "recurrent_state",
             "cu_seqlens",
             "state_indices",
-            "external_route_ids",
-            "external_route_weights",
         )
     }
     attrs = {k: 1 for k in abi_mod.INT_ATTR_NAMES} | {k: 1e-5 for k in abi_mod.FLOAT_ATTR_NAMES}
@@ -1950,8 +1948,6 @@ def test_full_graph_zero_copy_consecutive_layers_and_mla_boundary() -> None:
             "recurrent_state",
             "cu_seqlens",
             "state_indices",
-            "external_route_ids",
-            "external_route_weights",
         )
     }
     attrs = {k: 1 for k in abi_mod.INT_ATTR_NAMES} | {k: 1e-5 for k in abi_mod.FLOAT_ATTR_NAMES}

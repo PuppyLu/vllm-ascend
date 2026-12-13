@@ -186,8 +186,6 @@ class SessionAndPoolTests(unittest.TestCase):
                 "recurrent_state",
                 "cu_seqlens",
                 "state_indices",
-                "external_route_ids",
-                "external_route_weights",
             )
         }
 
@@ -512,8 +510,6 @@ class SessionAndPoolTests(unittest.TestCase):
             recurrent_state=torch.zeros(4, 1, 128, 128, dtype=torch.float32),
             cu_seqlens=torch.tensor([0, 1], dtype=torch.int32),
             state_indices=torch.tensor([[0, 0], [1, 1]], dtype=torch.int32),
-            external_route_ids=None,
-            external_route_weights=None,
         )
         identity = self.module.StepIdentity(0, 1, self.model_digest, "d" * 64)
         with (

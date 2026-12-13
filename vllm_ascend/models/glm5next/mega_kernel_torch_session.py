@@ -1666,8 +1666,6 @@ class MegaKernelTorchSession:
                     "recurrent_state",
                     "cu_seqlens",
                     "state_indices",
-                    "external_route_ids",
-                    "external_route_weights",
                 )
             }
         if self._attrs is None:
@@ -2038,7 +2036,7 @@ class MegaKernelTorchSession:
         validated_step: bool = False,
         capture_routes: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Backward-compatible single-call entrypoint accepting a full 47-tensor dict."""
+        """Backward-compatible single-call entrypoint accepting a full 45-tensor dict."""
         if validated_step is not True:
             raise ValueError("MC2 requires per-step scheduler and input attestation")
         if hasattr(identity, "validate"):

@@ -63,8 +63,6 @@ MC2_INPUT_NAMES = (
     "g_projection_scale",
     "o_projection_scale",
     "f_projection_scale",
-    "external_route_ids",
-    "external_route_weights",
 )
 
 ATTR_NAMES = (

@@ -360,8 +360,6 @@ class DecodeMetadataTests(unittest.TestCase):
             "recurrent_state",
             "cu_seqlens",
             "state_indices",
-            "external_route_ids",
-            "external_route_weights",
         }
         static_weights = {name: 1 for name in module.MC2_INPUT_NAMES if name not in dynamic_names}
         votes = []
@@ -417,8 +415,6 @@ class DecodeMetadataTests(unittest.TestCase):
             "recurrent_state",
             "cu_seqlens",
             "state_indices",
-            "external_route_ids",
-            "external_route_weights",
         }
         static_weights = {name: 1 for name in module.MC2_INPUT_NAMES if name not in dynamic_names}
         physical = torch.zeros(8, 384, 3, dtype=torch.bfloat16)[::2]
@@ -495,8 +491,6 @@ class DecodeMetadataTests(unittest.TestCase):
             "recurrent_state",
             "cu_seqlens",
             "state_indices",
-            "external_route_ids",
-            "external_route_weights",
         }
         static_weights = {name: 1 for name in module.MC2_INPUT_NAMES if name not in dynamic_names}
         votes = []
@@ -520,8 +514,9 @@ class DecodeMetadataTests(unittest.TestCase):
             result = backend(self.layer, None, self.hidden, self.residual, self.post, self.comb, decode)
         self.assertEqual(len(result), 4)
         self.assertEqual(validated, [True])
-        self.assertIsNone(seen["external_route_ids"])
-        self.assertIsNone(seen["external_route_weights"])
+        self.assertEqual(len(seen), 45)
+        self.assertNotIn("external_route_ids", seen)
+        self.assertNotIn("external_route_weights", seen)
         self.assertIs(seen["x"], self.residual)
         self.assertIs(seen["post_h_out"], self.hidden)
         self.assertIs(seen["state_indices"], decode.state_indices)

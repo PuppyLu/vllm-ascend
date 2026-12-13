@@ -215,8 +215,6 @@ def full_lifecycle_worker(rank, size, rendezvous, inboxes, response):
                 "recurrent_state",
                 "cu_seqlens",
                 "state_indices",
-                "external_route_ids",
-                "external_route_weights",
             )
         }
         attrs = {
@@ -362,9 +360,7 @@ def full_lifecycle_worker(rank, size, rendezvous, inboxes, response):
                     hc_post=lambda out, res, p, c: out + res[:, 0, :],
                     forward=make_orig(i),
                 )
-                backend = adapter.MegaKernelModelBackend(
-                    sess, static_weights, attrs, lambda actual_layer, d: "step-id"
-                )
+                backend = adapter.MegaKernelModelBackend(sess, static_weights, attrs, lambda actual_layer, d: "step-id")
                 backend.session.bridge = SimpleNamespace(stage_limit=28)
                 layers.append(layer)
                 entries.append((layer, backend))
@@ -401,7 +397,11 @@ def full_lifecycle_worker(rank, size, rendezvous, inboxes, response):
                     prev_hits = [lyr._megakernel_stats["hits"] for lyr in layers]
                     for lyr in layers:
                         h, res, post, comb = lyr.forward(None, h, res, post, comb)
-                    return "fused" if all(lyr._megakernel_stats["hits"] == prev + 1 for lyr, prev in zip(layers, prev_hits)) else "original"
+                    return (
+                        "fused"
+                        if all(lyr._megakernel_stats["hits"] == prev + 1 for lyr, prev in zip(layers, prev_hits))
+                        else "original"
+                    )
 
             gate = scheduler.V2SchedulerEvidence(Runner, capture_guard=lambda: True)
             step_scratch = pool.get_step_contract_scratch()
@@ -488,8 +488,10 @@ def full_lifecycle_worker(rank, size, rendezvous, inboxes, response):
                         elif target == "preflight_exc":
                             if rank == 1:
                                 if mode == "exc":
+
                                     def _fail_geom(*args, **kwargs):
                                         raise RuntimeError("injected preflight failure")
+
                                     layers[2]._megakernel_session.ensure_geometry = _fail_geom
                                 else:
                                     layers[2]._megakernel_session.ensure_geometry = orig_ensure_geometry
@@ -611,7 +613,7 @@ def full_lifecycle_worker(rank, size, rendezvous, inboxes, response):
                         out_tag = runner.execute_model(sched, dummy_run=(phase == "dummy"))
                     except collectives.MegaKernelCollectiveError:
                         out_tag = "aborted"
-                    if out_tag == "fused" and all(l._megakernel_stats["hits"] > 0 for l in layers):
+                    if out_tag == "fused" and all(lyr._megakernel_stats["hits"] > 0 for lyr in layers):
                         if phase == "decode":
                             # Only check committed caches when step succeeded on decode.
                             for sl in slots:
@@ -627,7 +629,9 @@ def full_lifecycle_worker(rank, size, rendezvous, inboxes, response):
                     if rank == size - 1 and phase == "decode":
                         time.sleep(0.015)
                     if rank == 0:
-                        output_queue.put((kind, request, (out_tag, [l._megakernel_stats["group_fallback"] for l in layers])))
+                        output_queue.put(
+                            (kind, request, (out_tag, [lyr._megakernel_stats["group_fallback"] for lyr in layers]))
+                        )
         finally:
             if output_thread is not None:
                 output_queue.put(None)
@@ -694,7 +698,7 @@ def _run_full_lifecycle(context, directory):
                         sp = response.get(timeout=40)
                         assert sp == ("sample", req, "sampled"), (size, req, sp)
 
-            # Scenario B: Asymmetric rank-1 failures (fallback, prepare abort, preflight abort, final-layer abort, commit abort).
+            # Scenario B: Asymmetric rank-1 failures (fallback, prepare/preflight/final-layer/commit aborts).
             scenario_b = (
                 (("inject", "preflight_err", "eplb", []), "ok"),
                 (("execute", "decode", "fallback-step", [0]), ("original", [1, 1, 1, 1])),

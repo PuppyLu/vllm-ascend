@@ -65,8 +65,6 @@ class MegaKernelAbiTest(unittest.TestCase):
             "g_projection_scale",
             "o_projection_scale",
             "f_projection_scale",
-            "external_route_ids",
-            "external_route_weights",
         ]
         expected_attrs = [
             "hc_mult",

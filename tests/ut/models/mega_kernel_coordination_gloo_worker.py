@@ -104,7 +104,9 @@ def check_final_output_coordination(rank, world_size):
         with (
             patch.dict(sys.modules, {mhc_name: mhc}),
             patch.object(adapter, "MC2_INPUT_NAMES", small_input_names),
-            patch.object(adapter, "aligned_empty", lambda shape, dtype, device: torch.empty(shape, dtype=dtype, device=device)),
+            patch.object(
+                adapter, "aligned_empty", lambda shape, dtype, device: torch.empty(shape, dtype=dtype, device=device)
+            ),
         ):
             for mode in ("none", "post", "contract", "sync"):
                 state["mode"] = mode
@@ -346,8 +348,6 @@ def run(rank, rendezvous, world_size):
                 "recurrent_state",
                 "cu_seqlens",
                 "state_indices",
-                "external_route_ids",
-                "external_route_weights",
             )
         }
         attrs = {

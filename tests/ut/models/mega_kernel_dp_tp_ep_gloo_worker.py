@@ -228,6 +228,8 @@ def _make_sched_step(*, req_prefix: str, actual_rows: int, physical_rows: int):
         num_reqs_after_padding=physical_rows,
         num_computed_tokens_np=np.full(actual_rows, 16, dtype=np.int32),
         is_padding=torch.arange(physical_rows) >= actual_rows,
+        input_ids=torch.zeros(physical_rows, dtype=torch.int64),
+        positions=torch.zeros(physical_rows, dtype=torch.int64),
     )
     return sched_out, req_state, desc, batch
 
@@ -736,8 +738,963 @@ def _worker(rank: int, world_size: int, tp_size: int, store_file: str, header_pa
             except RuntimeError as exc:
                 rep_shared_rejected = "disagrees with TP size" in str(exc) or "enable_shared_expert_dp" in str(exc)
             assert rep_shared_rejected, f"rank {rank} failed to reject replicated shared experts under TP>1 (MK-05)"
+
+        # 6. Unified DP single-collective protocol & DP-01..DP-12 real multiprocess Gloo verification!
+        # Separate native DP-column groups (per tp_rank), TP groups, EP control, and cross-DP embed group (DP-12).
+        dp_col_groups = [
+            dist.new_group(ranks=[d * tp_size + t for d in range(dp_size)], backend="gloo") for t in range(tp_size)
+        ]
+        dp_col_group = dp_col_groups[tp_rank]
+        cross_dp_embed_group = dist.new_group(ranks=list(range(world_size)), backend="gloo")
+        unified_scratch = torch.zeros(
+            coord_mod.dp_unified_step_scratch_numel(dp_size, tp_size), dtype=torch.int32, device=dev
+        )
+
+        # 6a. agree_dp_step_unified direct real Gloo matrix (DP-11)
+        fp_dp0 = coord_mod.compute_tp_batch_fingerprint_words(
+            4, [f"a{i}" for i in range(4)], np.full(4, 10, dtype=np.int64), np.ones(4, dtype=np.int32)
+        )
+        fp_dp1 = coord_mod.compute_tp_batch_fingerprint_words(
+            2, ["b0", "b1"], np.full(2, 20, dtype=np.int64), np.ones(2, dtype=np.int32)
+        )
+        my_fp = fp_dp0 if dp_rank == 0 else fp_dp1
+        dec_ok = coord_mod.agree_dp_step_unified(
+            is_dummy=False,
+            accepted=True,
+            execution_mode="full_graph",
+            rows=32,
+            tokens_per_req=1,
+            padded_tokens=32,
+            max_rows_per_source=64,
+            max_total_rows=512,
+            world=world_size,
+            dp_size=dp_size,
+            tp_size=tp_size,
+            dp_rank=dp_rank,
+            device=dev,
+            ep_group=control,
+            need_sync_status=(rank == 0),  # rank 0 wants sync -> ALL ranks must agree need_sync_status=True!
+            tp_fingerprint_words=my_fp if tp_size > 1 else None,
+            scratch=unified_scratch,
+        )
+        assert dec_ok == coord_mod.DpUnifiedStepDecision(True, 32, False, True, True), (rank, dec_ok)
+
+        # Cross-DP physical_rows mismatch -> unanimous fallback
+        dec_row_bad = coord_mod.agree_dp_step_unified(
+            is_dummy=False,
+            accepted=True,
+            execution_mode="full_graph",
+            rows=32 if dp_rank == 0 else 16,
+            tokens_per_req=1,
+            padded_tokens=32 if dp_rank == 0 else 16,
+            max_rows_per_source=64,
+            max_total_rows=512,
+            world=world_size,
+            dp_size=dp_size,
+            tp_size=tp_size,
+            dp_rank=dp_rank,
+            device=dev,
+            ep_group=control,
+            need_sync_status=False,
+            tp_fingerprint_words=my_fp if tp_size > 1 else None,
+            scratch=unified_scratch,
+        )
+        assert dec_row_bad.accepted is False
+
+        if tp_size > 1:
+            # Intra-TP mismatch on DP1 only -> ALL ranks (incl. DP0!) fall back cleanly in ONE EP Gloo!
+            bad_fp = (
+                coord_mod.compute_tp_batch_fingerprint_words(
+                    2, ["b0", "bX"], np.full(2, 20, dtype=np.int64), np.ones(2, dtype=np.int32)
+                )
+                if rank == world_size - 1
+                else my_fp
+            )
+            dec_tp_bad = coord_mod.agree_dp_step_unified(
+                is_dummy=False,
+                accepted=True,
+                execution_mode="full_graph",
+                rows=32,
+                tokens_per_req=1,
+                padded_tokens=32,
+                max_rows_per_source=64,
+                max_total_rows=512,
+                world=world_size,
+                dp_size=dp_size,
+                tp_size=tp_size,
+                dp_rank=dp_rank,
+                device=dev,
+                ep_group=control,
+                need_sync_status=False,
+                tp_fingerprint_words=bad_fp,
+                scratch=unified_scratch,
+            )
+            assert dec_tp_bad.accepted is False, (rank, dec_tp_bad)
+
+        # 6b. Full V2 runner lifecycle with unified DP vote + MegaKernelGraphController (DP-01/02/04/05/06/07/12)
+        ep_gloo_counts = [0]
+        orig_all_reduce = dist.all_reduce
+
+        def _counting_all_reduce(tensor, op=dist.ReduceOp.SUM, group=None, async_op=False):
+            if group is control:
+                ep_gloo_counts[0] += 1
+            return orig_all_reduce(tensor, op=op, group=group, async_op=async_op)
+
+        class _V2Mgr:
+            def __init__(self, model_runner):
+                self.model_runner = model_runner
+                self.use_aux_hidden_state_outputs = False
+                self.orig_run_calls = 0
+
+            def capture(self, *a, **k):
+                return None
+
+            def run_fullgraph(self, desc):
+                # Simulates FULL ACLGraph replay containing VocabParallelEmbedding + MegaKernel
+                if tp_size > 1:
+                    dist.all_reduce(torch.ones(1, dtype=torch.int32, device=dev), group=tp_group)
+                dist.all_reduce(torch.ones(1, dtype=torch.int32, device=dev), group=cross_dp_embed_group)
+                self.orig_run_calls += 1
+                self.model_runner.status_slab.zero_()
+                if self.model_runner.inject_bad_status_on_run:
+                    self.model_runner.status_slab[3] = 7
+                return torch.zeros(desc.num_tokens, 16)
+
+        class _V2ModelState:
+            def __init__(self, r):
+                self._r = r
+                self.attn_metadata = {}
+                self.supports_mm_inputs = False
+                self.inputs_embeds = None
+
+            def prepare_attn(self, batch):
+                self.attn_metadata = self._r.next_attn_metadata
+
+            def dummy_inputs_embeds(self, nt, input_ids=None):
+                self._r.dummy_embeds_calls += 1
+                if self._r.uses_inputs_embeds:
+                    dist.all_reduce(torch.ones(1, dtype=torch.int32, device=dev), group=cross_dp_embed_group)
+                return torch.full((nt, 16), 2.0, dtype=torch.bfloat16)
+
+            def prepare_inputs_embeds(self, scheduled_encoder_inputs, input_batch, req_states):
+                self._r.active_embeds_calls += 1
+                if self._r.uses_inputs_embeds:
+                    dist.all_reduce(torch.ones(1, dtype=torch.int32, device=dev), group=cross_dp_embed_group)
+                return torch.full((input_batch.num_tokens_after_padding, 16), 4.0, dtype=torch.bfloat16)
+
+            def prepare_inputs(self, batch, req_states):
+                self._r.ms_prepare_inputs_calls += 1
+                if self._r.raise_in_ms_prepare:
+                    raise RuntimeError("fallback model_state.prepare_inputs boom")
+                return {}
+
+            def prepare_dummy_inputs(self, nr, nt):
+                self._r.ms_prepare_dummy_calls += 1
+                if self._r.raise_in_ms_prepare_dummy:
+                    raise RuntimeError("dummy model_state.prepare_dummy_inputs boom")
+                out = {"positions": torch.zeros(3, nt, dtype=torch.int64)}
+                if self._r.stale_key_dummy_override and self.inputs_embeds is not None:
+                    out["inputs_embeds"] = self.inputs_embeds[:nt]
+                elif self._r.uses_inputs_embeds:
+                    out["inputs_embeds"] = self.dummy_inputs_embeds(nt)
+                return out
+
+        class _V2Runner:
+            uses_inputs_embeds = False
+            is_first_pp_rank = True
+            vllm_config = NS(
+                model_config=NS(enforce_eager=False),
+                compilation_config=NS(cudagraph_mode=NS(name="FULL_DECODE_ONLY")),
+            )
+
+            def __init__(self):
+                self.dp_size = dp_size
+                self.model_state = _V2ModelState(self)
+                self.cudagraph_manager = _V2Mgr(self)
+                self.req_states = NS()
+                self.input_buffers = NS(
+                    input_ids=torch.zeros(64, dtype=torch.int64),
+                    positions=torch.zeros(64, dtype=torch.int64),
+                )
+                self.raise_before_dispatch = False
+                self.raise_in_make_dummy = False
+                self.raise_in_prepare = False
+                self.raise_in_ms_prepare = False
+                self.raise_in_ms_prepare_dummy = False
+                self.ms_prepare_inputs_calls = 0
+                self.ms_prepare_dummy_calls = 0
+                self.dummy_embeds_calls = 0
+                self.active_embeds_calls = 0
+                self.uses_inputs_embeds = False
+                self.stale_key_dummy_override = False
+                self.last_model_inputs = None
+                self.zero_token_dispatch = False
+                self.skip_attn_direct_nonfull_dummy = False
+                self.inject_bad_status_on_run = False
+                self.next_attn_metadata = {}
+                self.status_slab = torch.zeros(16, dtype=torch.int32)
+                self.forward_entered = 0
+                self.eager_fallback_entered = 0
+
+            def model(self, **kw):
+                self.last_model_inputs = kw
+                self.eager_fallback_entered += 1
+                if tp_size > 1:
+                    dist.all_reduce(torch.ones(1, dtype=torch.int32, device=dev), group=tp_group)
+                dist.all_reduce(torch.ones(1, dtype=torch.int32, device=dev), group=cross_dp_embed_group)
+                return torch.zeros(self._desc.num_tokens, 16)
+
+            def dispatch_cg_and_sync_dp(self, dummy_run: bool):
+                # Real upstream DP-column group collective (separate from EP control!)
+                dp_sync = torch.tensor([0 if dummy_run else 1], dtype=torch.int32, device=dev)
+                dist.all_reduce(dp_sync, op=dist.ReduceOp.SUM, group=dp_col_group)
+                if self.zero_token_dispatch:
+                    return (NS(name="NONE"), NS(num_tokens=0))
+                return (self._desc.cg_mode, self._desc)
+
+            def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc):
+                if self.raise_in_prepare:
+                    raise ValueError("active prepare_inputs boom")
+                return self._batch
+
+            def prepare_dummy_attn(self, input_batch, valid_state_slots=False):
+                return ((), None)
+
+            def execute_model(self, scheduler_output, dummy_run=False, is_profile=False):
+                if is_profile or (not dummy_run and getattr(scheduler_output, "total_num_scheduled_tokens", 1) == 0):
+                    return ("early_exit", None)
+                if self.raise_before_dispatch:
+                    raise ValueError("pre-dispatch boom")
+                cg_mode, batch_desc = self.dispatch_cg_and_sync_dp(dummy_run)
+                if getattr(batch_desc, "num_tokens", 1) == 0:
+                    return ("zero_token_exit", None)
+                if not dummy_run:
+                    batch = self.prepare_inputs(scheduler_output, self._req_state, batch_desc)
+                    self.model_state.prepare_attn(batch)
+                    if self.uses_inputs_embeds:
+                        self.model_state.prepare_inputs_embeds(None, batch, self.req_states)
+                else:
+                    if self.raise_in_make_dummy:
+                        raise RuntimeError("InputBatch.make_dummy boom")
+                    dummy_batch = NS(is_dummy=True, is_padding=torch.ones(batch_desc.num_tokens, dtype=torch.bool))
+                    if self.skip_attn_direct_nonfull_dummy:
+                        # DP-12: direct non-FULL skip-attention dummy bypasses prepare_dummy_attn/prepare_dummy_inputs
+                        self.model_state.prepare_inputs(dummy_batch, self.req_states)
+                    else:
+                        self.prepare_dummy_attn(dummy_batch)
+                        if self.uses_inputs_embeds:
+                            self.model_state.dummy_inputs_embeds(batch_desc.num_tokens)
+                if cg_mode.name == "FULL":
+                    self.cudagraph_manager.run_fullgraph(batch_desc)
+                else:
+                    extra_nf = (
+                        self.model_state.prepare_inputs(batch, self.req_states)
+                        if not dummy_run
+                        else (
+                            {}
+                            if self.skip_attn_direct_nonfull_dummy
+                            else self.model_state.prepare_dummy_inputs(batch_desc.num_reqs, batch_desc.num_tokens)
+                        )
+                    )
+                    self.model(**(extra_nf if isinstance(extra_nf, dict) else {}))
+                self.forward_entered += 1
+                return ("ok", u_gate.is_pure_decode(), u_gate.current_step_reason())
+
+        u_local_heads = 2
+        conv_t = torch.zeros(16, 3, u_local_heads * 384, dtype=torch.bfloat16)
+        rec_t = torch.zeros(16, u_local_heads, 128, 128, dtype=torch.float32)
+        kda_l0 = NS(
+            layer_idx=0,
+            num_hidden_layers=60,
+            layer_kind="kda",
+            _mlp_is_moe=True,
+            mhc=True,
+            is_mtp_layer=False,
+            is_sequence_parallel=False,
+            mlp=NS(enable_eplb=False),
+            self_attn=NS(
+                prefix="l0",
+                pcp_size=1,
+                kv_cache=(conv_t, rec_t),
+                num_heads=u_local_heads * tp_size,
+                local_num_heads=u_local_heads,
+                head_dim=128,
+            ),
+        )
+        kda_l2 = NS(
+            layer_idx=2,
+            num_hidden_layers=60,
+            layer_kind="kda",
+            _mlp_is_moe=True,
+            mhc=True,
+            is_mtp_layer=False,
+            is_sequence_parallel=False,
+            mlp=NS(enable_eplb=False),
+            self_attn=NS(
+                prefix="l2",
+                pcp_size=1,
+                kv_cache=(conv_t, rec_t),
+                num_heads=u_local_heads * tp_size,
+                local_num_heads=u_local_heads,
+                head_dim=128,
+            ),
+        )
+        u_runner = _V2Runner()
+        u_gate = sched_mod.V2SchedulerEvidence(_V2Runner, capture_guard=lambda: True)
+        u_gate.install()
+        u_pool = NS(
+            device=dev,
+            get_agree_scratch=lambda: torch.zeros(1, dtype=torch.int32),
+            get_preflight_scratch=lambda: torch.zeros(1, dtype=torch.int32),
+            _mark_sessions_failed=lambda: None,
+            unpin_all_geometries=lambda: None,
+        )
+        graph_mod = _STACK["mega_kernel_graph"]
+        u_ctrl = graph_mod.MegaKernelGraphController(
+            runner=u_runner,
+            gate=u_gate,
+            coordinator=None,
+            pool=u_pool,
+            layer_entries=[
+                (kda_l0, NS(validate_static_once=lambda lyr: None)),
+                (kda_l2, NS(validate_static_once=lambda lyr: None)),
+            ],
+            abi=NS(max_rows_per_source=64, max_total_rows=512),
+            world=world_size,
+            control_device=dev,
+            control_group=control,
+            dp_size=dp_size,
+            manager_cls=_V2Mgr,
+            direct_live_ssm=True,
+            fast_full_graph_replay=True,
+            dp_async_status_check=True,
+            status_check_interval=0,
+        )
+        u_ctrl.install()
+        u_seq = [0]
+
+        def _u_agree(**kw):
+            dec = coord_mod.agree_dp_step_unified(
+                **kw,
+                max_rows_per_source=64,
+                max_total_rows=512,
+                world=world_size,
+                dp_size=dp_size,
+                tp_size=tp_size,
+                dp_rank=dp_rank,
+                device=dev,
+                ep_group=control,
+                scratch=unified_scratch,
+            )
+            if dec.accepted:
+                u_seq[0] += 1
+            return dec
+
+        u_gate.set_dp_unified_agreement(_u_agree, tp_size=tp_size)
+        u_gate.set_dp_preflight_hook(u_ctrl.prepare_dp_unified_preflight)
+        u_gate.attach_dp_step_hooks(u_runner)
+        try:
+
+            class _HashDesc:
+                def __init__(self, mode_name: str, num_reqs: int, num_tokens: int):
+                    self.cg_mode = NS(name=mode_name)
+                    self.num_ubatches = 1
+                    self.num_active_loras = 0
+                    self.num_reqs = num_reqs
+                    self.num_tokens = num_tokens
+                    self.uniform_token_count = 1
+
+            full_desc = _HashDesc("FULL", 8, 8)
+            none_desc = _HashDesc("NONE", 4, 4)
+            u_plan = graph_mod.FullGraphPlan(
+                desc=full_desc,
+                padded_rows=8,
+                tokens_per_req=1,
+                padded_tokens=8,
+                stream_ptr=0,
+                bucket_key=(8, 1),
+                bucket=NS(set_active_rows=lambda n: None),
+                layer_bindings={},
+                conv_slots_i64=torch.zeros(8, dtype=torch.int64),
+                rec_init_slots_i64=torch.zeros(8, dtype=torch.int64),
+                conv_offsets_i64=None,
+                spec_rec_slots_i64=None,
+                layer_slot_groups={0: "g0", 2: "g0"},
+                slot_groups={
+                    "g0": graph_mod.SlotGroupBuffers(
+                        conv_slots_i64=torch.zeros(8, dtype=torch.int64),
+                        rec_init_slots_i64=torch.zeros(8, dtype=torch.int64),
+                        conv_offsets_i64=None,
+                        spec_rec_slots_i64=None,
+                        state_indices_i32=torch.full((8, 2), -1, dtype=torch.int32),
+                    )
+                },
+                status_slab_view=u_runner.status_slab,
+                direct_live_ssm=True,
+                verified_once=False,
+                replay_count=0,
+                group_rep_layers=[(kda_l0, None)],
+                rep_live_ptrs={
+                    0: (int(conv_t.data_ptr()), int(rec_t.data_ptr())),
+                    2: (int(conv_t.data_ptr()), int(rec_t.data_ptr())),
+                },
+            )
+            u_ctrl._plans[full_desc] = u_plan
+
+            def _make_valid_meta(actual_n: int):
+                s = torch.arange(actual_n, dtype=torch.int64)
+                q = torch.arange(actual_n + 1, dtype=torch.int32)
+                m = NS(
+                    pcp_context=None,
+                    num_prefills=0,
+                    num_spec_decodes=0,
+                    num_decodes=actual_n,
+                    num_actual_tokens=actual_n,
+                    num_decode_tokens=actual_n,
+                    non_spec_query_start_loc=q,
+                    non_spec_decode_metadata=NS(causal_conv1d=NS(cache_indices=s)),
+                    non_spec_state_indices_tensor=s,
+                )
+                return {"l0": m, "l2": m}
+
+            actual_n = 5 if dp_rank == 0 else 3
+            s_out, r_st, _, b_in = _make_sched_step(req_prefix=f"u{dp_rank}", actual_rows=actual_n, physical_rows=8)
+            u_runner._req_state, u_runner._desc, u_runner._batch = r_st, full_desc, b_in
+            u_runner.next_attn_metadata = _make_valid_meta(actual_n)
+
+            with patch.object(dist, "all_reduce", side_effect=_counting_all_reduce):
+                # Step 1 (unverified plan): 1 unified pre-forward EP Gloo + 1 step-1 sync status EP Gloo = 2 total!
+                ep_gloo_counts[0] = 0
+                res1 = u_runner.execute_model(s_out, dummy_run=False, is_profile=False)
+                assert res1[0] == "ok" and res1[1] is True, (rank, res1)
+                assert ep_gloo_counts[0] == 2, (rank, ep_gloo_counts[0])
+                assert u_plan.verified_once is True and u_plan.replay_count == 1 and u_seq[0] == 1
+
+                # Step 2 (verified plan, dp_async_status_check=True): EXACTLY 1 EP Gloo total!
+                ep_gloo_counts[0] = 0
+                res2 = u_runner.execute_model(s_out, dummy_run=False, is_profile=False)
+                assert res2[0] == "ok" and res2[1] is True, (rank, res2)
+                assert ep_gloo_counts[0] == 1, f"expected 1 steady-state EP Gloo, got {ep_gloo_counts[0]}"
+                assert u_plan.replay_count == 2 and u_seq[0] == 2
+
+                # DP-01: Rank 1 has bad post-prepare_inputs attn_metadata -> 2 EP Gloo (unified vote + CR-11 barrier),
+                # ALL ranks fall back cleanly and prepare_inputs runs exactly once (cached from barrier)!
+                ep_gloo_counts[0] = 0
+                ms_before = u_runner.ms_prepare_inputs_calls
+                u_runner.next_attn_metadata = {} if rank == 1 else _make_valid_meta(actual_n)
+                res_bad_meta = u_runner.execute_model(s_out, dummy_run=False, is_profile=False)
+                assert res_bad_meta[1] is False and ep_gloo_counts[0] == 2, (rank, res_bad_meta, ep_gloo_counts[0])
+                assert u_runner.ms_prepare_inputs_calls == ms_before + 1
+                assert u_plan.replay_count == 2  # fallback must NOT increment replay_count!
+                u_runner.next_attn_metadata = _make_valid_meta(actual_n)
+
+                # CR-11: Rejected FULL step where active rank 0 raises inside model_state.prepare_inputs ->
+                # ALL ranks abort cleanly and ZERO ranks enter model forward or graph replay!
+                ep_gloo_counts[0] = 0
+                eager_before = u_runner.eager_fallback_entered
+                orig_before_cr11 = u_runner.cudagraph_manager.orig_run_calls
+                u_runner.next_attn_metadata = {} if rank == 1 else _make_valid_meta(actual_n)
+                u_runner.raise_in_ms_prepare = rank == 0
+                caught_cr11 = False
+                try:
+                    u_runner.execute_model(s_out, dummy_run=False, is_profile=False)
+                except coord_mod.MegaKernelCollectiveError:
+                    caught_cr11 = True
+                assert caught_cr11 and ep_gloo_counts[0] == 2, (rank, caught_cr11, ep_gloo_counts[0])
+                assert u_runner.eager_fallback_entered == eager_before
+                assert u_runner.cudagraph_manager.orig_run_calls == orig_before_cr11
+                u_runner.raise_in_ms_prepare = False
+                u_runner.next_attn_metadata = _make_valid_meta(actual_n)
+
+                # DP-02a / CR-01:
+                # (1) Uncaptured native desc missing from _plans & _captured_mk_descs -> unanimous clean fallback
+                # (2) Captured MK desc (in _captured_mk_descs) losing its live plan on rank 1 -> coordinated abort!
+                ep_gloo_counts[0] = 0
+                if rank == 1:
+                    u_ctrl._plans.pop(full_desc)
+                res_no_plan = u_runner.execute_model(s_out, dummy_run=False, is_profile=False)
+                assert res_no_plan[1] is False and ep_gloo_counts[0] == 2, (rank, res_no_plan, ep_gloo_counts[0])
+                assert u_plan.replay_count == 2
+                # Mark full_desc captured with MK while plan is missing on rank 1 -> ALL abort, 0 graph runs!
+                ep_gloo_counts[0] = 0
+                orig_runs_before = u_runner.cudagraph_manager.orig_run_calls
+                u_ctrl._captured_mk_descs.add(full_desc)
+                caught_missing_mk = False
+                try:
+                    u_runner.execute_model(s_out, dummy_run=False, is_profile=False)
+                except coord_mod.MegaKernelCollectiveError:
+                    caught_missing_mk = True
+                assert caught_missing_mk and ep_gloo_counts[0] == 1
+                assert u_runner.cudagraph_manager.orig_run_calls == orig_runs_before
+                u_ctrl._captured_mk_descs.discard(full_desc)
+                if rank == 1:
+                    u_ctrl._plans[full_desc] = u_plan
+
+                # DP-02b: Rank 1 has verified_once=False while peers verified -> global sync -> ALL 2 Gloo!
+                ep_gloo_counts[0] = 0
+                if rank == 1:
+                    u_plan.verified_once = False
+                res_skew = u_runner.execute_model(s_out, dummy_run=False, is_profile=False)
+                assert res_skew[1] is True and ep_gloo_counts[0] == 2 and u_plan.verified_once is True
+                assert u_plan.replay_count == 3
+
+                # DP-04 + DP-12: zero-token descriptor exit -> 0 EP Gloo votes!
+                ep_gloo_counts[0] = 0
+                u_runner.zero_token_dispatch = True
+                assert u_runner.execute_model(s_out, dummy_run=False, is_profile=False)[0] == "zero_token_exit"
+                assert ep_gloo_counts[0] == 0
+                u_runner.zero_token_dispatch = False
+
+                # DP-12: frameless capture prepare_dummy_inputs -> 0 EP Gloo votes!
+                ep_gloo_counts[0] = 0
+                u_runner.model_state.prepare_dummy_inputs(8, 8)
+                assert ep_gloo_counts[0] == 0
+
+                # Mixed active + dummy FULL step -> 2 EP Gloo (unified vote + CR-11 fallback prep barrier)!
+                ep_gloo_counts[0] = 0
+                res_mix = u_runner.execute_model(s_out, dummy_run=(dp_rank == 1), is_profile=False)
+                assert res_mix[1] is False and res_mix[2] == "full_graph_eager_fallback" and ep_gloo_counts[0] == 2, (
+                    rank,
+                    res_mix,
+                    ep_gloo_counts[0],
+                )
+
+                # CR-11 (mixed active + dummy FULL): active rank 0 raises in fallback model_state.prepare_inputs ->
+                # ALL ranks (incl. dummy DP1!) abort with 0 model forward calls!
+                ep_gloo_counts[0] = 0
+                eager_before_mix = u_runner.eager_fallback_entered
+                u_runner.raise_in_ms_prepare = rank == 0
+                caught_cr11_mix = False
+                try:
+                    u_runner.execute_model(s_out, dummy_run=(dp_rank == 1), is_profile=False)
+                except coord_mod.MegaKernelCollectiveError:
+                    caught_cr11_mix = True
+                assert caught_cr11_mix and ep_gloo_counts[0] == 2
+                assert u_runner.eager_fallback_entered == eager_before_mix
+                u_runner.raise_in_ms_prepare = False
+
+                # CR-11 + CR-12 (uses_inputs_embeds=True, mixed active/dummy FULL):
+                # (a) Healthy mixed FULL with stale buffer (1.0) vs fresh active (4.0) & dummy (2.0):
+                #     active gets 4.0, dummy gets 2.0 + 3D positions with 1 embed & 1 prepare call!
+                u_runner.uses_inputs_embeds = True
+                u_runner.model_state.inputs_embeds = torch.ones(64, 16, dtype=torch.bfloat16)
+                de_before = u_runner.dummy_embeds_calls
+                pdi_before = u_runner.ms_prepare_dummy_calls
+                res_mm_mix = u_runner.execute_model(s_out, dummy_run=(dp_rank == 1), is_profile=False)
+                assert res_mm_mix[1] is False and res_mm_mix[2] == "full_graph_eager_fallback"
+                if dp_rank == 0:
+                    assert float(u_runner.last_model_inputs["inputs_embeds"][0, 0]) == 4.0
+                else:
+                    assert u_runner.dummy_embeds_calls == de_before + 1
+                    assert u_runner.ms_prepare_dummy_calls == pdi_before + 1
+                    assert u_runner.last_model_inputs["positions"].shape == (3, 8)
+                    assert float(u_runner.last_model_inputs["inputs_embeds"][0, 0]) == 2.0
+
+                # (a2) CR-12: Non-FULL (NONE) dummy returning stale inputs_embeds key (1.0) without calling helper ->
+                #      cached override replaces stale key with fresh 2.0 from dummy_inputs_embeds!
+                u_runner._desc = none_desc
+                u_runner.stale_key_dummy_override = True
+                res_nf_stale = u_runner.execute_model(s_out, dummy_run=(dp_rank == 1), is_profile=False)
+                assert res_nf_stale[1] is False
+                if dp_rank == 1:
+                    assert float(u_runner.last_model_inputs["inputs_embeds"][0, 0]) == 2.0
+                    assert u_runner.last_model_inputs["positions"].shape == (3, 4)
+                u_runner.stale_key_dummy_override = False
+
+                # (a3) CR-11: All-active ACCEPTED eager (NONE) step with uses_inputs_embeds=True where rank 0
+                #      raises in model_state.prepare_inputs -> ALL ranks abort BEFORE embeddings or forward!
+                s_e, r_e, _, b_e = _make_sched_step(req_prefix=f"e{dp_rank}", actual_rows=4, physical_rows=4)
+                u_runner._req_state, u_runner._batch = r_e, b_e
+                eager_before_acc = u_runner.eager_fallback_entered
+                ae_before_acc = u_runner.active_embeds_calls
+                u_runner.raise_in_ms_prepare = rank == 0
+                caught_acc_eager = False
+                try:
+                    u_runner.execute_model(s_e, dummy_run=False, is_profile=False)
+                except coord_mod.MegaKernelCollectiveError:
+                    caught_acc_eager = True
+                assert caught_acc_eager
+                assert u_runner.eager_fallback_entered == eager_before_acc
+                assert u_runner.active_embeds_calls == ae_before_acc
+                u_runner.raise_in_ms_prepare = False
+                u_runner._req_state, u_runner._desc, u_runner._batch = r_st, full_desc, b_in
+
+                # (b) Dummy-only prepare_dummy_inputs exception with uses_inputs_embeds=True on FULL ->
+                #     ALL ranks abort BEFORE embeddings or forward!
+                eager_before_d = u_runner.eager_fallback_entered
+                de_before_d = u_runner.dummy_embeds_calls
+                ae_before_d = u_runner.active_embeds_calls
+                u_runner.raise_in_ms_prepare_dummy = rank == world_size - 1
+                caught_dummy_full = False
+                try:
+                    u_runner.execute_model(s_out, dummy_run=(dp_rank == 1), is_profile=False)
+                except coord_mod.MegaKernelCollectiveError:
+                    caught_dummy_full = True
+                assert caught_dummy_full
+                assert u_runner.eager_fallback_entered == eager_before_d
+                assert u_runner.dummy_embeds_calls == de_before_d
+                assert u_runner.active_embeds_calls == ae_before_d
+                u_runner.raise_in_ms_prepare_dummy = False
+
+                # (c) Dummy-only prepare_dummy_inputs exception on non-FULL (NONE) with uses_inputs_embeds=True ->
+                #     ALL ranks abort BEFORE embeddings or forward!
+                u_runner._desc = none_desc
+                eager_before_nf = u_runner.eager_fallback_entered
+                de_before_nf = u_runner.dummy_embeds_calls
+                ae_before_nf = u_runner.active_embeds_calls
+                u_runner.raise_in_ms_prepare_dummy = rank == world_size - 1
+                caught_dummy_nf_mm = False
+                try:
+                    u_runner.execute_model(s_out, dummy_run=(dp_rank == 1), is_profile=False)
+                except coord_mod.MegaKernelCollectiveError:
+                    caught_dummy_nf_mm = True
+                assert caught_dummy_nf_mm
+                assert u_runner.eager_fallback_entered == eager_before_nf
+                assert u_runner.dummy_embeds_calls == de_before_nf
+                assert u_runner.active_embeds_calls == ae_before_nf
+                u_runner.raise_in_ms_prepare_dummy = False
+
+                # (d) Dummy-only prepare_dummy_inputs exception on non-FULL (NONE) with uses_inputs_embeds=False ->
+                #     ALL ranks abort in 1 EP Gloo with 0 forward calls!
+                u_runner.uses_inputs_embeds = False
+                ep_gloo_counts[0] = 0
+                eager_before_nf0 = u_runner.eager_fallback_entered
+                u_runner.raise_in_ms_prepare_dummy = rank == world_size - 1
+                caught_dummy_nf0 = False
+                try:
+                    u_runner.execute_model(s_out, dummy_run=(dp_rank == 1), is_profile=False)
+                except coord_mod.MegaKernelCollectiveError:
+                    caught_dummy_nf0 = True
+                assert caught_dummy_nf0 and ep_gloo_counts[0] == 1
+                assert u_runner.eager_fallback_entered == eager_before_nf0
+                u_runner.raise_in_ms_prepare_dummy = False
+                u_runner._desc = full_desc
+
+                # DP-12: direct non-FULL skip-attention dummy hitting model_state.prepare_inputs -> 1 EP Gloo!
+                ep_gloo_counts[0] = 0
+                u_runner._desc = none_desc
+                u_runner.skip_attn_direct_nonfull_dummy = True
+                res_skip = u_runner.execute_model(s_out, dummy_run=(dp_rank == 1), is_profile=False)
+                assert res_skip[1] is False and res_skip[2] == "dp_rank_dummy_run" and ep_gloo_counts[0] == 1, (
+                    rank,
+                    res_skip,
+                    ep_gloo_counts[0],
+                )
+                u_runner.skip_attn_direct_nonfull_dummy = False
+                u_runner._desc = full_desc
+
+                # DP-04: dummy rank throws after dispatch in InputBatch.make_dummy -> ALL abort with 1 Gloo!
+                ep_gloo_counts[0] = 0
+                fwd_before = u_runner.forward_entered
+                u_runner.raise_in_make_dummy = rank == world_size - 1
+                caught_dummy_boom = False
+                try:
+                    u_runner.execute_model(s_out, dummy_run=(dp_rank == 1), is_profile=False)
+                except coord_mod.MegaKernelCollectiveError:
+                    caught_dummy_boom = True
+                assert caught_dummy_boom and ep_gloo_counts[0] == 1 and u_runner.forward_entered == fwd_before
+                u_runner.raise_in_make_dummy = False
+
+                # DP-04: pre-dispatch exception on ALL ranks -> 0 EP Gloo votes!
+                ep_gloo_counts[0] = 0
+                u_runner.raise_before_dispatch = True
+                caught_pre = False
+                try:
+                    u_runner.execute_model(s_out, dummy_run=False, is_profile=False)
+                except ValueError:
+                    caught_pre = True
+                assert caught_pre and ep_gloo_counts[0] == 0
+                u_runner.raise_before_dispatch = False
+
+                # DP-05/06/07: async status fail on rank 0 -> 1 Gloo on replay, ALL abort next step!
+                ep_gloo_counts[0] = 0
+                u_runner.inject_bad_status_on_run = rank == 0
+                res_async_bad = u_runner.execute_model(s_out, dummy_run=False, is_profile=False)
+                assert res_async_bad[1] is True and ep_gloo_counts[0] == 1
+                u_runner.inject_bad_status_on_run = False
+                # Next step (even mixed dummy!) catches rank 0 sticky async error in its 1 EP Gloo and aborts ALL!
+                ep_gloo_counts[0] = 0
+                caught_async_abort = False
+                try:
+                    u_runner.execute_model(s_out, dummy_run=(dp_rank == 1), is_profile=False)
+                except coord_mod.MegaKernelCollectiveError:
+                    caught_async_abort = True
+                assert caught_async_abort and ep_gloo_counts[0] == 1
+        finally:
+            try:
+                u_ctrl.close()
+            except coord_mod.MegaKernelCollectiveError:
+                assert rank == 0, "CR-05: only rank 0 had a sticky async status error at teardown"
+            u_gate.uninstall()
     finally:
         dist.destroy_process_group()
+
+
+def _dp1_cr01_worker(rank: int, store_file: str) -> None:
+    """Real 2-rank (DP=1, TP=2) Gloo verification of asymmetric captured-plan loss (CR-01)."""
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{store_file}",
+        rank=rank,
+        world_size=2,
+        timeout=datetime.timedelta(seconds=30),
+    )
+    try:
+        control = dist.new_group(ranks=[0, 1], backend="gloo")
+        dev = torch.device("cpu")
+        graph_mod = _STACK["mega_kernel_graph"]
+
+        class _Desc:
+            def __init__(self, tag: str):
+                self.tag = tag
+                self.cg_mode = NS(name="FULL")
+                self.num_ubatches = 1
+                self.num_active_loras = 0
+                self.num_reqs = 4
+                self.num_tokens = 4
+                self.uniform_token_count = 1
+
+        class _Mgr:
+            def __init__(self, r, *, do_tp_collective: bool = True):
+                self.model_runner = r
+                self.do_tp_collective = do_tp_collective
+                self.orig_runs = 0
+
+            def capture(self, *a, **k):
+                return None
+
+            def run_fullgraph(self, desc):
+                self.orig_runs += 1
+                if self.do_tp_collective:
+                    dist.all_reduce(torch.ones(1, dtype=torch.int32, device=dev), group=control)
+                return torch.zeros(4, 16)
+
+        class _Runner:
+            vllm_config = NS(
+                model_config=NS(enforce_eager=False),
+                compilation_config=NS(cudagraph_mode=NS(name="FULL_DECODE_ONLY")),
+            )
+
+            def __init__(self):
+                self.cudagraph_manager = _Mgr(self)
+                self.model_state = NS(attn_metadata={})
+
+            def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc):
+                return self._batch
+
+            def execute_model(self, scheduler_output, dummy_run=False, is_profile=False):
+                self.prepare_inputs(scheduler_output, self._req_state, self._desc)
+                return self.cudagraph_manager.run_fullgraph(self._desc)
+
+        conv_t = torch.zeros(8, 3, 2 * 384, dtype=torch.bfloat16)
+        rec_t = torch.zeros(8, 2, 128, 128, dtype=torch.float32)
+        l0 = NS(
+            layer_idx=0,
+            num_hidden_layers=60,
+            layer_kind="kda",
+            _mlp_is_moe=True,
+            mhc=True,
+            is_mtp_layer=False,
+            is_sequence_parallel=False,
+            mlp=NS(enable_eplb=False),
+            self_attn=NS(
+                prefix="l0",
+                pcp_size=1,
+                kv_cache=(conv_t, rec_t),
+                num_heads=4,
+                local_num_heads=2,
+                head_dim=128,
+            ),
+        )
+        s_idx = torch.tensor([0, 1], dtype=torch.int64)
+        q_loc = torch.tensor([0, 1, 2], dtype=torch.int32)
+        valid_meta = {
+            "l0": NS(
+                pcp_context=None,
+                num_prefills=0,
+                num_spec_decodes=0,
+                num_decodes=2,
+                num_actual_tokens=2,
+                num_decode_tokens=2,
+                non_spec_query_start_loc=q_loc,
+                non_spec_decode_metadata=NS(causal_conv1d=NS(cache_indices=s_idx)),
+                non_spec_state_indices_tensor=s_idx,
+            )
+        }
+        s_out, r_st, _, b_in = _make_sched_step(req_prefix="dp1", actual_rows=2, physical_rows=4)
+
+        def _make_plan(d, *, verified_once: bool, replay_count: int):
+            return graph_mod.FullGraphPlan(
+                desc=d,
+                padded_rows=4,
+                tokens_per_req=1,
+                padded_tokens=4,
+                stream_ptr=0,
+                bucket_key=(4, 1),
+                bucket=NS(set_active_rows=lambda n: None),
+                layer_bindings={},
+                conv_slots_i64=torch.zeros(4, dtype=torch.int64),
+                rec_init_slots_i64=torch.zeros(4, dtype=torch.int64),
+                conv_offsets_i64=None,
+                spec_rec_slots_i64=None,
+                layer_slot_groups={0: "g0"},
+                slot_groups={
+                    "g0": graph_mod.SlotGroupBuffers(
+                        conv_slots_i64=torch.zeros(4, dtype=torch.int64),
+                        rec_init_slots_i64=torch.zeros(4, dtype=torch.int64),
+                        conv_offsets_i64=None,
+                        spec_rec_slots_i64=None,
+                        state_indices_i32=torch.full((4, 2), -1, dtype=torch.int32),
+                    )
+                },
+                status_slab_view=torch.zeros(16, dtype=torch.int32),
+                direct_live_ssm=True,
+                verified_once=verified_once,
+                replay_count=replay_count,
+                group_rep_layers=[(l0, None)],
+                rep_live_ptrs={0: (int(conv_t.data_ptr()), int(rec_t.data_ptr()))},
+            )
+
+        # Case A: Ordinary DP=1, TP=2 (fast_full_graph_replay=False), rank 0 loses live plan ->
+        # BOTH ranks abort before run_fullgraph (with real TP collective inside run_fullgraph!), ZERO orig_run!
+        gate_a = sched_mod.V2SchedulerEvidence(_Runner, capture_guard=lambda: True)
+        gate_a.install()
+        gate_a.set_step_agreement(
+            lambda acc, dig, rows, err=None: coord_mod.agree_decode_step_contract(
+                acc, rows, dig, 64, 128, 2, dev, control, local_error=err
+            )[0]
+        )
+        r_a = _Runner()
+        r_a.model_state.attn_metadata = valid_meta
+        d_a = _Desc("ordinary")
+        r_a._req_state, r_a._desc, r_a._batch = r_st, d_a, b_in
+        ctrl_a = graph_mod.MegaKernelGraphController(
+            runner=r_a,
+            gate=gate_a,
+            coordinator=None,
+            pool=NS(
+                device=dev,
+                get_agree_scratch=lambda: torch.zeros(1, dtype=torch.int32),
+                get_preflight_scratch=lambda: torch.zeros(1, dtype=torch.int32),
+                _mark_sessions_failed=lambda: None,
+                unpin_all_geometries=lambda: None,
+            ),
+            layer_entries=[(l0, NS(validate_static_once=lambda lyr: None))],
+            abi=NS(max_rows_per_source=64, max_total_rows=128),
+            world=2,
+            control_device=dev,
+            control_group=control,
+            dp_size=1,
+            manager_cls=_Mgr,
+            direct_live_ssm=True,
+            fast_full_graph_replay=False,
+        )
+        ctrl_a.install()
+        try:
+            ctrl_a._captured_mk_descs.add(d_a)
+            if rank == 1:
+                ctrl_a._plans[d_a] = _make_plan(d_a, verified_once=False, replay_count=0)
+            caught_a = False
+            try:
+                r_a.execute_model(s_out, dummy_run=False, is_profile=False)
+            except coord_mod.MegaKernelCollectiveError:
+                caught_a = True
+            assert caught_a, f"rank {rank} failed to abort on DP=1 ordinary captured-plan loss"
+            assert r_a.cudagraph_manager.orig_runs == 0
+        finally:
+            ctrl_a.close()
+            gate_a.uninstall()
+
+        # Case B1: Verified fast replay DP=1, TP=2 WITH steady_state_predicate on interval step (interval=2, next=2):
+        # BOTH ranks enter 35-word agree_decode_step_contract -> BOTH abort cleanly, ZERO orig_run!
+        gate_b = sched_mod.V2SchedulerEvidence(_Runner, capture_guard=lambda: True)
+        gate_b.install()
+        gate_b.set_step_agreement(
+            lambda acc, dig, rows, err=None: coord_mod.agree_decode_step_contract(
+                acc, rows, dig, 64, 128, 2, dev, control, local_error=err
+            )[0]
+        )
+        r_b = _Runner()
+        r_b.model_state.attn_metadata = valid_meta
+        d_b = _Desc("fast_interval")
+        r_b._req_state, r_b._desc, r_b._batch = r_st, d_b, b_in
+        ctrl_b = graph_mod.MegaKernelGraphController(
+            runner=r_b,
+            gate=gate_b,
+            coordinator=None,
+            pool=NS(
+                device=dev,
+                get_agree_scratch=lambda: torch.zeros(1, dtype=torch.int32),
+                get_preflight_scratch=lambda: torch.zeros(1, dtype=torch.int32),
+                _mark_sessions_failed=lambda: None,
+                unpin_all_geometries=lambda: None,
+            ),
+            layer_entries=[(l0, NS(validate_static_once=lambda lyr: None))],
+            abi=NS(max_rows_per_source=64, max_total_rows=128),
+            world=2,
+            control_device=dev,
+            control_group=control,
+            dp_size=1,
+            manager_cls=_Mgr,
+            direct_live_ssm=True,
+            fast_full_graph_replay=True,
+            status_check_interval=2,
+        )
+        ctrl_b.install()
+        gate_b.set_steady_state_predicate(ctrl_b.is_verified_fast_replay)
+        try:
+            ctrl_b._captured_mk_descs.add(d_b)
+            ctrl_b._verified_fast_descs[d_b] = 1
+            if rank == 1:
+                ctrl_b._plans[d_b] = _make_plan(d_b, verified_once=True, replay_count=1)
+            caught_b = False
+            try:
+                r_b.execute_model(s_out, dummy_run=False, is_profile=False)
+            except coord_mod.MegaKernelCollectiveError:
+                caught_b = True
+            assert caught_b, f"rank {rank} failed to abort on DP=1 fast interval captured-plan loss"
+            assert r_b.cudagraph_manager.orig_runs == 0
+
+            # Case B2: Verified fast replay DP=1, TP=2 WITHOUT steady_state_predicate (skip_steady_state=False):
+            # dp1_plan_guard catches lost plan in 35-word agreement -> BOTH abort cleanly, ZERO orig_run!
+            gate_b.set_steady_state_predicate(None)
+            caught_b2 = False
+            try:
+                r_b.execute_model(s_out, dummy_run=False, is_profile=False)
+            except coord_mod.MegaKernelCollectiveError:
+                caught_b2 = True
+            assert caught_b2, f"rank {rank} failed to abort without steady_state_predicate"
+            assert r_b.cudagraph_manager.orig_runs == 0
+
+            # Case C: Verified zero-Gloo fast replay (skip_steady_state=True, interval=0):
+            # Rank 0 skips unmatched 35-word agree and unmatched preflight, aborts locally with 0 orig_run!
+            gate_b.set_steady_state_predicate(ctrl_b.is_verified_fast_replay)
+            r_b.cudagraph_manager.do_tp_collective = False
+            ctrl_b.status_check_interval = 0
+            ctrl_b._verified_fast_descs[d_b] = 2
+            if rank == 1:
+                ctrl_b._plans[d_b].replay_count = 2
+            if rank == 0:
+                caught_c = False
+                try:
+                    r_b.execute_model(s_out, dummy_run=False, is_profile=False)
+                except coord_mod.MegaKernelCollectiveError:
+                    caught_c = True
+                assert caught_c and r_b.cudagraph_manager.orig_runs == 0
+            else:
+                out_c = r_b.execute_model(s_out, dummy_run=False, is_profile=False)
+                assert out_c.shape == (4, 16)
+        finally:
+            ctrl_b.close()
+            gate_b.uninstall()
+    finally:
+        dist.destroy_process_group()
+
+
+def run_dp1_cr01_case() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        store_file = str(Path(tmp) / "gloo_store_dp1")
+        mp.spawn(_dp1_cr01_worker, args=(store_file,), nprocs=2, join=True)
 
 
 def run_case(world_size: int, tp_size: int) -> None:
@@ -755,7 +1712,11 @@ def run_case(world_size: int, tp_size: int) -> None:
 
 
 if __name__ == "__main__":
-    w = int(sys.argv[1])
-    t = int(sys.argv[2])
-    run_case(w, t)
-    print(f"DP_TP_EP_GLOO_WORKER_PASS world={w} tp={t} dp={w // t}")
+    if len(sys.argv) >= 2 and sys.argv[1] == "dp1_cr01":
+        run_dp1_cr01_case()
+        print("DP1_CR01_GLOO_WORKER_PASS world=2 tp=2 dp=1")
+    else:
+        w = int(sys.argv[1])
+        t = int(sys.argv[2])
+        run_case(w, t)
+        print(f"DP_TP_EP_GLOO_WORKER_PASS world={w} tp={t} dp={w // t}")

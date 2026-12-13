@@ -10,8 +10,11 @@ import torch.distributed as dist
 from vllm_ascend.models.glm5next.mega_kernel_collectives import (
     agree_decode_step,
     agree_dp_execute_mode,
+    agree_dp_step_unified,
     agree_dp_tp_ep_step_contract,
     agree_dp_tp_ep_topology,
+    agree_or_abort,
+    dp_unified_step_scratch_numel,
     sync_dp_mixed_prepare_error,
     validate_dp_tp_ep_topology,
 )
@@ -78,6 +81,62 @@ def install_decode_step_trace(runner, gate, config, *, group_agreed):
             def agree_step(eligible, digest, local_error=None):
                 return agree_decode_step(eligible, digest, control_device, control, local_error=local_error)
 
+            gate.set_step_agreement(agree_step)
+
+        elif hasattr(gate, "set_dp_unified_agreement"):
+            trace_scratch = torch.zeros(
+                dp_unified_step_scratch_numel(dp_size, tp_size), dtype=torch.int32, device=control_device
+            )
+
+            def agree_trace_dp_unified(
+                *,
+                is_dummy,
+                accepted,
+                execution_mode,
+                rows,
+                tokens_per_req,
+                padded_tokens,
+                need_sync_status=True,
+                has_full_plan=False,
+                tp_fingerprint_words=None,
+                local_error=None,
+            ):
+                return agree_dp_step_unified(
+                    is_dummy=is_dummy,
+                    accepted=accepted,
+                    execution_mode=execution_mode,
+                    rows=rows,
+                    tokens_per_req=tokens_per_req,
+                    padded_tokens=padded_tokens,
+                    max_rows_per_source=2**30,
+                    max_total_rows=2**30,
+                    world=world,
+                    dp_size=dp_size,
+                    tp_size=tp_size,
+                    dp_rank=dp_rank,
+                    device=control_device,
+                    ep_group=control,
+                    need_sync_status=need_sync_status,
+                    has_full_plan=has_full_plan,
+                    tp_fingerprint_words=tp_fingerprint_words,
+                    scratch=trace_scratch,
+                    local_error=local_error,
+                )
+
+            gate.set_dp_unified_agreement(agree_trace_dp_unified, tp_size=tp_size)
+            if hasattr(gate, "set_dp_fallback_hooks"):
+                gate.set_dp_fallback_hooks(
+                    None,
+                    lambda err: agree_or_abort(
+                        err,
+                        control_device,
+                        control,
+                        "DP trace post-vote input preparation",
+                    ),
+                )
+            if hasattr(gate, "attach_dp_step_hooks"):
+                gate.attach_dp_step_hooks(runner)
+
         else:
             tp_control = None
             if tp_size > 1:
@@ -108,7 +167,7 @@ def install_decode_step_trace(runner, gate, config, *, group_agreed):
                 )
                 return same
 
-        gate.set_step_agreement(agree_step)
+            gate.set_step_agreement(agree_step)
     else:
         if local_error is not None:
             raise local_error
@@ -119,6 +178,10 @@ def install_decode_step_trace(runner, gate, config, *, group_agreed):
             rank=rank,
             world=world,
         )
+    provisional_gate = (
+        (lambda r: gate.is_provisional_pure_decode()) if hasattr(gate, "is_provisional_pure_decode") else None
+    )
+    provisional_confirm = gate.register_step_cleanup if hasattr(gate, "register_step_cleanup") else None
     hook = V2DecodeStepHook(
         type(runner),
         event_factory=lambda r: torch.npu.Event(enable_timing=True),
@@ -130,6 +193,8 @@ def install_decode_step_trace(runner, gate, config, *, group_agreed):
         target_requests=config.decode_step_target_requests,
         output_dir=config.decode_step_trace_dir,
         run_label=config.decode_step_trace_label,
+        provisional_sample_gate=provisional_gate,
+        provisional_confirm_register=provisional_confirm,
     )
     hook.install()
     return hook

@@ -47,11 +47,17 @@ class V2DecodeStepHook:
         output_dir=None,
         run_label="",
         sample_gate=None,
+        provisional_sample_gate=None,
+        provisional_confirm_register=None,
     ):
         if output_dependencies_joined_by_execute_return is not True:
             raise DecodeTraceError("output/communication stream join must be attested")
         if any(not callable(x) for x in (event_factory, stream_provider, rank_provider, step_id_provider, sample_gate)):
             raise DecodeTraceError("event, stream, rank, step and verified Decode gate are required")
+        if provisional_sample_gate is not None and not callable(provisional_sample_gate):
+            raise DecodeTraceError("provisional_sample_gate must be callable")
+        if provisional_confirm_register is not None and not callable(provisional_confirm_register):
+            raise DecodeTraceError("provisional_confirm_register must be callable")
         if target_requests is not None and (type(target_requests) is not int or target_requests <= 0):
             raise DecodeTraceError("target request count must be positive")
         if any(type(x) is not int or x <= 0 for x in (sample_limit, max_records)):
@@ -66,6 +72,8 @@ class V2DecodeStepHook:
         self.rank = rank_provider
         self.step = step_id_provider
         self.gate = sample_gate
+        self.provisional_gate = provisional_sample_gate
+        self.provisional_confirm = provisional_confirm_register
         self.target = target_requests
         self.sample_limit = sample_limit
         self.max_records = max_records
@@ -121,17 +129,22 @@ class V2DecodeStepHook:
                 result = execute(runner, *args, **kwargs)
                 ticket = ctx["ticket"]
                 if ticket is not None:
-                    execute_state = getattr(runner, "execute_model_state", None)
-                    if (
-                        execute_state is None
-                        or getattr(execute_state, "input_batch", None) is not ctx["batch"]
-                        or getattr(execute_state, "hidden_states", None) is None
+                    if getattr(ticket, "provisional", False) and (
+                        not getattr(ticket, "accepted", False) or not ticket.step
                     ):
-                        state.skipped["model_error"] += 1
-                        state.skipped["unverified_forward_output"] += 1
+                        state.skipped["group_step_rejected"] += 1
                     else:
-                        ticket.end.record(ticket.stream)
-                        state.pending.append(ticket)
+                        execute_state = getattr(runner, "execute_model_state", None)
+                        if (
+                            execute_state is None
+                            or getattr(execute_state, "input_batch", None) is not ctx["batch"]
+                            or getattr(execute_state, "hidden_states", None) is None
+                        ):
+                            state.skipped["model_error"] += 1
+                            state.skipped["unverified_forward_output"] += 1
+                        else:
+                            ticket.end.record(ticket.stream)
+                            state.pending.append(ticket)
                     ctx["ticket"] = None
                 owner.collect_ready(runner)
                 return result
@@ -158,7 +171,17 @@ class V2DecodeStepHook:
                 raise DecodeTraceError("multiple preparation calls in one step are unsupported")
             # The scheduler gate checks CPU request order, counts, prefill,
             # speculation, eager mode, and rank agreement before returning.
-            if owner.gate(runner) is not True:
+            # Under unified DP > 1, group agreement happens post-prepare_attn
+            # before forward/embedding; record a provisional start event here
+            # and confirm eligibility + step key when the scheduler frame closes.
+            confirmed_now = owner.gate(runner) is True
+            provisional = (
+                (not confirmed_now)
+                and owner.provisional_gate is not None
+                and owner.provisional_confirm is not None
+                and owner.provisional_gate(runner) is True
+            )
+            if not confirmed_now and not provisional:
                 state.skipped["group_step_rejected"] += 1
                 return batch
             n = getattr(batch, "num_reqs", None)
@@ -188,14 +211,43 @@ class V2DecodeStepHook:
                 state.skipped["event_capacity"] += 1
                 return batch
             rank = owner.rank(runner)
-            key = owner.step(runner, params.arguments["scheduler_output"], batch)
-            if type(rank) is not int or rank < 0 or not isinstance(key, str) or not key:
+            if type(rank) is not int or rank < 0:
                 raise DecodeTraceError("rank or shared step id is invalid")
+            sched_out = params.arguments["scheduler_output"]
+            if confirmed_now:
+                key = owner.step(runner, sched_out, batch)
+                if not isinstance(key, str) or not key:
+                    raise DecodeTraceError("rank or shared step id is invalid")
+            else:
+                key = ""
             stream = owner.stream(runner)
             start, end = owner.events(runner), owner.events(runner)
             start.record(stream)
             ctx["batch"] = batch
-            ctx["ticket"] = SimpleNamespace(start=start, end=end, stream=stream, rank=rank, step=key, count=n)
+            ticket = SimpleNamespace(
+                start=start,
+                end=end,
+                stream=stream,
+                rank=rank,
+                step=key,
+                count=n,
+                provisional=provisional,
+                accepted=confirmed_now,
+            )
+            if provisional:
+
+                def _confirm_provisional(failed_step: bool) -> None:
+                    if failed_step or owner.gate(runner) is not True:
+                        ticket.accepted = False
+                        return
+                    resolved = owner.step(runner, sched_out, batch)
+                    if not isinstance(resolved, str) or not resolved:
+                        raise DecodeTraceError("rank or shared step id is invalid")
+                    ticket.step = resolved
+                    ticket.accepted = True
+
+                owner.provisional_confirm(_confirm_provisional)
+            ctx["ticket"] = ticket
             return batch
 
         self._old = {"execute_model": execute, "prepare_inputs": prepare}

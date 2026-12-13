@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib
 import importlib.util
@@ -13,8 +14,10 @@ import subprocess
 import sys
 import types
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 import torch
 
@@ -91,6 +94,7 @@ _GRAPH = _MODS["mega_kernel_graph"]
 _BENCH = _MODS["mega_kernel_layer_bench"]
 _TRACE = _MODS["mega_kernel_step_trace"]
 _SESSION = _MODS["mega_kernel_torch_session"]
+_SCHED = _MODS["mega_kernel_scheduler"]
 
 
 def test_validate_dp_tp_ep_topology_accepts_all_valid_grids():
@@ -501,21 +505,22 @@ def test_bootstrap_dp2_tp8_ep16_and_mla_isolation(tmp_path: Path):
     assert sess.config.propagation_rounds == _COLLECTIVES.admission_control(1, 8, True)
     assert sess.config.local_head_range == (6, 8)  # 16 heads / 8 TP = 2 heads/rank, tp_rank=3 -> [6, 8)
     assert sess.config.ep_rank == 11
-    # Communicator group creation order: control (gloo), 2 tp_control (gloo), 2 tp (hccl), 1 ep (hccl)
+    # Communicator group creation order: control (gloo), 2 tp (hccl), 1 ep (hccl) — zero tp_control Gloo subgroups!
     assert created_groups == [
         ("gloo", list(range(16))),
-        ("gloo", list(range(0, 8))),
-        ("gloo", list(range(8, 16))),
         ("hccl", list(range(0, 8))),
         ("hccl", list(range(8, 16))),
         ("hccl", list(range(16))),
     ]
-    # Graph controller retains per-step Gloo agreement under DP > 1
+    # Graph controller uses unified single-collective EP agreement under DP > 1
     ctrl = runner._megakernel_graph_controller
     assert ctrl is not None and ctrl.dp_size == 2
+    assert ctrl.dp_async_status_check is False
     assert gate._steady_state_predicate is None
     assert gate._skip_non_decode_predicate is None
-    assert gate._dp_execute_gate is not None
+    assert gate._dp_execute_gate is None
+    assert gate._dp_unified_agreement is not None
+    assert gate._dp_preflight_hook is not None
     assert ctrl.is_verified_fast_replay(types.SimpleNamespace(cg_mode=types.SimpleNamespace(name="FULL"))) is False
     assert (
         ctrl.can_skip_non_decode_step_agreement(types.SimpleNamespace(cg_mode=types.SimpleNamespace(name="NONE")))
@@ -555,7 +560,8 @@ def test_bootstrap_dp2_tp1_ep2_uses_stage25_padding_protocol(tmp_path: Path):
     assert sess.config.propagation_rounds == _COLLECTIVES.admission_control(1, 1, True)
     assert sess.config.local_head_range == (0, 16)
     assert sess.config.ep_rank == 1
-    assert gate._dp_execute_gate is not None
+    assert gate._dp_execute_gate is None
+    assert gate._dp_unified_agreement is not None
     # tp_size == 1 does not allocate redundant per-TP Gloo groups
     assert created_groups == [
         ("gloo", [0, 1]),
@@ -1399,6 +1405,2020 @@ def test_mk05_mk09_shared_expert_tp_layout_and_manifest_migration(tmp_path: Path
             _BOOTSTRAP.bootstrap(r1, str(cfg_file))
     finally:
         _BOOTSTRAP.uninstall_runner_hooks()
+
+
+def test_dp11_unified_packed_payload_canonical_and_bounds():
+    """Verify DP-11: scratch sizing, 128-bit BLAKE2b canonical encoding, INT32_MIN reset, and overflow safety."""
+    assert _COLLECTIVES.dp_unified_step_scratch_numel(2, 1) == 13
+    assert _COLLECTIVES.dp_unified_step_scratch_numel(2, 4) == 45
+    assert _COLLECTIVES.dp_unified_step_scratch_numel(4, 4) == 77
+    assert _COLLECTIVES.dp_unified_step_scratch_numel(8, 2) == 141
+
+    # Canonical encoding: ambiguous concatenations, reversed order, Unicode, endianness, unsigned overflow
+    c2 = np.array([10, 20], dtype="<i8")
+    n2 = np.array([1, 1], dtype="<i4")
+    fp_ab_c = _COLLECTIVES.compute_tp_batch_fingerprint_words(2, ["ab", "c"], c2, n2)
+    fp_a_bc = _COLLECTIVES.compute_tp_batch_fingerprint_words(2, ["a", "bc"], c2, n2)
+    fp_rev = _COLLECTIVES.compute_tp_batch_fingerprint_words(2, ["c", "ab"], c2, n2)
+    fp_be = _COLLECTIVES.compute_tp_batch_fingerprint_words(
+        2, ["ab", "c"], np.array([10, 20], dtype=">i8"), np.array([1, 1], dtype=">i4")
+    )
+    fp_uni = _COLLECTIVES.compute_tp_batch_fingerprint_words(2, ["请求α", "🚀"], c2, n2)
+    assert len(fp_ab_c) == 8 and all(type(w) is int and 0 <= w <= 0xFFFF for w in fp_ab_c)
+    assert fp_ab_c != fp_a_bc
+    assert fp_ab_c != fp_rev
+    assert fp_ab_c == fp_be
+    assert fp_uni != fp_ab_c
+    with pytest.raises(ValueError, match="unsigned integer exceeding signed int64"):
+        _COLLECTIVES.compute_tp_batch_fingerprint_words(
+            1, ["r0"], np.array([2**63], dtype=np.uint64), np.array([1], dtype=np.int32)
+        )
+
+    # Stale scratch reset to INT32_MIN + out-of-range word/geometry converted cleanly to status=2 / status=1
+    stale_scratch = torch.full((77,), 12345, dtype=torch.int32)
+    seen_payloads: list[list[int]] = []
+
+    def _capture_ar(tensor, op=None, group=None):
+        seen_payloads.append(tensor.tolist())
+        # Fill other DP slots as if peers matched
+        for d in range(4):
+            if d != 2:
+                base = 13 + 16 * d
+                for k in range(8):
+                    tensor[base + k] = 0
+                    tensor[base + 8 + k] = 0
+
+    with patch.object(_COLLECTIVES.dist, "all_reduce", side_effect=_capture_ar):
+        dec = _COLLECTIVES.agree_dp_step_unified(
+            is_dummy=False,
+            accepted=True,
+            execution_mode="full_graph",
+            rows=16,
+            tokens_per_req=1,
+            padded_tokens=16,
+            max_rows_per_source=64,
+            max_total_rows=256,
+            world=16,
+            dp_size=4,
+            tp_size=4,
+            dp_rank=2,
+            device="cpu",
+            ep_group="ep",
+            need_sync_status=False,
+            tp_fingerprint_words=fp_ab_c,
+            scratch=stale_scratch,
+        )
+    assert dec == _COLLECTIVES.DpUnifiedStepDecision(True, 16, False, True, False)
+    # Before peers filled slots, all other DP slots were reset to INT32_MIN (not stale 12345!)
+    for d in (0, 1, 3):
+        base = 13 + 16 * d
+        assert seen_payloads[0][base : base + 16] == [-(2**31)] * 16
+
+    # Invalid word (65536) converts into status=2 before entering all_reduce (no pre-collective crash!)
+    with (
+        patch.object(_COLLECTIVES.dist, "all_reduce", lambda tensor, op=None, group=None: None),
+        pytest.raises(_COLLECTIVES.MegaKernelCollectiveError, match="unified DP step coordination failed"),
+    ):
+        _COLLECTIVES.agree_dp_step_unified(
+            is_dummy=False,
+            accepted=True,
+            execution_mode="full_graph",
+            rows=16,
+            tokens_per_req=1,
+            padded_tokens=16,
+            max_rows_per_source=64,
+            max_total_rows=256,
+            world=4,
+            dp_size=2,
+            tp_size=2,
+            dp_rank=0,
+            device="cpu",
+            ep_group="ep",
+            tp_fingerprint_words=(65536, 0, 0, 0, 0, 0, 0, 0),
+        )
+
+    # Geometry >= 2^31 rejected cleanly as status=1 without int32 tensor construction crash
+    with patch.object(_COLLECTIVES.dist, "all_reduce", lambda tensor, op=None, group=None: None):
+        dec_oob = _COLLECTIVES.agree_dp_step_unified(
+            is_dummy=False,
+            accepted=True,
+            execution_mode="full_graph",
+            rows=2**31,
+            tokens_per_req=1,
+            padded_tokens=2**31,
+            max_rows_per_source=2**32,
+            max_total_rows=2**34,
+            world=2,
+            dp_size=2,
+            tp_size=1,
+            dp_rank=0,
+            device="cpu",
+            ep_group="ep",
+        )
+    assert dec_oob.accepted is False
+
+
+def test_dp03_dp01_unified_preflight_rejects_unsafe_slots_and_bad_metadata():
+    """Verify DP-01 & DP-03: unified preflight catches bad slots/query/non-rep ptrs/narrowing and accepts 2D (N,1)."""
+    dev = torch.device("cpu")
+    conv_a = torch.zeros(4, 3, 2 * 384, dtype=torch.bfloat16)
+    rec_a = torch.zeros(4, 2, 128, 128, dtype=torch.float32)
+    conv_b = torch.zeros(4, 3, 2 * 384, dtype=torch.bfloat16)
+    rec_b = torch.zeros(4, 2, 128, 128, dtype=torch.float32)
+
+    def _make_kda(layer_idx: int, prefix: str, conv: torch.Tensor, rec: torch.Tensor):
+        return types.SimpleNamespace(
+            layer_idx=layer_idx,
+            num_hidden_layers=60,
+            layer_kind="kda",
+            _mlp_is_moe=True,
+            mhc=True,
+            is_mtp_layer=False,
+            is_sequence_parallel=False,
+            mlp=types.SimpleNamespace(enable_eplb=False),
+            self_attn=types.SimpleNamespace(
+                prefix=prefix,
+                pcp_size=1,
+                kv_cache=(conv, rec),
+                num_heads=4,
+                local_num_heads=2,
+                head_dim=128,
+            ),
+        )
+
+    class _HashDesc:
+        def __init__(self, mode_name: str, num_reqs: int, num_tokens: int):
+            self.cg_mode = types.SimpleNamespace(name=mode_name)
+            self.num_reqs = num_reqs
+            self.num_tokens = num_tokens
+
+    layer0 = _make_kda(0, "l0", conv_a, rec_a)
+    layer2 = _make_kda(2, "l2", conv_b, rec_b)
+    desc = _HashDesc("FULL", 4, 4)
+    status_slab = torch.zeros(16, dtype=torch.int32)
+    plan = _GRAPH.FullGraphPlan(
+        desc=desc,
+        padded_rows=4,
+        tokens_per_req=1,
+        padded_tokens=4,
+        stream_ptr=0,
+        bucket_key=(4, 1),
+        bucket=types.SimpleNamespace(set_active_rows=lambda n: None),
+        layer_bindings={},
+        conv_slots_i64=torch.zeros(4, dtype=torch.int64),
+        rec_init_slots_i64=torch.zeros(4, dtype=torch.int64),
+        conv_offsets_i64=None,
+        spec_rec_slots_i64=None,
+        layer_slot_groups={0: "g0", 2: "g0"},
+        status_slab_view=status_slab,
+        direct_live_ssm=True,
+        verified_once=True,
+        replay_count=1,
+        group_rep_layers=[(layer0, None)],
+        rep_live_ptrs={
+            0: (int(conv_a.data_ptr()), int(rec_a.data_ptr())),
+            2: (int(conv_b.data_ptr()), int(rec_b.data_ptr())),
+        },
+    )
+
+    def _make_meta(slots_c, slots_r, qsl):
+        return types.SimpleNamespace(
+            pcp_context=None,
+            num_prefills=0,
+            num_spec_decodes=0,
+            num_decodes=2,
+            num_actual_tokens=2,
+            num_decode_tokens=2,
+            non_spec_query_start_loc=qsl,
+            non_spec_decode_metadata=types.SimpleNamespace(causal_conv1d=types.SimpleNamespace(cache_indices=slots_c)),
+            non_spec_state_indices_tensor=slots_r,
+        )
+
+    runner = types.SimpleNamespace(model_state=types.SimpleNamespace(attn_metadata={}))
+    fake_backend = types.SimpleNamespace(validate_static_once=lambda lyr: None)
+    pool = types.SimpleNamespace(device=dev, _mark_sessions_failed=lambda: None)
+    ctrl = _GRAPH.MegaKernelGraphController(
+        runner=runner,
+        gate=types.SimpleNamespace(),
+        coordinator=None,
+        pool=pool,
+        layer_entries=[(layer0, fake_backend), (layer2, fake_backend)],
+        abi=types.SimpleNamespace(max_rows_per_source=16, max_total_rows=64),
+        world=4,
+        control_device=dev,
+        control_group="ctrl",
+        dp_size=2,
+        manager_cls=type("_Mgr", (), {"capture": lambda *a: None, "run_fullgraph": lambda *a: None}),
+        direct_live_ssm=True,
+        fast_full_graph_replay=True,
+        dp_async_status_check=True,
+    )
+    ctrl._plans[desc] = plan
+    frame = types.SimpleNamespace(
+        local_dummy=False,
+        dp_local_pure=True,
+        execution_mode="full_graph",
+        actual_rows=2,
+        rows=4,
+        tokens_per_req=1,
+        step_metadata_cache={},
+    )
+    good_q = torch.tensor([0, 1, 2], dtype=torch.int32)
+    good_s = torch.tensor([0, 2], dtype=torch.int64)
+    # Healthy 1D and singleton-column 2D (N, 1) slots both pass!
+    for s_c in (good_s, good_s.unsqueeze(1)):
+        frame.step_metadata_cache.clear()
+        m = _make_meta(s_c, good_s, good_q)
+        runner.model_state.attn_metadata = {"l0": m, "l2": m}
+        ok, need_sync, cache, err = ctrl.prepare_dp_unified_preflight(desc, frame)
+        assert ok is True and need_sync is False and cache is not None and err is None
+
+    # All 4 DP-03 counterexamples rejected cleanly (preflight_ok=False, err=None -> clean unanimous fallback!)
+    for bad_slots, bad_q in (
+        (torch.tensor([0, 0], dtype=torch.int64), good_q),  # duplicate slot
+        (torch.tensor([-1, 1], dtype=torch.int64), good_q),  # negative slot
+        (torch.tensor([0, 4], dtype=torch.int64), good_q),  # out-of-range slot (cap=4)
+        (good_s, torch.tensor([0, 0, 2], dtype=torch.int32)),  # malformed query boundaries
+    ):
+        frame.step_metadata_cache.clear()
+        m = _make_meta(bad_slots, bad_slots, bad_q)
+        runner.model_state.attn_metadata = {"l0": m, "l2": m}
+        ok, _, cache, err = ctrl.prepare_dp_unified_preflight(desc, frame)
+        assert ok is False and cache is None and err is None
+
+    # Divergent non-representative layer slot mapping in same KV group rejected!
+    frame.step_metadata_cache.clear()
+    runner.model_state.attn_metadata = {
+        "l0": _make_meta(torch.tensor([0, 1], dtype=torch.int64), torch.tensor([0, 1], dtype=torch.int64), good_q),
+        "l2": _make_meta(torch.tensor([1, 0], dtype=torch.int64), torch.tensor([1, 0], dtype=torch.int64), good_q),
+    }
+    ok, _, cache, err = ctrl.prepare_dp_unified_preflight(desc, frame)
+    assert ok is False and cache is None and err is None
+
+    # Replaced non-representative layer kv_cache pointer rejected!
+    frame.step_metadata_cache.clear()
+    m_ok = _make_meta(good_s, good_s, good_q)
+    runner.model_state.attn_metadata = {"l0": m_ok, "l2": m_ok}
+    layer2.self_attn.kv_cache = (torch.zeros_like(conv_b), torch.zeros_like(rec_b))
+    ok, _, cache, err = ctrl.prepare_dp_unified_preflight(desc, frame)
+    assert ok is False and cache is None and err is None
+
+
+def test_dp05_dp06_dp07_async_status_ring_sticky_stream_and_teardown():
+    """Verify DP-05/06/07: default strict MK-08 vs opt-in async status ring, sticky errors, stream wait, teardown."""
+    dev = torch.device("cpu")
+    status_slab = torch.zeros(16, dtype=torch.int32)
+    marked_failed = [0]
+    unpinned = [0]
+    pool = types.SimpleNamespace(
+        device=dev,
+        get_agree_scratch=lambda: torch.zeros(1, dtype=torch.int32),
+        _mark_sessions_failed=lambda: marked_failed.__setitem__(0, marked_failed[0] + 1),
+        unpin_all_geometries=lambda: unpinned.__setitem__(0, unpinned[0] + 1),
+    )
+    layer0 = types.SimpleNamespace(layer_idx=0, layer_kind="kda", self_attn=types.SimpleNamespace(prefix="l0"))
+    desc = types.SimpleNamespace(cg_mode=types.SimpleNamespace(name="FULL"), num_reqs=4, num_tokens=4)
+    plan = _GRAPH.FullGraphPlan(
+        desc=desc,
+        padded_rows=4,
+        tokens_per_req=1,
+        padded_tokens=4,
+        stream_ptr=0,
+        bucket_key=(4, 1),
+        bucket=types.SimpleNamespace(set_active_rows=lambda n: None),
+        layer_bindings={},
+        conv_slots_i64=torch.zeros(4, dtype=torch.int64),
+        rec_init_slots_i64=torch.zeros(4, dtype=torch.int64),
+        conv_offsets_i64=None,
+        spec_rec_slots_i64=None,
+        status_slab_view=status_slab,
+        direct_live_ssm=True,
+        verified_once=True,
+        replay_count=1,
+    )
+
+    class _Mgr:
+        def capture(self, *a, **k):
+            return None
+
+        def run_fullgraph(self, *a, **k):
+            return None
+
+    # 1. Opt-in dp_async_status_check=True: 0 post-replay Gloo on steady state; non-zero status becomes sticky!
+    ctrl = _GRAPH.MegaKernelGraphController(
+        runner=types.SimpleNamespace(model_state=types.SimpleNamespace(attn_metadata={})),
+        gate=types.SimpleNamespace(),
+        coordinator=None,
+        pool=pool,
+        layer_entries=[(layer0, types.SimpleNamespace())],
+        abi=types.SimpleNamespace(max_rows_per_source=16, max_total_rows=64),
+        world=4,
+        control_device=dev,
+        control_group="ctrl",
+        dp_size=2,
+        manager_cls=_Mgr,
+        direct_live_ssm=True,
+        fast_full_graph_replay=True,
+        dp_async_status_check=True,
+        status_check_interval=0,
+    )
+    ctrl.install()
+    ar_calls = []
+
+    def _track_ar(tensor, op=None, group=None):
+        ar_calls.append(int(tensor.item()))
+
+    # Replay 2 healthy -> 0 post-replay Gloo
+    with patch.object(_GRAPH.dist, "all_reduce", side_effect=_track_ar):
+        ctrl._commit_replay(plan, [], force_sync_status=False)
+    assert ar_calls == []
+    assert ctrl._poll_async_status_ring(reserve_next=False) is None
+
+    # Replay 3 bad status -> still 0 post-replay Gloo, caught as sticky error on next dummy/fallback poll!
+    status_slab[3] = 9
+    with patch.object(_GRAPH.dist, "all_reduce", side_effect=_track_ar):
+        ctrl._commit_replay(plan, [], force_sync_status=False)
+    assert ar_calls == []
+    dummy_frame = types.SimpleNamespace(local_dummy=True, dp_local_pure=False, execution_mode="unsupported")
+    _, _, _, sticky = ctrl.prepare_dp_unified_preflight(desc, dummy_frame)
+    assert isinstance(sticky, _COLLECTIVES.MegaKernelCollectiveError)
+    assert marked_failed[0] >= 1
+
+    # Even if replay 4 is clean on an interval sync check, sticky error folds into local_bad=1 BEFORE dist.all_reduce!
+    status_slab.zero_()
+    with (
+        patch.object(_GRAPH.dist, "all_reduce", side_effect=_track_ar),
+        pytest.raises(_COLLECTIVES.MegaKernelCollectiveError, match="status check failed"),
+    ):
+        ctrl._commit_replay(plan, [], force_sync_status=True)
+    assert ar_calls == [1]
+
+    # Stream-switch wait_stream + event query failure sticky + teardown drain before unpin & uninstall in finally
+    waited_streams = []
+
+    class _FakeStream:
+        def __init__(self, name: str):
+            self.name = name
+
+        def wait_stream(self, other):
+            waited_streams.append((self.name, other.name))
+
+    class _FailingEvent:
+        def __init__(self):
+            self.synced = False
+
+        def query(self):
+            raise RuntimeError("event query boom")
+
+        def synchronize(self):
+            self.synced = True
+
+    s1, s2 = _FakeStream("s1"), _FakeStream("s2")
+    ctrl._sticky_async_status_error = None
+    ctrl._last_status_stream = s1
+    ctrl._async_status_pending[0] = True
+    ctrl._async_status_events[0] = _FailingEvent()
+    with patch.object(_GRAPH, "_current_stream", return_value=s2):
+        ctrl._sync_status_stream_before_reset()
+    assert waited_streams == [("s2", "s1")]
+    err_q = ctrl._poll_async_status_ring(reserve_next=False)
+    assert isinstance(err_q, _COLLECTIVES.MegaKernelCollectiveError)
+
+    # CR-05: Teardown drains pending event BEFORE unpinning, uninstalls hooks in finally, AND surfaces sticky error!
+    sync_order = []
+
+    class _OrderEvent:
+        def query(self):
+            return False
+
+        def synchronize(self):
+            sync_order.append("event_sync")
+
+    ctrl._async_status_pending[1] = True
+    ctrl._async_status_events[1] = _OrderEvent()
+    pool.unpin_all_geometries = lambda: sync_order.append("unpin")
+    with pytest.raises(_COLLECTIVES.MegaKernelCollectiveError):
+        ctrl.close()
+    assert sync_order == ["event_sync", "unpin"]
+    assert ctrl._installed is False and ctrl._closed is True
+
+
+def test_dp08_mixed_full_fallback_single_dummy_embedding_and_padding():
+    """Verify DP-08: dummy FULL fallback skips duplicate dummy_inputs_embeds and preserves padding."""
+    dev = torch.device("cpu")
+    dummy_embeds_calls = [0]
+    engram_dummy_calls = [0]
+    seen_forward_ctx_padding = []
+    seen_model_inputs = []
+
+    class _ModelState:
+        attn_metadata = {}
+        supports_mm_inputs = False
+        inputs_embeds = torch.ones(8, 16, dtype=torch.bfloat16)
+
+        def dummy_inputs_embeds(self, nt, input_ids=None):
+            dummy_embeds_calls[0] += 1
+            return self.inputs_embeds[:nt]
+
+        def prepare_dummy_inputs(self, nr, nt):
+            emb = self.dummy_inputs_embeds(nt)
+            return {"inputs_embeds": emb, **self.prepare_engram_dummy_inputs(nr, nt)}
+
+        def prepare_engram_dummy_inputs(self, nr, nt):
+            engram_dummy_calls[0] += 1
+            return {"engram_dummy": True}
+
+    dummy_pad_mask = torch.tensor([True, True, True, True], dtype=torch.bool)
+    gate = types.SimpleNamespace(
+        current_step_reason=lambda: "dp_rank_dummy_run",
+        force_step_fallback=lambda r: None,
+        current_step_batch=lambda: None,
+        is_local_dummy=lambda: True,
+        current_dummy_batch=lambda: types.SimpleNamespace(is_padding=dummy_pad_mask),
+        was_dummy_embeds_prepared=lambda: True,
+    )
+    runner = types.SimpleNamespace(
+        dp_size=2,
+        uses_inputs_embeds=True,
+        is_first_pp_rank=True,
+        vllm_config=types.SimpleNamespace(),
+        model_state=_ModelState(),
+        input_buffers=types.SimpleNamespace(
+            input_ids=torch.zeros(8, dtype=torch.int64),
+            positions=torch.zeros(8, dtype=torch.int64),
+        ),
+        model=lambda **kw: (seen_model_inputs.append(kw), torch.zeros(4, 16))[1],
+    )
+    ctrl = _GRAPH.MegaKernelGraphController(
+        runner=runner,
+        gate=gate,
+        coordinator=None,
+        pool=types.SimpleNamespace(device=dev),
+        layer_entries=[],
+        abi=types.SimpleNamespace(max_rows_per_source=16, max_total_rows=32),
+        world=2,
+        control_device=dev,
+        control_group="ctrl",
+        dp_size=2,
+        manager_cls=type("_Mgr", (), {"capture": lambda *a: None, "run_fullgraph": lambda *a: None}),
+    )
+    fake_cfg_mod = types.ModuleType("vllm.config")
+    fake_cfg_mod.set_current_vllm_config = lambda cfg: contextlib.nullcontext()  # type: ignore[attr-defined]
+    fake_comp_mod = types.ModuleType("vllm.config.compilation")
+    fake_comp_mod.CUDAGraphMode = types.SimpleNamespace(NONE="NONE")  # type: ignore[attr-defined]
+    fake_fc_mod = types.ModuleType("vllm.forward_context")
+    fake_fc_mod.BatchDescriptor = lambda **kw: types.SimpleNamespace(**kw)  # type: ignore[attr-defined]
+
+    def _set_fc(*a, **kw):
+        seen_forward_ctx_padding.append(kw.get("is_padding"))
+        return contextlib.nullcontext()
+
+    fake_fc_mod.set_forward_context = _set_fc  # type: ignore[attr-defined]
+    fake_iface_mod = types.ModuleType("vllm.model_executor.models.interfaces")
+    fake_iface_mod.requires_raw_input_tokens = lambda m: False  # type: ignore[attr-defined]
+    stubs = {
+        "vllm": types.ModuleType("vllm"),
+        "vllm.config": fake_cfg_mod,
+        "vllm.config.compilation": fake_comp_mod,
+        "vllm.forward_context": fake_fc_mod,
+        "vllm.model_executor": types.ModuleType("vllm.model_executor"),
+        "vllm.model_executor.models": types.ModuleType("vllm.model_executor.models"),
+        "vllm.model_executor.models.interfaces": fake_iface_mod,
+    }
+    desc = types.SimpleNamespace(num_tokens=4, num_reqs=4, num_active_loras=0)
+    with patch.dict(sys.modules, stubs):
+        out = ctrl._run_eager_fallback(types.SimpleNamespace(use_aux_hidden_state_outputs=False), desc)
+    assert out.shape == (4, 16)
+    assert dummy_embeds_calls == [0], "prepare_dummy_inputs must NOT be re-invoked when dummy embeds already ran"
+    assert engram_dummy_calls == [1]
+    assert seen_model_inputs[0]["inputs_embeds"].shape == (4, 16)
+    assert seen_model_inputs[0]["input_ids"] is None
+    assert seen_model_inputs[0]["engram_dummy"] is True
+    assert seen_forward_ctx_padding[0] is dummy_pad_mask
+
+
+def test_dp09_dp10_lazy_digest_trace_keys_and_legacy_callback_compat():
+    """Verify DP-09 (lazy canonical 64-hex StepIdentity & trace keys) and DP-10 (registration separation)."""
+
+    class _Runner:
+        vllm_config = types.SimpleNamespace(
+            model_config=types.SimpleNamespace(enforce_eager=False),
+            compilation_config=types.SimpleNamespace(cudagraph_mode=types.SimpleNamespace(name="FULL_DECODE_ONLY")),
+        )
+
+        def __init__(self):
+            self.model_state = types.SimpleNamespace(prepare_inputs=lambda ib, rs: {})
+
+        def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc):
+            return self._batch
+
+        def execute_model(self, scheduler_output, dummy_run=False, is_profile=False):
+            b = self.prepare_inputs(scheduler_output, self._req_state, self._desc)
+            self.model_state.prepare_inputs(b, self._req_state)
+            # Before digest accessed, hot-path logical_step_id stayed empty (no per-step JSON/SHA256!)
+            raw_before = gate._active_frame().logical_step_id
+            # Accessing current_step_digest / step_id lazily materializes valid 64-hex SHA256!
+            d = gate.current_step_digest()
+            sid = gate.step_id(self, scheduler_output, b)
+            return raw_before, d, sid
+
+    gate = _SCHED.V2SchedulerEvidence(_Runner, capture_guard=lambda: True)
+    gate.install()
+    try:
+        gate.set_dp_unified_agreement(
+            lambda **kw: _COLLECTIVES.DpUnifiedStepDecision(True, kw["rows"], False, True, False),
+            tp_size=1,
+        )
+        # DP-10: mixing unified and legacy callbacks rejected!
+        with pytest.raises(RuntimeError, match="single group-wide step agreement"):
+            gate.set_step_agreement(lambda *a: True)
+        with pytest.raises(RuntimeError, match="cannot mix legacy dp_execute_gate"):
+            gate.set_dp_execute_gate(lambda d: (False, True))
+
+        r = _Runner()
+        gate.attach_dp_step_hooks(r)
+        req_ids = ["r0", "r1"]
+        sched_out = types.SimpleNamespace(
+            total_num_scheduled_tokens=2,
+            num_scheduled_tokens={"r0": 1, "r1": 1},
+            scheduled_spec_decode_tokens={},
+        )
+        r._req_state = types.SimpleNamespace(
+            req_ids=req_ids,
+            num_scheduled_tokens=np.ones(2, dtype=np.int32),
+            is_prefilling_np=np.zeros(2, dtype=np.bool_),
+            prefill_runs_as_decode_np=np.zeros(2, dtype=np.bool_),
+            prefill_len_np=np.full(2, 4, dtype=np.int32),
+            num_computed_prefill_tokens_np=np.full(2, 4, dtype=np.int32),
+        )
+        r._desc = types.SimpleNamespace(
+            cg_mode=types.SimpleNamespace(name="FULL"),
+            num_ubatches=1,
+            num_active_loras=0,
+            num_reqs=4,
+            uniform_token_count=1,
+        )
+        r._batch = types.SimpleNamespace(
+            is_dummy=False,
+            req_ids=req_ids,
+            num_reqs=2,
+            num_tokens=2,
+            num_draft_tokens=0,
+            num_tokens_after_padding=4,
+            num_reqs_after_padding=4,
+            num_computed_tokens_np=np.full(2, 12, dtype=np.int32),
+        )
+        raw_before, d, sid = r.execute_model(sched_out, dummy_run=False, is_profile=False)
+        assert raw_before == ""
+        assert d == sid and len(d) == 64
+        # Passes real StepIdentity.validate()!
+        _ABI.StepIdentity(0, 1, "a" * 64, d).validate()
+    finally:
+        gate.uninstall()
+
+
+def test_cr01_to_cr13_hardening_regressions():
+    """Verify CR-02/03/04/05/06/07/08/09/10/11/12/13 hardening regressions directly."""
+    dev = torch.device("cpu")
+
+    # CR-02: Unilateral RuntimeError inside torch.any during sync _commit_replay still participates in EP all_reduce!
+    status_slab = torch.zeros(16, dtype=torch.int32)
+    ar_vals = []
+    pool_c2 = types.SimpleNamespace(
+        device=dev,
+        get_agree_scratch=lambda: torch.zeros(1, dtype=torch.int32),
+        _mark_sessions_failed=lambda: None,
+    )
+    l0_c2 = types.SimpleNamespace(layer_idx=0, layer_kind="kda", self_attn=types.SimpleNamespace(prefix="l0"))
+    plan_c2 = _GRAPH.FullGraphPlan(
+        desc="d_c2",
+        padded_rows=4,
+        tokens_per_req=1,
+        padded_tokens=4,
+        stream_ptr=0,
+        bucket_key=(4, 1),
+        bucket=types.SimpleNamespace(set_active_rows=lambda n: None),
+        layer_bindings={},
+        conv_slots_i64=torch.zeros(4, dtype=torch.int64),
+        rec_init_slots_i64=torch.zeros(4, dtype=torch.int64),
+        conv_offsets_i64=None,
+        spec_rec_slots_i64=None,
+        status_slab_view=status_slab,
+        direct_live_ssm=True,
+        verified_once=True,
+        replay_count=1,
+    )
+    ctrl_c2 = _GRAPH.MegaKernelGraphController(
+        runner=types.SimpleNamespace(model_state=types.SimpleNamespace(attn_metadata={})),
+        gate=types.SimpleNamespace(),
+        coordinator=None,
+        pool=pool_c2,
+        layer_entries=[(l0_c2, types.SimpleNamespace())],
+        abi=types.SimpleNamespace(max_rows_per_source=16, max_total_rows=64),
+        world=4,
+        control_device=dev,
+        control_group="ctrl",
+        dp_size=2,
+        manager_cls=type("_Mgr2", (), {"capture": lambda *a: None, "run_fullgraph": lambda *a: None}),
+        direct_live_ssm=True,
+    )
+    with (
+        patch.object(_GRAPH.torch, "any", side_effect=RuntimeError("npu status boom")),
+        patch.object(_GRAPH.dist, "all_reduce", side_effect=lambda t, op=None, group=None: ar_vals.append(int(t[0]))),
+        pytest.raises(_COLLECTIVES.MegaKernelCollectiveError) as exc_info,
+    ):
+        ctrl_c2._commit_replay(plan_c2, [], force_sync_status=True)
+    assert ar_vals == [1]
+    assert isinstance(exc_info.value.__cause__, RuntimeError)
+
+    # CR-03 + CR-04: Device async status requires usable events, preserves slot ownership on record/query fail,
+    # falls back to stream.synchronize() on drain, and catches wait_stream failure BEFORE unified vote!
+    stream_syncs = [0]
+
+    class _FakeDevStream:
+        def __init__(self, fail_wait: bool = False):
+            self.fail_wait = fail_wait
+
+        def synchronize(self):
+            stream_syncs[0] += 1
+
+        def wait_stream(self, other):
+            if self.fail_wait:
+                raise RuntimeError("wait_stream boom")
+
+    fake_npu_dev = types.SimpleNamespace(type="npu")
+    pool_c3 = types.SimpleNamespace(
+        device=fake_npu_dev,
+        _mark_sessions_failed=lambda: None,
+        unpin_all_geometries=lambda: None,
+    )
+    ctrl_c3 = _GRAPH.MegaKernelGraphController(
+        runner=types.SimpleNamespace(model_state=types.SimpleNamespace(attn_metadata={})),
+        gate=types.SimpleNamespace(),
+        coordinator=None,
+        pool=pool_c3,
+        layer_entries=[],
+        abi=types.SimpleNamespace(max_rows_per_source=16, max_total_rows=64),
+        world=4,
+        control_device=dev,
+        control_group="ctrl",
+        dp_size=2,
+        manager_cls=type("_Mgr3", (), {"capture": lambda *a: None, "run_fullgraph": lambda *a: None}),
+        direct_live_ssm=True,
+        fast_full_graph_replay=True,
+        dp_async_status_check=True,
+    )
+    # Missing Event methods -> rejected before copy_, sticky error set, 0 pending copies!
+    with (
+        patch.object(_GRAPH, "_current_stream", return_value=_FakeDevStream()),
+        patch.object(torch, "npu", types.SimpleNamespace(Event=lambda enable_timing=False: object()), create=True),
+    ):
+        ctrl_c3._enqueue_async_status_check(plan_c2)
+    assert isinstance(ctrl_c3._sticky_async_status_error, _COLLECTIVES.MegaKernelCollectiveError)
+    assert ctrl_c3._async_status_pending == [False, False]
+
+    # record() fail retains slot+stream; non-blocking poll keeps pending; drain syncs producer stream!
+    ctrl_c3._sticky_async_status_error = None
+
+    class _RecordFailEvent:
+        def record(self, s):
+            raise RuntimeError("record boom")
+
+        def query(self):
+            return False
+
+        def synchronize(self):
+            return None
+
+    s_prod = _FakeDevStream()
+    with (
+        patch.object(_GRAPH, "_current_stream", return_value=s_prod),
+        patch.object(
+            torch, "npu", types.SimpleNamespace(Event=lambda enable_timing=False: _RecordFailEvent()), create=True
+        ),
+    ):
+        ctrl_c3._enqueue_async_status_check(plan_c2)
+    assert ctrl_c3._async_status_pending[0] is True
+    assert ctrl_c3._async_status_streams[0] is s_prod
+    # Opportunistic poll keeps pending on non-CPU device (never assumes completed without event!)
+    ctrl_c3._poll_async_status_ring(reserve_next=False)
+    assert ctrl_c3._async_status_pending[0] is True and stream_syncs == [0]
+    # Drain synchronizes producer stream before releasing!
+    drain_err = ctrl_c3.drain_async_status_checks()
+    assert isinstance(drain_err, _COLLECTIVES.MegaKernelCollectiveError)
+    assert ctrl_c3._async_status_pending[0] is False and stream_syncs == [1]
+
+    # CR-04: wait_stream failure during prepare_dp_unified_preflight returns sticky_err BEFORE vote!
+    ctrl_c3._sticky_async_status_error = None
+    ctrl_c3._plans["d_c2"] = plan_c2
+    ctrl_c3._last_status_stream = s_prod
+    other_slot = (ctrl_c3._async_status_cursor + 1) % ctrl_c3._async_status_ring_size
+    ctrl_c3._async_status_pending[other_slot] = True
+    ctrl_c3._async_status_events[other_slot] = types.SimpleNamespace(query=lambda: False, synchronize=lambda: None)
+    s_bad_wait = _FakeDevStream(fail_wait=True)
+    frame_c4 = types.SimpleNamespace(
+        local_dummy=False,
+        dp_local_pure=True,
+        execution_mode="full_graph",
+        actual_rows=2,
+        rows=4,
+        tokens_per_req=1,
+        step_metadata_cache={},
+    )
+    with patch.object(_GRAPH, "_current_stream", return_value=s_bad_wait):
+        ok_c4, _, cache_c4, err_c4 = ctrl_c3.prepare_dp_unified_preflight("d_c2", frame_c4)
+    assert ok_c4 is False and cache_c4 is None and isinstance(err_c4, _COLLECTIVES.MegaKernelCollectiveError)
+
+    # CR-09 + CR-10: Same-base different-stride query views AND same-pointer changed-stride kv_cache rejected!
+    raw_conv = torch.zeros(8, 3, 2 * 384, dtype=torch.bfloat16)
+    raw_rec = torch.zeros(8, 2, 128, 128, dtype=torch.float32)
+    conv_v0, rec_v0 = raw_conv[:4], raw_rec[:4]
+    conv_v2, rec_v2 = raw_conv[:4], raw_rec[:4]
+    l0_c9 = types.SimpleNamespace(
+        layer_idx=0,
+        num_hidden_layers=60,
+        layer_kind="kda",
+        _mlp_is_moe=True,
+        mhc=True,
+        is_mtp_layer=False,
+        is_sequence_parallel=False,
+        mlp=types.SimpleNamespace(enable_eplb=False),
+        self_attn=types.SimpleNamespace(
+            prefix="l0", pcp_size=1, kv_cache=(conv_v0, rec_v0), num_heads=4, local_num_heads=2, head_dim=128
+        ),
+    )
+    l2_c9 = types.SimpleNamespace(
+        layer_idx=2,
+        num_hidden_layers=60,
+        layer_kind="kda",
+        _mlp_is_moe=True,
+        mhc=True,
+        is_mtp_layer=False,
+        is_sequence_parallel=False,
+        mlp=types.SimpleNamespace(enable_eplb=False),
+        self_attn=types.SimpleNamespace(
+            prefix="l2", pcp_size=1, kv_cache=(conv_v2, rec_v2), num_heads=4, local_num_heads=2, head_dim=128
+        ),
+    )
+    layout0 = (
+        tuple(conv_v0.shape),
+        tuple(conv_v0.stride()),
+        conv_v0.dtype,
+        conv_v0.device,
+        tuple(rec_v0.shape),
+        tuple(rec_v0.stride()),
+        rec_v0.dtype,
+        rec_v0.device,
+        False,
+    )
+    plan_c9 = _GRAPH.FullGraphPlan(
+        desc="d_c9",
+        padded_rows=4,
+        tokens_per_req=1,
+        padded_tokens=4,
+        stream_ptr=0,
+        bucket_key=(4, 1),
+        bucket=types.SimpleNamespace(set_active_rows=lambda n: None),
+        layer_bindings={},
+        conv_slots_i64=torch.zeros(4, dtype=torch.int64),
+        rec_init_slots_i64=torch.zeros(4, dtype=torch.int64),
+        conv_offsets_i64=None,
+        spec_rec_slots_i64=None,
+        layer_slot_groups={0: "g0", 2: "g0"},
+        status_slab_view=torch.zeros(16, dtype=torch.int32),
+        direct_live_ssm=True,
+        verified_once=True,
+        replay_count=1,
+        rep_live_ptrs={
+            0: (int(conv_v0.data_ptr()), int(rec_v0.data_ptr())),
+            2: (int(conv_v2.data_ptr()), int(rec_v2.data_ptr())),
+        },
+        rep_live_layouts={0: layout0, 2: layout0},
+    )
+    runner_c9 = types.SimpleNamespace(model_state=types.SimpleNamespace(attn_metadata={}))
+    ctrl_c9 = _GRAPH.MegaKernelGraphController(
+        runner=runner_c9,
+        gate=types.SimpleNamespace(),
+        coordinator=None,
+        pool=types.SimpleNamespace(device=dev, _mark_sessions_failed=lambda: None),
+        layer_entries=[
+            (l0_c9, types.SimpleNamespace(validate_static_once=lambda lyr: None)),
+            (l2_c9, types.SimpleNamespace(validate_static_once=lambda lyr: None)),
+        ],
+        abi=types.SimpleNamespace(max_rows_per_source=16, max_total_rows=64),
+        world=4,
+        control_device=dev,
+        control_group="ctrl",
+        dp_size=2,
+        manager_cls=type("_Mgr9", (), {"capture": lambda *a: None, "run_fullgraph": lambda *a: None}),
+        direct_live_ssm=True,
+    )
+    ctrl_c9._plans["d_c9"] = plan_c9
+    base_q = torch.tensor([0, 1, 2, 3, 4], dtype=torch.int32)
+    good_s = torch.tensor([0, 1], dtype=torch.int64)
+    # CR-09: same base ptr, different stride: layer 0 has [0,1,2], layer 2 has [0,2,4]!
+    runner_c9.model_state.attn_metadata = {
+        "l0": types.SimpleNamespace(
+            pcp_context=None,
+            num_prefills=0,
+            num_spec_decodes=0,
+            num_decodes=2,
+            num_actual_tokens=2,
+            num_decode_tokens=2,
+            non_spec_query_start_loc=base_q[:3],
+            non_spec_decode_metadata=types.SimpleNamespace(causal_conv1d=types.SimpleNamespace(cache_indices=good_s)),
+            non_spec_state_indices_tensor=good_s,
+        ),
+        "l2": types.SimpleNamespace(
+            pcp_context=None,
+            num_prefills=0,
+            num_spec_decodes=0,
+            num_decodes=2,
+            num_actual_tokens=2,
+            num_decode_tokens=2,
+            non_spec_query_start_loc=base_q[::2],
+            non_spec_decode_metadata=types.SimpleNamespace(causal_conv1d=types.SimpleNamespace(cache_indices=good_s)),
+            non_spec_state_indices_tensor=good_s,
+        ),
+    }
+    frame_c9 = types.SimpleNamespace(
+        local_dummy=False,
+        dp_local_pure=True,
+        execution_mode="full_graph",
+        actual_rows=2,
+        rows=4,
+        tokens_per_req=1,
+        step_metadata_cache={},
+    )
+    ok_c9, _, _, err_c9 = ctrl_c9.prepare_dp_unified_preflight("d_c9", frame_c9)
+    assert ok_c9 is False and err_c9 is None
+
+    # CR-10: Same base pointer, changed stride on layer 2 recurrent cache (raw_rec[::2] vs raw_rec[:4]) -> REJECTED!
+    runner_c9.model_state.attn_metadata["l2"] = runner_c9.model_state.attn_metadata["l0"]
+    l2_c9.self_attn.kv_cache = (conv_v2, raw_rec[::2])
+    assert int(raw_rec[::2].data_ptr()) == int(rec_v2.data_ptr())
+    frame_c9.step_metadata_cache.clear()
+    ok_c10, _, _, err_c10 = ctrl_c9.prepare_dp_unified_preflight("d_c9", frame_c9)
+    assert ok_c10 is False and err_c10 is None
+
+    # CR-06 + CR-07 + CR-08 + CR-11: execution-level trace under unified DP, late dispatch rebind,
+    # graph-controller detach of earlier gate hook, and post-prepare_inputs vote!
+    step_events_mod = _MODS["mega_kernel_step_events"]
+    dispatch_mod = types.SimpleNamespace(
+        dispatch_cg_and_sync_dp=lambda *a, **k: (
+            types.SimpleNamespace(name="NONE"),
+            types.SimpleNamespace(num_tokens=2),
+        )
+    )
+
+    class _CRRunner:
+        vllm_config = types.SimpleNamespace(
+            model_config=types.SimpleNamespace(enforce_eager=False),
+            compilation_config=types.SimpleNamespace(cudagraph_mode=types.SimpleNamespace(name="FULL_DECODE_ONLY")),
+        )
+
+        def __init__(self):
+            self.fail_ms_prepare = False
+            self.execute_model_state = None
+            self.model_state = types.SimpleNamespace(
+                prepare_inputs=self._ms_prepare_inputs,
+                prepare_dummy_inputs=lambda nr, nt: {},
+            )
+            self.cudagraph_manager = _CRMgr(self)
+
+        def _ms_prepare_inputs(self, ib, rs):
+            if self.fail_ms_prepare:
+                raise RuntimeError("model_state.prepare_inputs boom")
+            return {}
+
+        def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc):
+            return self._batch
+
+        def execute_model(self, scheduler_output, dummy_run=False, is_profile=False):
+            _, desc_out = dispatch_mod.dispatch_cg_and_sync_dp()
+            if getattr(desc_out, "num_tokens", 1) == 0:
+                return None
+            b = self.prepare_inputs(scheduler_output, self._req_state, self._desc)
+            self.model_state.prepare_inputs(b, self._req_state)
+            self.execute_model_state = types.SimpleNamespace(input_batch=b, hidden_states=torch.zeros(2, 16))
+            return self.execute_model_state
+
+    class _CRMgr:
+        def __init__(self, mr):
+            self.model_runner = mr
+            self.orig_calls = 0
+
+        def capture(self, *a, **k):
+            return None
+
+        def run_fullgraph(self, desc):
+            self.orig_calls += 1
+            return torch.zeros(2, 16)
+
+    cr_gate = _SCHED.V2SchedulerEvidence(_CRRunner, capture_guard=lambda: True)
+    cr_gate.install()
+    votes_seen = []
+    accept_flag = [True]
+
+    def _cr_vote(**kw):
+        votes_seen.append(kw)
+        if kw.get("local_error") is not None:
+            raise _COLLECTIVES.MegaKernelCollectiveError("propagated")
+        return _COLLECTIVES.DpUnifiedStepDecision(accept_flag[0], kw["rows"], False, True, False)
+
+    cr_gate.set_dp_unified_agreement(_cr_vote, tp_size=2)
+    cr_runner = _CRRunner()
+    # Attach gate hooks BEFORE controller.install() (CR-08!)
+    cr_gate.attach_dp_step_hooks(cr_runner, dispatch_targets=((dispatch_mod, "dispatch_cg_and_sync_dp"),))
+    # CR-07: simulate late patch_model_runner replacing dispatch_cg_and_sync_dp, then re-attach!
+    dispatch_mod.dispatch_cg_and_sync_dp = lambda *a, **k: (
+        types.SimpleNamespace(name="NONE"),
+        types.SimpleNamespace(num_tokens=cr_runner._dispatch_tokens),
+    )
+    cr_gate.attach_dp_step_hooks(cr_runner, dispatch_targets=((dispatch_mod, "dispatch_cg_and_sync_dp"),))
+    cr_runner._dispatch_tokens = 2
+    # CR-08: now install controller AFTER attach_dp_step_hooks; controller must detach gate's instance wrapper!
+    cr_ctrl = _GRAPH.MegaKernelGraphController(
+        runner=cr_runner,
+        gate=cr_gate,
+        coordinator=None,
+        pool=types.SimpleNamespace(device=dev, _mark_sessions_failed=lambda: None, unpin_all_geometries=lambda: None),
+        layer_entries=[],
+        abi=types.SimpleNamespace(max_rows_per_source=16, max_total_rows=64),
+        world=4,
+        control_device=dev,
+        control_group="ctrl",
+        dp_size=2,
+        manager_cls=_CRMgr,
+    )
+    cr_ctrl.install()
+    assert "run_fullgraph" not in cr_runner.cudagraph_manager.__dict__
+
+    # CR-06: V2DecodeStepHook under unified DP records accepted sample with 64-hex step_id and drops rejected sample!
+    class _FakeEvt:
+        def record(self, s):
+            return None
+
+        def query(self):
+            return True
+
+        def elapsed_time(self, other):
+            return 1.25
+
+    trace_hook = step_events_mod.V2DecodeStepHook(
+        _CRRunner,
+        event_factory=lambda r: _FakeEvt(),
+        stream_provider=lambda r: None,
+        rank_provider=lambda r: 0,
+        step_id_provider=cr_gate.step_id,
+        sample_gate=lambda r: cr_gate.is_pure_decode(),
+        output_dependencies_joined_by_execute_return=True,
+        provisional_sample_gate=lambda r: cr_gate.is_provisional_pure_decode(),
+        provisional_confirm_register=cr_gate.register_step_cleanup,
+    )
+    trace_hook.install()
+    try:
+        req_ids = ["t0", "t1"]
+        so = types.SimpleNamespace(
+            total_num_scheduled_tokens=2,
+            num_scheduled_tokens={"t0": 1, "t1": 1},
+            scheduled_spec_decode_tokens={},
+        )
+        cr_runner._req_state = types.SimpleNamespace(
+            req_ids=req_ids,
+            num_scheduled_tokens=np.ones(2, dtype=np.int32),
+            is_prefilling_np=np.zeros(2, dtype=np.bool_),
+            prefill_runs_as_decode_np=np.zeros(2, dtype=np.bool_),
+            prefill_len_np=np.full(2, 4, dtype=np.int32),
+            num_computed_prefill_tokens_np=np.full(2, 4, dtype=np.int32),
+        )
+        cr_runner._desc = types.SimpleNamespace(
+            cg_mode=types.SimpleNamespace(name="NONE"), num_ubatches=1, num_active_loras=0, num_reqs=2
+        )
+        cr_runner._batch = types.SimpleNamespace(
+            is_dummy=False,
+            req_ids=req_ids,
+            num_reqs=2,
+            num_tokens=2,
+            num_draft_tokens=0,
+            num_tokens_after_padding=2,
+            num_reqs_after_padding=2,
+            num_computed_tokens_np=np.full(2, 8, dtype=np.int32),
+            is_prefilling_np=np.zeros(2, dtype=np.bool_),
+            prefill_runs_as_decode_np=np.zeros(2, dtype=np.bool_),
+        )
+        # Accepted step -> 1 traced sample with canonical 64-hex step_id!
+        accept_flag[0] = True
+        cr_runner.execute_model(so, dummy_run=False, is_profile=False)
+        snap = trace_hook.snapshot(cr_runner)
+        assert len(snap["samples"]) == 1 and len(snap["samples"][0]["step_id"]) == 64
+
+        # Rejected step -> 0 new samples, counted in group_step_rejected!
+        accept_flag[0] = False
+        cr_runner.execute_model(so, dummy_run=False, is_profile=False)
+        snap2 = trace_hook.snapshot(cr_runner)
+        assert len(snap2["samples"]) == 1
+        assert snap2["skipped"]["group_step_rejected"] == 1
+
+        # CR-07: zero-token exit after late rebind emits 0 votes!
+        votes_seen.clear()
+        cr_runner._dispatch_tokens = 0
+        cr_runner.execute_model(so, dummy_run=False, is_profile=False)
+        assert votes_seen == []
+        cr_runner._dispatch_tokens = 2
+
+        # CR-11: failure inside model_state.prepare_inputs emits 1 error vote via finally!
+        votes_seen.clear()
+        cr_runner.fail_ms_prepare = True
+        with pytest.raises(_COLLECTIVES.MegaKernelCollectiveError):
+            cr_runner.execute_model(so, dummy_run=False, is_profile=False)
+        assert len(votes_seen) == 1 and isinstance(votes_seen[0]["local_error"], RuntimeError)
+    finally:
+        trace_hook.uninstall()
+        cr_ctrl.close()
+        cr_gate.uninstall()
+
+    # CR-12: Dummy FULL fallback with dummy_inputs_embeds preserves multidimensional RoPE positions with 1 embed call!
+    embed_calls_12 = [0]
+    seen_inputs_12 = []
+
+    class _MS12:
+        attn_metadata = {}
+        supports_mm_inputs = False
+        inputs_embeds = torch.ones(4, 16, dtype=torch.bfloat16)
+
+        def dummy_inputs_embeds(self, nt, input_ids=None):
+            embed_calls_12[0] += 1
+            return self.inputs_embeds[:nt]
+
+        def prepare_dummy_inputs(self, nr, nt):
+            emb = self.dummy_inputs_embeds(nt)
+            return {"inputs_embeds": emb, "positions": torch.zeros(3, nt, dtype=torch.int64)}
+
+    gate_12 = types.SimpleNamespace(
+        current_step_reason=lambda: "dp_rank_dummy_run",
+        force_step_fallback=lambda r: None,
+        current_step_batch=lambda: None,
+        is_local_dummy=lambda: True,
+        current_dummy_batch=lambda: types.SimpleNamespace(is_padding=torch.ones(4, dtype=torch.bool)),
+        was_dummy_embeds_prepared=lambda: True,
+    )
+    runner_12 = types.SimpleNamespace(
+        dp_size=2,
+        uses_inputs_embeds=True,
+        is_first_pp_rank=True,
+        vllm_config=types.SimpleNamespace(),
+        model_state=_MS12(),
+        input_buffers=types.SimpleNamespace(
+            input_ids=torch.zeros(4, dtype=torch.int64),
+            positions=torch.zeros(4, dtype=torch.int64),
+        ),
+        model=lambda **kw: (seen_inputs_12.append(kw), torch.zeros(4, 16))[1],
+    )
+    ctrl_12 = _GRAPH.MegaKernelGraphController(
+        runner=runner_12,
+        gate=gate_12,
+        coordinator=None,
+        pool=types.SimpleNamespace(device=dev),
+        layer_entries=[],
+        abi=types.SimpleNamespace(max_rows_per_source=16, max_total_rows=32),
+        world=2,
+        control_device=dev,
+        control_group="ctrl",
+        dp_size=2,
+        manager_cls=type("_Mgr12", (), {"capture": lambda *a: None, "run_fullgraph": lambda *a: None}),
+    )
+    ctrl_12._run_eager_fallback(
+        types.SimpleNamespace(use_aux_hidden_state_outputs=False),
+        types.SimpleNamespace(num_tokens=4, num_reqs=4, num_active_loras=0),
+    )
+    assert embed_calls_12 == [0], "dummy_inputs_embeds must NOT execute a second time"
+    assert seen_inputs_12[0]["positions"].shape == (3, 4), "multidimensional RoPE positions override must survive"
+
+    # CR-13: Standalone ImportError fallback fingerprint rejects uint64(2**63) identically to canonical helper!
+    sched_path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/glm5next/mega_kernel_scheduler.py"
+    spec_fb = importlib.util.spec_from_file_location("standalone_sched_cr13", sched_path)
+    assert spec_fb is not None and spec_fb.loader is not None
+    mod_fb = importlib.util.module_from_spec(spec_fb)
+    with patch.dict(
+        sys.modules, {"standalone_sched_cr13": mod_fb, "vllm_ascend.models.glm5next.mega_kernel_collectives": None}
+    ):
+        spec_fb.loader.exec_module(mod_fb)
+    with pytest.raises(ValueError, match="unsigned integer exceeding signed int64"):
+        mod_fb._compute_tp_batch_fingerprint_words(
+            1, ["r0"], np.array([2**63], dtype=np.uint64), np.array([1], dtype=np.int32)
+        )
+
+
+def test_closure_round2_regressions():
+    """Verify CR-01/02/03/04/05/07/11/12 closure round-2 fixes directly."""
+    dev = torch.device("cpu")
+
+    # 1. CR-04: unified FULL replay calls wait_stream EXACTLY ONCE (before vote, never a 2nd time in staging!)
+    wait_calls = [0]
+
+    class _OnceWaitStream:
+        def wait_stream(self, other):
+            wait_calls[0] += 1
+            if wait_calls[0] >= 2:
+                raise RuntimeError("second wait_stream post-vote boom")
+
+    class _MgrC4:
+        def __init__(self, r):
+            self.model_runner = r
+            self.runs = 0
+
+        def capture(self, *a, **k):
+            return None
+
+        def run_fullgraph(self, desc):
+            self.runs += 1
+            return torch.zeros(4, 16)
+
+    raw_c = torch.zeros(8, 3, 2 * 384, dtype=torch.bfloat16)
+    raw_r = torch.zeros(8, 2, 128, 128, dtype=torch.float32)
+    l0 = types.SimpleNamespace(
+        layer_idx=0,
+        num_hidden_layers=60,
+        layer_kind="kda",
+        _mlp_is_moe=True,
+        mhc=True,
+        is_mtp_layer=False,
+        is_sequence_parallel=False,
+        mlp=types.SimpleNamespace(enable_eplb=False),
+        self_attn=types.SimpleNamespace(
+            prefix="l0", pcp_size=1, kv_cache=(raw_c, raw_r), num_heads=4, local_num_heads=2, head_dim=128
+        ),
+    )
+    slab_c4 = torch.zeros(16, dtype=torch.int32)
+    s_idx = torch.tensor([0, 1], dtype=torch.int64)
+    q_loc = torch.tensor([0, 1, 2], dtype=torch.int32)
+    valid_meta_c4 = {
+        "l0": types.SimpleNamespace(
+            pcp_context=None,
+            num_prefills=0,
+            num_spec_decodes=0,
+            num_decodes=2,
+            num_actual_tokens=2,
+            num_decode_tokens=2,
+            non_spec_query_start_loc=q_loc,
+            non_spec_decode_metadata=types.SimpleNamespace(causal_conv1d=types.SimpleNamespace(cache_indices=s_idx)),
+            non_spec_state_indices_tensor=s_idx,
+        )
+    }
+    plan_c4 = _GRAPH.FullGraphPlan(
+        desc="d_c4",
+        padded_rows=4,
+        tokens_per_req=1,
+        padded_tokens=4,
+        stream_ptr=0,
+        bucket_key=(4, 1),
+        bucket=types.SimpleNamespace(set_active_rows=lambda n: None),
+        layer_bindings={},
+        conv_slots_i64=torch.zeros(4, dtype=torch.int64),
+        rec_init_slots_i64=torch.zeros(4, dtype=torch.int64),
+        conv_offsets_i64=None,
+        spec_rec_slots_i64=None,
+        layer_slot_groups={0: "g0"},
+        slot_groups={
+            "g0": _GRAPH.SlotGroupBuffers(
+                conv_slots_i64=torch.zeros(4, dtype=torch.int64),
+                rec_init_slots_i64=torch.zeros(4, dtype=torch.int64),
+                conv_offsets_i64=None,
+                spec_rec_slots_i64=None,
+                state_indices_i32=torch.full((4, 2), -1, dtype=torch.int32),
+            )
+        },
+        status_slab_view=slab_c4,
+        direct_live_ssm=True,
+        verified_once=True,
+        replay_count=1,
+        rep_live_ptrs={0: (int(raw_c.data_ptr()), int(raw_r.data_ptr()))},
+    )
+    runner_c4 = types.SimpleNamespace(model_state=types.SimpleNamespace(attn_metadata=valid_meta_c4))
+    runner_c4.cudagraph_manager = _MgrC4(runner_c4)
+    cached_c4 = [None]
+    gate_c4 = types.SimpleNamespace(
+        is_pure_decode=lambda: True,
+        is_dp_unified_mode=lambda: True,
+        current_dp_preflight_cache=lambda: cached_c4[0],
+        current_dp_sync_status_required=lambda: False,
+        resolve_dp_step_if_needed=lambda desc=None: None,
+    )
+    ctrl_c4 = _GRAPH.MegaKernelGraphController(
+        runner=runner_c4,
+        gate=gate_c4,
+        coordinator=None,
+        pool=types.SimpleNamespace(device=dev, _mark_sessions_failed=lambda: None, unpin_all_geometries=lambda: None),
+        layer_entries=[(l0, types.SimpleNamespace(validate_static_once=lambda lyr: None))],
+        abi=types.SimpleNamespace(max_rows_per_source=16, max_total_rows=64),
+        world=4,
+        control_device=dev,
+        control_group="ctrl",
+        dp_size=2,
+        manager_cls=_MgrC4,
+        direct_live_ssm=True,
+        fast_full_graph_replay=True,
+        dp_async_status_check=True,
+        status_check_interval=0,
+    )
+    ctrl_c4.install()
+    try:
+        ctrl_c4._plans["d_c4"] = plan_c4
+        ctrl_c4._last_status_stream = object()
+        ctrl_c4._async_status_hosts = [torch.zeros(1, dtype=torch.int32), torch.zeros(1, dtype=torch.int32)]
+        ctrl_c4._async_status_pending = [False, True]
+        ctrl_c4._async_status_events = [None, types.SimpleNamespace(query=lambda: False, synchronize=lambda: None)]
+        frame_c4 = types.SimpleNamespace(
+            local_dummy=False,
+            dp_local_pure=True,
+            execution_mode="full_graph",
+            actual_rows=2,
+            rows=4,
+            tokens_per_req=1,
+            step_metadata_cache={},
+            dp_has_full_plan=False,
+        )
+        with patch.object(_GRAPH, "_current_stream", return_value=_OnceWaitStream()):
+            ok_4, _, cache_4, err_4 = ctrl_c4.prepare_dp_unified_preflight("d_c4", frame_c4)
+            assert ok_4 is True and err_4 is None and wait_calls == [1]
+            cached_c4[0] = cache_4
+            out_4 = runner_c4.cudagraph_manager.run_fullgraph("d_c4")
+            assert out_4.shape == (4, 16) and wait_calls == [1] and runner_c4.cudagraph_manager.runs == 1
+    finally:
+        ctrl_c4._async_status_pending = [False, False]
+        ctrl_c4.close()
+
+    # 2. CR-03 + CR-05: Failed event+stream+device sync (and unavailable sync APIs) must NOT read host,
+    # must retain pending ownership, must NOT unpin geometries, while release_graphs still calls orig_release!
+    events_log: list[str] = []
+
+    class _TrackedHost:
+        def item(self):
+            events_log.append("host_read")
+            return 0
+
+    class _FailEvent:
+        def synchronize(self):
+            events_log.append("event_sync_failed")
+            raise RuntimeError("event fail")
+
+        def query(self):
+            return False
+
+    class _FailStream:
+        def synchronize(self):
+            events_log.append("stream_sync_failed")
+            raise RuntimeError("stream fail")
+
+    class _MgrC5:
+        def __init__(self, r):
+            self.model_runner = r
+
+        def capture(self, *a, **k):
+            return None
+
+        def run_fullgraph(self, desc):
+            events_log.append("orig_run")
+            return None
+
+        def release_graphs(self):
+            events_log.append("orig_release")
+
+    runner_c3 = types.SimpleNamespace(model_state=types.SimpleNamespace(attn_metadata={}))
+    runner_c3.cudagraph_manager = _MgrC5(runner_c3)
+    pool_c3 = types.SimpleNamespace(
+        device=types.SimpleNamespace(type="npu"),
+        _mark_sessions_failed=lambda: None,
+        unpin_all_geometries=lambda: events_log.append("unpin"),
+    )
+    ctrl_c3 = _GRAPH.MegaKernelGraphController(
+        runner=runner_c3,
+        gate=types.SimpleNamespace(),
+        coordinator=None,
+        pool=pool_c3,
+        layer_entries=[],
+        abi=types.SimpleNamespace(max_rows_per_source=16, max_total_rows=64),
+        world=4,
+        control_device=dev,
+        control_group="ctrl",
+        dp_size=2,
+        manager_cls=_MgrC5,
+        direct_live_ssm=True,
+        fast_full_graph_replay=True,
+        dp_async_status_check=True,
+    )
+    ctrl_c3.install()
+    try:
+        ctrl_c3._captured_mk_descs.add("d_c3")
+        ctrl_c3._async_status_hosts = [_TrackedHost(), _TrackedHost()]
+        ctrl_c3._async_status_pending = [True, False]
+        ctrl_c3._async_status_events = [_FailEvent(), None]
+        ctrl_c3._async_status_streams = [_FailStream(), None]
+
+        def _fail_dev_sync(d):
+            events_log.append("device_sync_failed")
+            raise RuntimeError("device fail")
+
+        with (
+            patch.object(torch, "npu", types.SimpleNamespace(synchronize=_fail_dev_sync), create=True),
+            pytest.raises(_COLLECTIVES.MegaKernelCollectiveError),
+        ):
+            runner_c3.cudagraph_manager.release_graphs()
+        assert "host_read" not in events_log
+        assert "unpin" not in events_log
+        assert "orig_release" in events_log
+        assert ctrl_c3._async_status_pending[0] is True
+        assert ctrl_c3._async_status_streams[0] is not None
+        assert "d_c3" in ctrl_c3._captured_mk_descs
+
+        # Unavailable fallback APIs (no stream, no torch.npu.synchronize) also keep pending and skip host read!
+        events_log.clear()
+        ctrl_c3._sticky_async_status_error = None
+        ctrl_c3._async_status_events = [None, None]
+        ctrl_c3._async_status_streams = [None, None]
+        with patch.object(torch, "npu", types.SimpleNamespace(), create=True):
+            err_unavail = ctrl_c3.drain_async_status_checks()
+        assert isinstance(err_unavail, _COLLECTIVES.MegaKernelCollectiveError)
+        assert "host_read" not in events_log
+        assert ctrl_c3._async_status_pending[0] is True
+    finally:
+        ctrl_c3.uninstall()
+
+    # 3. CR-01: (a) Dummy FULL rank voting inside dummy_inputs_embeds retains dispatched desc and aborts on lost plan!
+    #           (b) DP=1 missing-plan on captured MK desc aborts without calling orig_run!
+    class _DescC1:
+        def __init__(self):
+            self.cg_mode = types.SimpleNamespace(name="FULL")
+            self.num_tokens = 4
+            self.num_reqs = 4
+
+    cap_desc = _DescC1()
+    votes_c1: list[dict[str, Any]] = []
+    embeds_called_c1 = [0]
+
+    class _MgrC1:
+        def __init__(self, r):
+            self.model_runner = r
+            self.orig_runs = 0
+
+        def capture(self, *a, **k):
+            return None
+
+        def run_fullgraph(self, desc):
+            self.orig_runs += 1
+            return None
+
+    class _RunnerC1:
+        vllm_config = types.SimpleNamespace(
+            model_config=types.SimpleNamespace(enforce_eager=False),
+            compilation_config=types.SimpleNamespace(cudagraph_mode=types.SimpleNamespace(name="FULL_DECODE_ONLY")),
+        )
+
+        def __init__(self):
+            self.cudagraph_manager = _MgrC1(self)
+            self.model_state = types.SimpleNamespace(
+                attn_metadata={},
+                dummy_inputs_embeds=self._dummy_embeds,
+                prepare_dummy_inputs=lambda nr, nt: {},
+            )
+
+        def _dummy_embeds(self, nt, input_ids=None):
+            embeds_called_c1[0] += 1
+            return torch.zeros(nt, 16)
+
+        def dispatch_cg_and_sync_dp(self):
+            return (cap_desc.cg_mode, cap_desc)
+
+        def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc):
+            return None
+
+        def execute_model(self, scheduler_output, dummy_run=False, is_profile=False):
+            _, d = self.dispatch_cg_and_sync_dp()
+            self.model_state.dummy_inputs_embeds(d.num_tokens)
+            return self.cudagraph_manager.run_fullgraph(d)
+
+    gate_c1 = _SCHED.V2SchedulerEvidence(_RunnerC1, capture_guard=lambda: True)
+    gate_c1.install()
+    runner_c1 = _RunnerC1()
+    ctrl_c1 = _GRAPH.MegaKernelGraphController(
+        runner=runner_c1,
+        gate=gate_c1,
+        coordinator=None,
+        pool=types.SimpleNamespace(device=dev, _mark_sessions_failed=lambda: None, unpin_all_geometries=lambda: None),
+        layer_entries=[],
+        abi=types.SimpleNamespace(max_rows_per_source=16, max_total_rows=64),
+        world=4,
+        control_device=dev,
+        control_group="ctrl",
+        dp_size=2,
+        manager_cls=_MgrC1,
+    )
+    ctrl_c1.install()
+    try:
+
+        def _vote_c1(**kw):
+            votes_c1.append(kw)
+            if kw.get("local_error") is not None:
+                raise _COLLECTIVES.MegaKernelCollectiveError("lost captured plan abort") from kw["local_error"]
+            return _COLLECTIVES.DpUnifiedStepDecision(False, 0, True, True, True)
+
+        gate_c1.set_dp_unified_agreement(_vote_c1, tp_size=2)
+        gate_c1.set_dp_preflight_hook(ctrl_c1.prepare_dp_unified_preflight)
+        gate_c1.attach_dp_step_hooks(runner_c1, wrap_run_fullgraph=False)
+        # Descriptor is captured with MK, but live plan is missing!
+        ctrl_c1._captured_mk_descs.add(cap_desc)
+        so_c1 = types.SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={})
+        with pytest.raises(_COLLECTIVES.MegaKernelCollectiveError):
+            runner_c1.execute_model(so_c1, dummy_run=True, is_profile=False)
+        assert len(votes_c1) == 1 and isinstance(votes_c1[0]["local_error"], _COLLECTIVES.MegaKernelCollectiveError)
+        assert embeds_called_c1 == [0] and runner_c1.cudagraph_manager.orig_runs == 0
+    finally:
+        ctrl_c1.close()
+        gate_c1.uninstall()
+
+    # CR-01 (b): DP=1 lost captured plan aborts without replaying stale orig_run!
+    runner_dp1 = types.SimpleNamespace(model_state=types.SimpleNamespace(attn_metadata={}))
+    runner_dp1.cudagraph_manager = _MgrC1(runner_dp1)
+    ctrl_dp1 = _GRAPH.MegaKernelGraphController(
+        runner=runner_dp1,
+        gate=types.SimpleNamespace(is_pure_decode=lambda: True),
+        coordinator=None,
+        pool=types.SimpleNamespace(device=dev, _mark_sessions_failed=lambda: None, unpin_all_geometries=lambda: None),
+        layer_entries=[],
+        abi=types.SimpleNamespace(max_rows_per_source=16, max_total_rows=32),
+        world=2,
+        control_device=dev,
+        control_group="ctrl",
+        dp_size=1,
+        manager_cls=_MgrC1,
+    )
+    ctrl_dp1.install()
+    try:
+        ctrl_dp1._captured_mk_descs.add(cap_desc)
+        with pytest.raises(_COLLECTIVES.MegaKernelCollectiveError, match="lost its live plan"):
+            runner_dp1.cudagraph_manager.run_fullgraph(cap_desc)
+        assert runner_dp1.cudagraph_manager.orig_runs == 0
+    finally:
+        ctrl_dp1.close()
+
+    # 4. CR-07: Late dispatch_cg_and_sync_dp replacement auto-refreshes WITHOUT calling attach_dp_step_hooks again!
+    late_mod = types.SimpleNamespace(
+        dispatch_cg_and_sync_dp=lambda: (types.SimpleNamespace(name="NONE"), types.SimpleNamespace(num_tokens=2))
+    )
+
+    class _LateRunner:
+        vllm_config = types.SimpleNamespace(
+            model_config=types.SimpleNamespace(enforce_eager=False),
+            compilation_config=types.SimpleNamespace(cudagraph_mode=types.SimpleNamespace(name="NONE")),
+        )
+
+        def __init__(self):
+            self.fail_after_dispatch = False
+            self.model_state = types.SimpleNamespace(prepare_inputs=lambda ib, rs: {})
+
+        def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc):
+            return None
+
+        def execute_model(self, scheduler_output, dummy_run=False, is_profile=False):
+            _, d = late_mod.dispatch_cg_and_sync_dp()
+            if d.num_tokens == 0:
+                return "zero"
+            if self.fail_after_dispatch:
+                raise RuntimeError("post-dispatch boom")
+            self.model_state.prepare_inputs(None, None)
+            return "ok"
+
+    gate_c7 = _SCHED.V2SchedulerEvidence(_LateRunner, capture_guard=lambda: True)
+    gate_c7.install()
+    votes_c7: list[dict[str, Any]] = []
+    try:
+
+        def _vote_c7(**kw):
+            votes_c7.append(kw)
+            if kw.get("local_error") is not None:
+                raise _COLLECTIVES.MegaKernelCollectiveError("propagated") from kw["local_error"]
+            return _COLLECTIVES.DpUnifiedStepDecision(False, 0, False, True, False)
+
+        gate_c7.set_dp_unified_agreement(_vote_c7, tp_size=2)
+        lr = _LateRunner()
+        gate_c7.attach_dp_step_hooks(lr, dispatch_targets=((late_mod, "dispatch_cg_and_sync_dp"),))
+        # Replace dispatch_cg_and_sync_dp AFTER bootstrap WITHOUT calling attach_dp_step_hooks again!
+        next_toks = [0]
+        late_mod.dispatch_cg_and_sync_dp = lambda: (
+            types.SimpleNamespace(name="NONE"),
+            types.SimpleNamespace(num_tokens=next_toks[0]),
+        )
+        so_c7 = types.SimpleNamespace(total_num_scheduled_tokens=2, num_scheduled_tokens={"r0": 2})
+        # Zero-token exit emits 0 votes!
+        assert lr.execute_model(so_c7, dummy_run=False, is_profile=False) == "zero"
+        assert votes_c7 == []
+        # Post-dispatch failure participates in error vote!
+        next_toks[0] = 2
+        lr.fail_after_dispatch = True
+        with pytest.raises(_COLLECTIVES.MegaKernelCollectiveError):
+            lr.execute_model(so_c7, dummy_run=False, is_profile=False)
+        assert len(votes_c7) == 1 and isinstance(votes_c7[0]["local_error"], RuntimeError)
+    finally:
+        gate_c7.uninstall()
+
+    # 5. CR-02: Non-self-contained FULL plan with MLA status evaluation error still participates in EP all_reduce!
+    mla_ar: list[int] = []
+    mla_layer = types.SimpleNamespace(layer_idx=3, layer_kind="mla", self_attn=types.SimpleNamespace(prefix="mla3"))
+    plan_mla = _GRAPH.FullGraphPlan(
+        desc="d_mla",
+        padded_rows=4,
+        tokens_per_req=1,
+        padded_tokens=4,
+        stream_ptr=0,
+        bucket_key=(4, 1),
+        bucket=types.SimpleNamespace(set_active_rows=lambda n: None),
+        layer_bindings={},
+        conv_slots_i64=torch.zeros(4, dtype=torch.int64),
+        rec_init_slots_i64=torch.zeros(4, dtype=torch.int64),
+        conv_offsets_i64=None,
+        spec_rec_slots_i64=None,
+        mla_status_slab_view=torch.zeros(4, dtype=torch.int32),
+        direct_live_ssm=False,
+        in_graph_ssm_commit=False,
+        mla_layers=[(mla_layer, types.SimpleNamespace())],
+    )
+    ctrl_mla = _GRAPH.MegaKernelGraphController(
+        runner=types.SimpleNamespace(model_state=types.SimpleNamespace(attn_metadata={})),
+        gate=types.SimpleNamespace(),
+        coordinator=None,
+        pool=types.SimpleNamespace(
+            device=dev,
+            get_agree_scratch=lambda: torch.zeros(1, dtype=torch.int32),
+            _mark_sessions_failed=lambda: None,
+        ),
+        layer_entries=[(mla_layer, types.SimpleNamespace())],
+        abi=types.SimpleNamespace(max_rows_per_source=16, max_total_rows=64),
+        world=2,
+        control_device=dev,
+        control_group="ctrl",
+        dp_size=1,
+        manager_cls=_MgrC1,
+        direct_live_ssm=False,
+    )
+    fake_dec = types.SimpleNamespace(is_mla=True, actual_rows=2, rows=4)
+    with (
+        patch.object(_GRAPH.torch, "any", side_effect=RuntimeError("mla status boom")),
+        patch.object(_GRAPH.dist, "all_reduce", side_effect=lambda t, op=None, group=None: mla_ar.append(int(t[0]))),
+        pytest.raises(_COLLECTIVES.MegaKernelCollectiveError) as mla_exc,
+    ):
+        ctrl_mla._commit_replay(plan_mla, [(mla_layer, fake_dec)])
+    assert mla_ar == [1] and isinstance(mla_exc.value.__cause__, RuntimeError)
+
+    # 6. CR-12: (a) unprepared dummy embeds executes 1 embed call;
+    #           (b) helper-absent model_state preserves RoPE override!
+    unprep_embeds = [0]
+    unprep_seen: list[dict[str, Any]] = []
+
+    class _MSUnprep:
+        attn_metadata = {}
+        supports_mm_inputs = False
+        inputs_embeds = torch.ones(4, 16, dtype=torch.bfloat16)
+
+        def dummy_inputs_embeds(self, nt, input_ids=None):
+            unprep_embeds[0] += 1
+            return torch.full((nt, 16), 2.0, dtype=torch.bfloat16)
+
+        def prepare_dummy_inputs(self, nr, nt):
+            return {"positions": torch.zeros(3, nt, dtype=torch.int64)}
+
+    gate_u = types.SimpleNamespace(
+        current_step_reason=lambda: "dp_rank_dummy_run",
+        force_step_fallback=lambda r: None,
+        current_step_batch=lambda: None,
+        is_local_dummy=lambda: True,
+        current_dummy_batch=lambda: None,
+        was_dummy_embeds_prepared=lambda: False,
+    )
+    runner_u = types.SimpleNamespace(
+        dp_size=2,
+        uses_inputs_embeds=True,
+        is_first_pp_rank=True,
+        vllm_config=types.SimpleNamespace(),
+        model_state=_MSUnprep(),
+        input_buffers=types.SimpleNamespace(
+            input_ids=torch.zeros(4, dtype=torch.int64),
+            positions=torch.zeros(4, dtype=torch.int64),
+        ),
+        model=lambda **kw: (unprep_seen.append(kw), torch.zeros(4, 16))[1],
+    )
+    ctrl_u = _GRAPH.MegaKernelGraphController(
+        runner=runner_u,
+        gate=gate_u,
+        coordinator=None,
+        pool=types.SimpleNamespace(device=dev),
+        layer_entries=[],
+        abi=types.SimpleNamespace(max_rows_per_source=16, max_total_rows=32),
+        world=2,
+        control_device=dev,
+        control_group="ctrl",
+        dp_size=2,
+        manager_cls=_MgrC1,
+    )
+    ctrl_u._run_eager_fallback(
+        types.SimpleNamespace(use_aux_hidden_state_outputs=False),
+        types.SimpleNamespace(num_tokens=4, num_reqs=4, num_active_loras=0),
+    )
+    assert unprep_embeds == [1]
+    assert unprep_seen[0]["positions"].shape == (3, 4)
+    assert float(unprep_seen[0]["inputs_embeds"][0, 0]) == 2.0
+
+    # CR-12 (b): helper-absent model_state with cached embeds still preserves 3D RoPE positions!
+    absent_seen: list[dict[str, Any]] = []
+
+    class _MSNoHelper:
+        attn_metadata = {}
+        supports_mm_inputs = False
+        inputs_embeds = torch.full((4, 16), 3.0, dtype=torch.bfloat16)
+
+        def prepare_dummy_inputs(self, nr, nt):
+            return {"positions": torch.zeros(3, nt, dtype=torch.int64)}
+
+    runner_u.model_state = _MSNoHelper()
+    runner_u.model = lambda **kw: (absent_seen.append(kw), torch.zeros(4, 16))[1]
+    gate_u.was_dummy_embeds_prepared = lambda: True
+    ctrl_u._run_eager_fallback(
+        types.SimpleNamespace(use_aux_hidden_state_outputs=False),
+        types.SimpleNamespace(num_tokens=4, num_reqs=4, num_active_loras=0),
+    )
+    assert absent_seen[0]["positions"].shape == (3, 4)
+    assert float(absent_seen[0]["inputs_embeds"][0, 0]) == 3.0
+
+
+def test_closure_round3_regressions():
+    """Verify round-2 Astra closure probes: CR-03/04/05/07/12 and DP=1 TP=2 CR-01 real Gloo."""
+    dev = torch.device("cpu")
+
+    # 1. CR-03 (a): Post-submission copy_ exception retains pending slot + producer stream and syncs before unpin!
+    copy_log: list[str] = []
+
+    class _PostSubmitFailHost:
+        def copy_(self, src, non_blocking=False):
+            copy_log.append("copy_submitted_then_raised")
+            raise RuntimeError("post-submit copy boom")
+
+        def item(self):
+            copy_log.append("host_read")
+            return 0
+
+    class _ProdStream:
+        def __init__(self, fail_sync: bool = False):
+            self.fail_sync = fail_sync
+
+        def synchronize(self):
+            if self.fail_sync:
+                copy_log.append("stream_sync_failed")
+                raise RuntimeError("stream sync boom")
+            copy_log.append("stream_synced")
+
+    class _NoopEvent:
+        def record(self, s):
+            return None
+
+        def query(self):
+            return False
+
+        def synchronize(self):
+            return None
+
+    class _MgrR3:
+        def __init__(self, r):
+            self.model_runner = r
+            self.orig_runs = 0
+            self.fail_release = False
+
+        def capture(self, *a, **k):
+            return None
+
+        def run_fullgraph(self, desc):
+            self.orig_runs += 1
+            return None
+
+        def release_graphs(self):
+            copy_log.append("orig_release")
+            if self.fail_release:
+                raise RuntimeError("native release boom")
+
+    runner_r3 = types.SimpleNamespace(model_state=types.SimpleNamespace(attn_metadata={}))
+    runner_r3.cudagraph_manager = _MgrR3(runner_r3)
+    pool_r3 = types.SimpleNamespace(
+        device=types.SimpleNamespace(type="npu"),
+        _mark_sessions_failed=lambda: None,
+        unpin_all_geometries=lambda: copy_log.append("unpin"),
+    )
+    ctrl_r3 = _GRAPH.MegaKernelGraphController(
+        runner=runner_r3,
+        gate=types.SimpleNamespace(is_pure_decode=lambda: False),
+        coordinator=None,
+        pool=pool_r3,
+        layer_entries=[],
+        abi=types.SimpleNamespace(max_rows_per_source=16, max_total_rows=64),
+        world=4,
+        control_device=dev,
+        control_group="ctrl",
+        dp_size=2,
+        manager_cls=_MgrR3,
+        direct_live_ssm=True,
+        fast_full_graph_replay=True,
+        dp_async_status_check=True,
+    )
+    ctrl_r3.install()
+    plan_r3 = _GRAPH.FullGraphPlan(
+        desc="d_r3",
+        padded_rows=4,
+        tokens_per_req=1,
+        padded_tokens=4,
+        stream_ptr=0,
+        bucket_key=(4, 1),
+        bucket=types.SimpleNamespace(set_active_rows=lambda n: None),
+        layer_bindings={},
+        conv_slots_i64=torch.zeros(4, dtype=torch.int64),
+        rec_init_slots_i64=torch.zeros(4, dtype=torch.int64),
+        conv_offsets_i64=None,
+        spec_rec_slots_i64=None,
+        status_slab_view=torch.zeros(16, dtype=torch.int32),
+        direct_live_ssm=True,
+        verified_once=True,
+    )
+    s_prod = _ProdStream(fail_sync=True)
+    ctrl_r3._async_status_hosts = [_PostSubmitFailHost(), _PostSubmitFailHost()]
+    with (
+        patch.object(_GRAPH, "_current_stream", return_value=s_prod),
+        patch.object(torch, "npu", types.SimpleNamespace(Event=lambda enable_timing=False: _NoopEvent()), create=True),
+    ):
+        ctrl_r3._enqueue_async_status_check(plan_r3)
+    assert ctrl_r3._async_status_pending[0] is True
+    assert ctrl_r3._async_status_streams[0] is s_prod
+    assert isinstance(ctrl_r3._sticky_async_status_error, _COLLECTIVES.MegaKernelCollectiveError)
+
+    # CR-03 (b): Failed close() with unconfirmed DMA keeps _closed=False & retryable; restoring sync succeeds on retry!
+    with (
+        patch.object(torch, "npu", types.SimpleNamespace(), create=True),
+        pytest.raises(_COLLECTIVES.MegaKernelCollectiveError),
+    ):
+        ctrl_r3.close()
+    assert ctrl_r3._closed is False and ctrl_r3._installed is True and ctrl_r3.has_unconfirmed_async_dma is True
+    assert "unpin" not in copy_log and "host_read" not in copy_log
+    # Restore working stream sync and retry close() -> syncs, unpins, uninstalls, marks closed!
+    s_prod.fail_sync = False
+    with pytest.raises(_COLLECTIVES.MegaKernelCollectiveError):
+        ctrl_r3.close()
+    assert "stream_synced" in copy_log and "unpin" in copy_log
+    assert copy_log.index("stream_synced") < copy_log.index("unpin")
+    assert ctrl_r3._closed is True and ctrl_r3._installed is False and ctrl_r3.has_unconfirmed_async_dma is False
+
+    # 2. CR-05: Native release_graphs failure retains tombstones + pinned geometries & blocks future orig_run!
+    copy_log.clear()
+    runner_c5 = types.SimpleNamespace(model_state=types.SimpleNamespace(attn_metadata={}))
+    runner_c5.cudagraph_manager = _MgrR3(runner_c5)
+    runner_c5.cudagraph_manager.fail_release = True
+    ctrl_c5 = _GRAPH.MegaKernelGraphController(
+        runner=runner_c5,
+        gate=types.SimpleNamespace(is_pure_decode=lambda: False),
+        coordinator=None,
+        pool=types.SimpleNamespace(
+            device=dev,
+            _mark_sessions_failed=lambda: None,
+            unpin_all_geometries=lambda: copy_log.append("unpin"),
+        ),
+        layer_entries=[],
+        abi=types.SimpleNamespace(max_rows_per_source=16, max_total_rows=64),
+        world=4,
+        control_device=dev,
+        control_group="ctrl",
+        dp_size=2,
+        manager_cls=_MgrR3,
+    )
+    ctrl_c5.install()
+    try:
+        ctrl_c5._plans["d_c5"] = plan_r3
+        ctrl_c5._captured_mk_descs.add("d_c5")
+        # Native-only release failure -> retains tombstone & pinned geometries, subsequent run_fullgraph aborts!
+        with pytest.raises(RuntimeError, match="native release boom"):
+            runner_c5.cudagraph_manager.release_graphs()
+        assert "unpin" not in copy_log
+        assert "d_c5" in ctrl_c5._captured_mk_descs
+        with pytest.raises(_COLLECTIVES.MegaKernelCollectiveError, match="lost its live plan"):
+            runner_c5.cudagraph_manager.run_fullgraph("d_c5")
+        assert runner_c5.cudagraph_manager.orig_runs == 0
+
+        # Combined drain + native release failure preserves both messages and keeps tombstone!
+        ctrl_c5._sticky_async_status_error = _COLLECTIVES.MegaKernelCollectiveError("sticky drain boom")
+        with pytest.raises(_COLLECTIVES.MegaKernelCollectiveError, match="sticky drain boom.*native release boom"):
+            runner_c5.cudagraph_manager.release_graphs()
+        assert "unpin" not in copy_log and "d_c5" in ctrl_c5._captured_mk_descs
+
+        # Subsequent release_plans() and close() while native release remains unconfirmed MUST NOT retire resources!
+        ctrl_c5._sticky_async_status_error = None
+        with pytest.raises(_COLLECTIVES.MegaKernelCollectiveError, match="native graph release previously failed"):
+            ctrl_c5.release_plans()
+        assert "unpin" not in copy_log and "d_c5" in ctrl_c5._captured_mk_descs
+        with pytest.raises(_COLLECTIVES.MegaKernelCollectiveError, match="native graph release previously failed"):
+            ctrl_c5.close()
+        assert ctrl_c5._closed is False and ctrl_c5._installed is True and ctrl_c5.has_unconfirmed_teardown is True
+        assert "unpin" not in copy_log and "d_c5" in ctrl_c5._captured_mk_descs
+        with pytest.raises(_COLLECTIVES.MegaKernelCollectiveError, match="lost its live plan"):
+            runner_c5.cudagraph_manager.run_fullgraph("d_c5")
+        assert runner_c5.cudagraph_manager.orig_runs == 0
+
+        # Once native release_graphs() succeeds on retry, tombstones clear, geometries unpin, and close() finishes!
+        runner_c5.cudagraph_manager.fail_release = False
+        runner_c5.cudagraph_manager.release_graphs()
+        assert "unpin" in copy_log and "d_c5" not in ctrl_c5._captured_mk_descs
+        assert ctrl_c5.has_unconfirmed_teardown is False
+        ctrl_c5.close()
+        assert ctrl_c5._closed is True and ctrl_c5._installed is False
+    finally:
+        ctrl_c5.uninstall()
+
+    # 3. CR-04: Different stream lacking wait_stream cannot proceed without establishing ordering!
+    ctrl_c4m = _GRAPH.MegaKernelGraphController(
+        runner=types.SimpleNamespace(model_state=types.SimpleNamespace(attn_metadata={})),
+        gate=types.SimpleNamespace(),
+        coordinator=None,
+        pool=types.SimpleNamespace(device=types.SimpleNamespace(type="npu"), _mark_sessions_failed=lambda: None),
+        layer_entries=[],
+        abi=types.SimpleNamespace(max_rows_per_source=16, max_total_rows=64),
+        world=4,
+        control_device=dev,
+        control_group="ctrl",
+        dp_size=2,
+        manager_cls=_MgrR3,
+        direct_live_ssm=True,
+        fast_full_graph_replay=True,
+        dp_async_status_check=True,
+    )
+    ctrl_c4m._plans["d_m"] = plan_r3
+    ctrl_c4m._async_status_hosts = [torch.zeros(1, dtype=torch.int32), torch.zeros(1, dtype=torch.int32)]
+    ctrl_c4m._async_status_pending = [False, True]
+    ctrl_c4m._async_status_events = [None, types.SimpleNamespace(query=lambda: False)]  # no synchronize
+    ctrl_c4m._async_status_streams = [None, object()]  # no synchronize
+    ctrl_c4m._last_status_stream = ctrl_c4m._async_status_streams[1]
+    frame_m = types.SimpleNamespace(
+        local_dummy=False,
+        dp_local_pure=True,
+        execution_mode="full_graph",
+        actual_rows=2,
+        rows=4,
+        tokens_per_req=1,
+        step_metadata_cache={},
+        dp_has_full_plan=False,
+    )
+    with (
+        patch.object(_GRAPH, "_current_stream", return_value=object()),  # different stream, no wait_stream!
+        patch.object(torch, "npu", types.SimpleNamespace(), create=True),  # no device sync either!
+    ):
+        ok_m, _, cache_m, err_m = ctrl_c4m.prepare_dp_unified_preflight("d_m", frame_m)
+    assert ok_m is False and cache_m is None and isinstance(err_m, _COLLECTIVES.MegaKernelCollectiveError)
+
+    # 4. CR-07: Class-level replacement of inherited runner.dispatch_cg_and_sync_dp auto-refreshes!
+    class _ClsDispatchRunner:
+        vllm_config = types.SimpleNamespace(
+            model_config=types.SimpleNamespace(enforce_eager=False),
+            compilation_config=types.SimpleNamespace(cudagraph_mode=types.SimpleNamespace(name="NONE")),
+        )
+
+        def __init__(self):
+            self.fail_after = False
+            self.model_state = types.SimpleNamespace(prepare_inputs=lambda ib, rs: {})
+
+        def dispatch_cg_and_sync_dp(self):
+            return (types.SimpleNamespace(name="NONE"), types.SimpleNamespace(num_tokens=4))
+
+        def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc):
+            return None
+
+        def execute_model(self, scheduler_output, dummy_run=False, is_profile=False):
+            _, d = self.dispatch_cg_and_sync_dp()
+            if d.num_tokens == 0:
+                return "zero"
+            if self.fail_after:
+                raise RuntimeError("post-class-replace boom")
+            self.model_state.prepare_inputs(None, None)
+            return "ok"
+
+    gate_cls = _SCHED.V2SchedulerEvidence(_ClsDispatchRunner, capture_guard=lambda: True)
+    gate_cls.install()
+    votes_cls: list[dict[str, Any]] = []
+    try:
+
+        def _vote_cls(**kw):
+            votes_cls.append(kw)
+            if kw.get("local_error") is not None:
+                raise _COLLECTIVES.MegaKernelCollectiveError("propagated") from kw["local_error"]
+            return _COLLECTIVES.DpUnifiedStepDecision(False, 0, False, True, False)
+
+        gate_cls.set_dp_unified_agreement(_vote_cls, tp_size=2)
+        cr_obj = _ClsDispatchRunner()
+        gate_cls.attach_dp_step_hooks(cr_obj)
+        # Replace inherited class method AFTER attachment WITHOUT calling attach_dp_step_hooks again!
+        cls_tokens = [0]
+        _ClsDispatchRunner.dispatch_cg_and_sync_dp = lambda self: (
+            types.SimpleNamespace(name="NONE"),
+            types.SimpleNamespace(num_tokens=cls_tokens[0]),
+        )
+        so_cls = types.SimpleNamespace(total_num_scheduled_tokens=2, num_scheduled_tokens={"r0": 2})
+        assert cr_obj.execute_model(so_cls, dummy_run=False, is_profile=False) == "zero"
+        assert votes_cls == []
+        cls_tokens[0] = 2
+        cr_obj.fail_after = True
+        with pytest.raises(_COLLECTIVES.MegaKernelCollectiveError):
+            cr_obj.execute_model(so_cls, dummy_run=False, is_profile=False)
+        assert len(votes_cls) == 1 and isinstance(votes_cls[0]["local_error"], RuntimeError)
+    finally:
+        gate_cls.uninstall()
+
+    # 5. CR-12: (a) Fresh return tensor from dummy_inputs_embeds beats stale buffer;
+    #           (b) Unprepared prepare_dummy_inputs returning cached inputs_embeds key STILL calls dummy_inputs_embeds!
+    de_calls_r3 = [0]
+    seen_r3: list[dict[str, Any]] = []
+
+    class _MSFresh:
+        attn_metadata = {}
+        supports_mm_inputs = False
+        inputs_embeds = torch.ones(4, 16, dtype=torch.bfloat16)
+
+        def dummy_inputs_embeds(self, nt, input_ids=None):
+            de_calls_r3[0] += 1
+            return torch.full((nt, 16), 2.0, dtype=torch.bfloat16)
+
+        def prepare_dummy_inputs(self, nr, nt):
+            # Returns stale inputs_embeds buffer WITHOUT calling dummy_inputs_embeds!
+            return {
+                "inputs_embeds": self.inputs_embeds[:nt],
+                "positions": torch.zeros(3, nt, dtype=torch.int64),
+            }
+
+    gate_f = types.SimpleNamespace(
+        current_step_reason=lambda: "dp_rank_dummy_run",
+        force_step_fallback=lambda r: None,
+        current_step_batch=lambda: None,
+        is_local_dummy=lambda: True,
+        current_dummy_batch=lambda: None,
+        was_dummy_embeds_prepared=lambda: True,
+        current_dummy_embeds=lambda: torch.full((4, 16), 2.0, dtype=torch.bfloat16),
+    )
+    runner_f = types.SimpleNamespace(
+        dp_size=2,
+        uses_inputs_embeds=True,
+        is_first_pp_rank=True,
+        vllm_config=types.SimpleNamespace(),
+        model_state=_MSFresh(),
+        input_buffers=types.SimpleNamespace(
+            input_ids=torch.zeros(4, dtype=torch.int64),
+            positions=torch.zeros(4, dtype=torch.int64),
+        ),
+        model=lambda **kw: (seen_r3.append(kw), torch.zeros(4, 16))[1],
+    )
+    ctrl_f = _GRAPH.MegaKernelGraphController(
+        runner=runner_f,
+        gate=gate_f,
+        coordinator=None,
+        pool=types.SimpleNamespace(device=dev),
+        layer_entries=[],
+        abi=types.SimpleNamespace(max_rows_per_source=16, max_total_rows=32),
+        world=2,
+        control_device=dev,
+        control_group="ctrl",
+        dp_size=2,
+        manager_cls=_MgrR3,
+    )
+    # (a) Prepared with fresh return tensor (2.0) vs stale buffer (1.0) -> forward gets 2.0, 0 extra calls!
+    ctrl_f._run_eager_fallback(
+        types.SimpleNamespace(use_aux_hidden_state_outputs=False),
+        types.SimpleNamespace(num_tokens=4, num_reqs=4, num_active_loras=0),
+    )
+    assert de_calls_r3 == [0]
+    assert float(seen_r3[-1]["inputs_embeds"][0, 0]) == 2.0
+    assert seen_r3[-1]["positions"].shape == (3, 4)
+
+    # (b) Unprepared + prepare_dummy_inputs returns cached key without calling helper -> helper runs ONCE, gets 2.0!
+    gate_f.was_dummy_embeds_prepared = lambda: False
+    gate_f.current_dummy_embeds = lambda: None
+    ctrl_f._run_eager_fallback(
+        types.SimpleNamespace(use_aux_hidden_state_outputs=False),
+        types.SimpleNamespace(num_tokens=4, num_reqs=4, num_active_loras=0),
+    )
+    assert de_calls_r3 == [1]
+    assert float(seen_r3[-1]["inputs_embeds"][0, 0]) == 2.0
+    assert seen_r3[-1]["positions"].shape == (3, 4)
+
+    # 6. CR-01 real 2-rank (DP=1, TP=2) multiprocess Gloo test!
+    worker = Path(__file__).with_name("mega_kernel_dp_tp_ep_gloo_worker.py")
+    proc = subprocess.run(
+        [sys.executable, str(worker), "dp1_cr01"],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, f"DP=1 CR-01 worker failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "DP1_CR01_GLOO_WORKER_PASS world=2 tp=2 dp=1" in proc.stdout
 
 
 @pytest.mark.parametrize(("world", "tp_size"), [(4, 2), (2, 1)])

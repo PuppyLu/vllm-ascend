@@ -692,6 +692,7 @@ class NPUModelRunner(GPUModelRunner):
                 logger.exception("Failed to remove Decode step timing hook")
             self._decode_step_trace = None
 
+        unconfirmed_mk_dma = False
         graph_controller = getattr(self, "_megakernel_graph_controller", None)
         if graph_controller is not None:
             try:
@@ -700,16 +701,22 @@ class NPUModelRunner(GPUModelRunner):
                 if shutdown_error is None:
                     shutdown_error = exc
                 logger.exception("MegaKernel graph controller teardown failed")
-            self._megakernel_graph_controller = None
+            unconfirmed_mk_dma = bool(
+                getattr(graph_controller, "has_unconfirmed_teardown", False)
+                or getattr(graph_controller, "has_unconfirmed_async_dma", False)
+            )
+            if not unconfirmed_mk_dma:
+                self._megakernel_graph_controller = None
 
-        for session in getattr(self, "_megakernel_sessions", ()):
-            try:
-                session.close()
-            except Exception as exc:
-                if shutdown_error is None:
-                    shutdown_error = exc
-                logger.exception("MegaKernel session teardown failed; terminate the entire distributed job")
-        self._megakernel_sessions = []
+        if not unconfirmed_mk_dma:
+            for session in getattr(self, "_megakernel_sessions", ()):
+                try:
+                    session.close()
+                except Exception as exc:
+                    if shutdown_error is None:
+                        shutdown_error = exc
+                    logger.exception("MegaKernel session teardown failed; terminate the entire distributed job")
+            self._megakernel_sessions = []
         if self._decode_layer_kernel_gate is not None:
             try:
                 from vllm_ascend.models.glm5next.mega_kernel_bootstrap import uninstall_runner_hooks

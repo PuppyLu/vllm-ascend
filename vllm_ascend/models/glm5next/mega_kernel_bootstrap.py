@@ -45,12 +45,11 @@ from vllm_ascend.models.glm5next.mega_kernel_collectives import (
     HcclDomainInspector,
     admission_control,
     agree_decode_step_contract,
-    agree_dp_execute_mode,
-    agree_dp_tp_ep_step_contract,
+    agree_dp_step_unified,
     agree_dp_tp_ep_topology,
     agree_or_abort,
     digest_agreement,
-    sync_dp_mixed_prepare_error,
+    dp_unified_step_scratch_numel,
     validate_dp_tp_ep_topology,
 )
 from vllm_ascend.models.glm5next.mega_kernel_manifest import validate_shared_expert_tp_layout
@@ -406,6 +405,7 @@ def bootstrap(runner: Any, config_path: str):
         direct_live_ssm = _opt_bool(cfg, "direct_live_ssm", False)
         fast_full_graph_replay = _opt_bool(cfg, "fast_full_graph_replay", False)
         skip_steady_state_step_agreement = _opt_bool(cfg, "skip_steady_state_step_agreement", fast_full_graph_replay)
+        dp_async_status_check = _opt_bool(cfg, "dp_async_status_check", False)
         status_check_interval = cfg.get("status_check_interval", 0)
         if type(status_check_interval) is not int or status_check_interval < 0:
             raise ValueError("status_check_interval must be a non-negative integer")
@@ -487,10 +487,6 @@ def bootstrap(runner: Any, config_path: str):
         control_group=control,
         local_tp_rank=wrapper_tp_rank,
     )
-    tp_control = None
-    if dp_size > 1 and tp_size > 1:
-        tp_control_groups = [dist.new_group(ranks=g, backend="gloo") for g in tp_partition]
-        tp_control = tp_control_groups[dp_rank]
     tp_groups = [dist.new_group(ranks=g, backend="hccl") for g in tp_partition]
     tp = tp_groups[dp_rank]
     ep = dist.new_group(ranks=members, backend="hccl")
@@ -648,56 +644,65 @@ def bootstrap(runner: Any, config_path: str):
                 sequence[0] += 1
             return same
 
+        _gate.set_max_rows_per_source(abi.max_rows_per_source)
+        _gate.set_step_agreement(agree_step)
+
     else:
-        tp_step_contract_scratch = pool.get_tp_step_contract_scratch()
-        dp_execute_scratch = pool.get_dp_execute_scratch()
-        dp_mixed_sync_scratch = pool.get_dp_mixed_sync_scratch()
+        dp_unified_scratch = pool.get_dp_unified_step_scratch(dp_unified_step_scratch_numel(dp_size, tp_size))
 
-        def dp_execute_gate(local_dummy: bool) -> tuple[bool, bool]:
-            return agree_dp_execute_mode(
-                local_dummy,
-                control_device,
-                control,
-                scratch=dp_execute_scratch,
-            )
-
-        def dp_mixed_prepare_sync(local_error: Exception | None) -> None:
-            sync_dp_mixed_prepare_error(
-                local_error,
-                control_device,
-                control,
-                scratch=dp_mixed_sync_scratch,
-            )
-
-        _gate.set_dp_execute_gate(dp_execute_gate)
-        _gate.set_dp_mixed_prepare_sync(dp_mixed_prepare_sync)
-        _gate.attach_mixed_dummy_hooks(runner)
-
-        def agree_step(accepted, tp_digest, ep_digest, rows, local_error=None):
-            same, _ = agree_dp_tp_ep_step_contract(
-                accepted,
-                rows,
-                tp_digest,
-                ep_digest,
-                abi.max_rows_per_source,
-                abi.max_total_rows,
-                world,
-                control_device,
-                control,
-                tp_group=tp_control,
+        def agree_dp_unified(
+            *,
+            is_dummy,
+            accepted,
+            execution_mode,
+            rows,
+            tokens_per_req,
+            padded_tokens,
+            need_sync_status=True,
+            has_full_plan=False,
+            tp_fingerprint_words=None,
+            local_error=None,
+        ):
+            decision = agree_dp_step_unified(
+                is_dummy=is_dummy,
+                accepted=accepted,
+                execution_mode=execution_mode,
+                rows=rows,
+                tokens_per_req=tokens_per_req,
+                padded_tokens=padded_tokens,
+                max_rows_per_source=abi.max_rows_per_source,
+                max_total_rows=abi.max_total_rows,
+                world=world,
+                dp_size=dp_size,
                 tp_size=tp_size,
-                tp_scratch=tp_step_contract_scratch,
-                ep_scratch=step_contract_scratch,
+                dp_rank=dp_rank,
+                device=control_device,
+                ep_group=control,
+                need_sync_status=need_sync_status,
+                has_full_plan=has_full_plan,
+                tp_fingerprint_words=tp_fingerprint_words,
+                scratch=dp_unified_scratch,
                 local_error=local_error,
             )
-            if same:
+            if decision.accepted:
                 if sequence[0] >= 2**31 - 1:
                     raise RuntimeError("MC2 session step counter exhausted; restart the job")
                 sequence[0] += 1
-            return same
+            return decision
 
-    _gate.set_max_rows_per_source(abi.max_rows_per_source)
-    _gate.set_step_agreement(agree_step)
+        _gate.set_max_rows_per_source(abi.max_rows_per_source)
+        _gate.set_dp_unified_agreement(agree_dp_unified, tp_size=tp_size)
+        _gate.set_dp_fallback_hooks(
+            None,
+            lambda err: agree_or_abort(
+                err,
+                control_device,
+                control,
+                "DP post-vote input preparation",
+                scratch=pool.get_agree_scratch(),
+            ),
+        )
+        _gate.attach_dp_step_hooks(runner, wrap_run_fullgraph=not use_full_graph)
 
     sessions, layer_backends = [], []
     prop_rounds = admission_control(1, tp_size, True)
@@ -1143,18 +1148,23 @@ def bootstrap(runner: Any, config_path: str):
             direct_live_ssm=direct_live_ssm,
             fast_full_graph_replay=fast_full_graph_replay,
             status_check_interval=status_check_interval,
+            dp_async_status_check=dp_async_status_check,
         )
         controller.install()
-        if skip_steady_state_step_agreement and dp_size == 1:
-            _gate.set_steady_state_predicate(controller.is_verified_fast_replay)
-            _gate.set_skip_non_decode_predicate(controller.can_skip_non_decode_step_agreement)
-        elif skip_steady_state_step_agreement and dp_size > 1:
+        if dp_size > 1:
+            _gate.set_dp_preflight_hook(controller.prepare_dp_unified_preflight)
             logger.info(
-                "MegaKernel retaining per-step CPU Gloo agreement under DP=%d TP=%d EP=%d to prevent cross-DP desync",
+                "MegaKernel enabled unified single-collective EP agreement under DP=%d TP=%d EP=%d "
+                "(dp_async_status_check=%s, status_check_interval=%d)",
                 dp_size,
                 tp_size,
                 world,
+                dp_async_status_check,
+                status_check_interval,
             )
+        elif skip_steady_state_step_agreement:
+            _gate.set_steady_state_predicate(controller.is_verified_fast_replay)
+            _gate.set_skip_non_decode_predicate(controller.can_skip_non_decode_step_agreement)
 
     for layer, adapter in adapters:
         adapter.install(

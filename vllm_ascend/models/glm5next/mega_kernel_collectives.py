@@ -7,12 +7,82 @@ from __future__ import annotations
 
 import ctypes as C
 import hashlib
+import struct
+from collections import namedtuple
+from collections.abc import Sequence
 from typing import Any
 
+import numpy as np
 import torch
 import torch.distributed as dist
 
 _DIGEST_WORDS = 16
+_SLOT_UNSET = -(2**31)
+_DP_UNIFIED_HEADER_WORDS = 13
+_DP_TP_DIGEST_WORDS = 8
+_EXEC_MODE_TO_CODE = {
+    "eager": 1,
+    "piecewise_graph": 2,
+    "full_graph": 3,
+}
+_INT64_MIN = -(2**63)
+_INT64_MAX = 2**63 - 1
+_INT32_MAX = 2**31 - 1
+
+DpUnifiedStepDecision = namedtuple(
+    "DpUnifiedStepDecision",
+    ("accepted", "rows", "any_dummy", "any_active", "need_sync_status", "any_full_plan"),
+    defaults=(False,),
+)
+
+
+def dp_unified_step_scratch_numel(dp_size: int, tp_size: int) -> int:
+    """Return required int32 element count for ``agree_dp_step_unified`` scratch."""
+    if type(dp_size) is not int or dp_size < 1 or type(tp_size) is not int or tp_size < 1:
+        raise ValueError("dp_size and tp_size must be positive integers")
+    if tp_size == 1:
+        return _DP_UNIFIED_HEADER_WORDS
+    return _DP_UNIFIED_HEADER_WORDS + 2 * _DP_TP_DIGEST_WORDS * dp_size
+
+
+def _canonical_int64_le_bytes(arr: Any, expected_len: int, name: str) -> bytes:
+    """Validate a 1-D integer NumPy array fits signed int64 and return canonical ``<i8`` bytes."""
+    if not isinstance(arr, np.ndarray) or arr.ndim != 1 or arr.size != expected_len or arr.dtype.kind not in "iu":
+        raise ValueError(f"{name} must be a 1-D integer NumPy array of length {expected_len}")
+    if arr.dtype.kind == "u" and expected_len > 0:
+        max_val = int(arr.max())
+        if max_val > _INT64_MAX:
+            raise ValueError(f"{name} contains unsigned integer exceeding signed int64 range")
+    return np.ascontiguousarray(arr, dtype="<i8").tobytes()
+
+
+def compute_tp_batch_fingerprint_words(
+    actual_rows: int,
+    req_ids: Sequence[str],
+    computed: np.ndarray,
+    counts: np.ndarray,
+) -> tuple[int, ...]:
+    """Compute a canonical 128-bit BLAKE2b TP-group batch fingerprint as 8 uint16 ints.
+
+    Probabilistic identity agreement (2^-128 collision resistance) avoiding per-step
+    JSON serialization and SHA-256 while preserving canonical length-prefixed UTF-8
+    encoding and fixed-width little-endian int64 counters.
+    """
+    if type(actual_rows) is not int or actual_rows < 1:
+        raise ValueError("actual_rows must be a positive integer")
+    if len(req_ids) != actual_rows:
+        raise ValueError("req_ids length must equal actual_rows")
+    h = hashlib.blake2b(digest_size=16)
+    h.update(struct.pack("<Q", actual_rows))
+    for rid in req_ids:
+        if not isinstance(rid, str):
+            raise ValueError("request ID must be a string")
+        raw = rid.encode("utf-8")
+        h.update(struct.pack("<I", len(raw)))
+        h.update(raw)
+    h.update(_canonical_int64_le_bytes(computed, actual_rows, "computed"))
+    h.update(_canonical_int64_le_bytes(counts, actual_rows, "counts"))
+    return struct.unpack("<8H", h.digest())
 
 
 class MegaKernelCollectiveError(RuntimeError):
@@ -419,6 +489,198 @@ def agree_dp_tp_ep_step_contract(
     if not (ep_digest_ok and rows_ok):
         return False, 0
     return True, int(max_rows)
+
+
+def _valid_int32_pos(val: Any) -> bool:
+    return not isinstance(val, bool) and isinstance(val, int) and 1 <= val <= _INT32_MAX
+
+
+def _pack_dp_unified_payload(
+    *,
+    is_dummy: bool,
+    accepted: bool,
+    execution_mode: str,
+    rows: int,
+    tokens_per_req: int,
+    padded_tokens: int,
+    max_rows_per_source: int,
+    max_total_rows: int,
+    world: int,
+    dp_size: int,
+    tp_size: int,
+    dp_rank: int,
+    need_sync_status: bool,
+    has_full_plan: bool,
+    tp_fingerprint_words: Sequence[int] | None,
+    local_error: Exception | None,
+) -> tuple[list[int], Exception | None]:
+    """Validate and pack the single EP MAX-all_reduce payload; convert local packing faults into status=2."""
+    numel = dp_unified_step_scratch_numel(dp_size, tp_size)
+    payload = [0] * _DP_UNIFIED_HEADER_WORDS
+    if tp_size > 1:
+        payload.extend([_SLOT_UNSET] * (numel - _DP_UNIFIED_HEADER_WORDS))
+    payload[1] = 1 if bool(is_dummy) else 0
+    payload[2] = 0 if bool(is_dummy) else 1
+    payload[3] = 1 if bool(need_sync_status) else 0
+    payload[12] = 1 if bool(has_full_plan) else 0
+    err = local_error
+    if err is not None:
+        payload[0] = 2
+        return payload, err
+    if is_dummy or accepted is not True:
+        payload[0] = 1
+        return payload, None
+    try:
+        mode_code = _EXEC_MODE_TO_CODE.get(execution_mode)
+        valid_geom = (
+            mode_code is not None
+            and _valid_int32_pos(rows)
+            and _valid_int32_pos(tokens_per_req)
+            and _valid_int32_pos(padded_tokens)
+            and rows <= max_rows_per_source
+            and rows * world <= max_total_rows
+        )
+        if not valid_geom:
+            payload[0] = 1
+            return payload, None
+        words_checked: list[int] | None = None
+        if tp_size > 1:
+            if tp_fingerprint_words is None or len(tp_fingerprint_words) != _DP_TP_DIGEST_WORDS:
+                payload[0] = 1
+                return payload, None
+            words_checked = []
+            for w in tp_fingerprint_words:
+                if type(w) is not int or not 0 <= w <= 0xFFFF:
+                    raise ValueError(f"invalid TP fingerprint word: {w!r}")
+                words_checked.append(w)
+        assert mode_code is not None
+        payload[0] = 0
+        payload[4] = mode_code
+        payload[5] = -mode_code
+        payload[6] = rows
+        payload[7] = -rows
+        payload[8] = tokens_per_req
+        payload[9] = -tokens_per_req
+        payload[10] = padded_tokens
+        payload[11] = -padded_tokens
+        if words_checked is not None:
+            base = _DP_UNIFIED_HEADER_WORDS + 2 * _DP_TP_DIGEST_WORDS * dp_rank
+            for idx, w in enumerate(words_checked):
+                payload[base + idx] = w
+                payload[base + _DP_TP_DIGEST_WORDS + idx] = -w
+        return payload, None
+    except Exception as exc:
+        payload[0] = 2
+        for i in range(4, _DP_UNIFIED_HEADER_WORDS):
+            payload[i] = 0
+        if tp_size > 1:
+            for i in range(_DP_UNIFIED_HEADER_WORDS, numel):
+                payload[i] = _SLOT_UNSET
+        return payload, exc
+
+
+def agree_dp_step_unified(
+    *,
+    is_dummy: bool,
+    accepted: bool,
+    execution_mode: str,
+    rows: int,
+    tokens_per_req: int,
+    padded_tokens: int,
+    max_rows_per_source: int,
+    max_total_rows: int,
+    world: int,
+    dp_size: int,
+    tp_size: int,
+    dp_rank: int,
+    device,
+    ep_group,
+    need_sync_status: bool = True,
+    has_full_plan: bool = False,
+    tp_fingerprint_words: Sequence[int] | None = None,
+    scratch=None,
+    local_error: Exception | None = None,
+) -> DpUnifiedStepDecision:
+    """Agree dummy/active status, replay sync policy, cross-EP geometry, and per-DP TP batch equality in ONE EP Gloo."""
+    if (
+        type(world) is not int
+        or type(dp_size) is not int
+        or type(tp_size) is not int
+        or type(dp_rank) is not int
+        or dp_size < 1
+        or tp_size < 1
+        or dp_size * tp_size != world
+        or not 0 <= dp_rank < dp_size
+    ):
+        raise ValueError("invalid DP x TP = EP topology parameters for agree_dp_step_unified")
+    numel = dp_unified_step_scratch_numel(dp_size, tp_size)
+    payload, pack_error = _pack_dp_unified_payload(
+        is_dummy=is_dummy,
+        accepted=accepted,
+        execution_mode=execution_mode,
+        rows=rows,
+        tokens_per_req=tokens_per_req,
+        padded_tokens=padded_tokens,
+        max_rows_per_source=max_rows_per_source,
+        max_total_rows=max_total_rows,
+        world=world,
+        dp_size=dp_size,
+        tp_size=tp_size,
+        dp_rank=dp_rank,
+        need_sync_status=need_sync_status,
+        has_full_plan=has_full_plan,
+        tp_fingerprint_words=tp_fingerprint_words,
+        local_error=local_error,
+    )
+    target_dev = torch.device(device)
+    if (
+        _usable_scratch(scratch)
+        and scratch.numel() == numel
+        and scratch.dtype == torch.int32
+        and scratch.device == target_dev
+    ):
+        values = scratch
+        values.copy_(torch.tensor(payload, dtype=torch.int32))
+    else:
+        values = torch.tensor(payload, dtype=torch.int32, device=target_dev)
+    dist.all_reduce(values, op=dist.ReduceOp.MAX, group=ep_group)
+    reduced = _to_int_list(values)
+    if reduced[0] >= 2:
+        raise MegaKernelCollectiveError(
+            "unified DP step coordination failed on at least one rank; abort job"
+        ) from pack_error
+    any_dummy = bool(reduced[1])
+    any_active = bool(reduced[2])
+    global_need_sync = bool(reduced[3])
+    any_full_plan = bool(reduced[12])
+    if reduced[0] != 0 or any_dummy or not any_active:
+        return DpUnifiedStepDecision(False, 0, any_dummy, any_active, global_need_sync, any_full_plan)
+    mode_hi, mode_neg_lo = reduced[4], reduced[5]
+    rows_hi, rows_neg_lo = reduced[6], reduced[7]
+    tpr_hi, tpr_neg_lo = reduced[8], reduced[9]
+    pad_hi, pad_neg_lo = reduced[10], reduced[11]
+    geom_ok = (
+        mode_hi == -mode_neg_lo
+        and mode_hi in (1, 2, 3)
+        and rows_hi == -rows_neg_lo
+        and 1 <= rows_hi <= max_rows_per_source
+        and rows_hi * world <= max_total_rows
+        and tpr_hi == -tpr_neg_lo
+        and 1 <= tpr_hi <= _INT32_MAX
+        and pad_hi == -pad_neg_lo
+        and 1 <= pad_hi <= _INT32_MAX
+    )
+    if not geom_ok:
+        return DpUnifiedStepDecision(False, 0, any_dummy, any_active, global_need_sync, any_full_plan)
+    if tp_size > 1:
+        for d in range(dp_size):
+            base = _DP_UNIFIED_HEADER_WORDS + 2 * _DP_TP_DIGEST_WORDS * d
+            for k in range(_DP_TP_DIGEST_WORDS):
+                hi = reduced[base + k]
+                neg_lo = reduced[base + _DP_TP_DIGEST_WORDS + k]
+                if not (0 <= hi <= 0xFFFF and hi == -neg_lo):
+                    return DpUnifiedStepDecision(False, 0, any_dummy, any_active, global_need_sync, any_full_plan)
+    return DpUnifiedStepDecision(True, int(rows_hi), any_dummy, any_active, global_need_sync, any_full_plan)
 
 
 def digest_agreement(raw, device, group, phase):

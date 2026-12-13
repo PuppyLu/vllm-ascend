@@ -726,6 +726,7 @@ class SharedStepBufferPool:
         self._tp_step_contract_scratch: torch.Tensor | None = None
         self._dp_execute_scratch: torch.Tensor | None = None
         self._dp_mixed_sync_scratch: torch.Tensor | None = None
+        self._dp_unified_step_scratch: torch.Tensor | None = None
         self.shared_workspace: torch.Tensor | None = None
         self.extra_workspaces: list[torch.Tensor] = []
         self._batched_commit_tables: OrderedDict[Any, tuple[torch.Tensor, ...]] = OrderedDict()
@@ -773,6 +774,14 @@ class SharedStepBufferPool:
             with torch.inference_mode(False):
                 self._dp_mixed_sync_scratch = torch.zeros(1, dtype=torch.int32, device=self.control_device)
         return self._dp_mixed_sync_scratch
+
+    def get_dp_unified_step_scratch(self, numel: int) -> torch.Tensor:
+        if type(numel) is not int or numel < 1:
+            raise ValueError("numel must be a positive integer")
+        if self._dp_unified_step_scratch is None or int(self._dp_unified_step_scratch.numel()) != numel:
+            with torch.inference_mode(False):
+                self._dp_unified_step_scratch = torch.zeros(numel, dtype=torch.int32, device=self.control_device)
+        return self._dp_unified_step_scratch
 
     def touch_bucket(self, key: tuple[int, int]) -> None:
         if key in self._buckets:

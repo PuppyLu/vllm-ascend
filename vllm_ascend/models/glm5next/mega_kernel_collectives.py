@@ -3,8 +3,11 @@
 
 """Small fixed-size coordination primitives and cold HCCL helpers for MegaKernel."""
 
+from __future__ import annotations
+
 import ctypes as C
 import hashlib
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -155,6 +158,265 @@ def agree_decode_step_contract(
     digest_ok = all(reduced[3 + i] == -reduced[3 + _DIGEST_WORDS + i] for i in range(_DIGEST_WORDS))
     rows_ok = max_rows == -neg_min_rows and 1 <= max_rows <= max_rows_per_source and max_rows * world <= max_total_rows
     if not (digest_ok and rows_ok):
+        return False, 0
+    return True, int(max_rows)
+
+
+def validate_dp_tp_ep_topology(
+    *,
+    pp_world: int,
+    tp_ranks: list[int] | tuple[int, ...],
+    ep_ranks: list[int] | tuple[int, ...],
+    rank: int,
+    world: int,
+) -> tuple[int, int, int, int, list[list[int]]]:
+    """Validate PP=1, full-world ordered EP, and contiguous DP-major DP x TP = EP.
+
+    Returns ``(dp_size, tp_size, dp_rank, tp_rank, tp_partition)`` matching the
+    kernel's ``comm.TpRank() == epRank % admittedTpSize`` contract.
+    """
+    if (
+        isinstance(pp_world, bool)
+        or not isinstance(pp_world, int)
+        or pp_world != 1
+        or isinstance(world, bool)
+        or not isinstance(world, int)
+        or world < 1
+        or isinstance(rank, bool)
+        or not isinstance(rank, int)
+        or not 0 <= rank < world
+    ):
+        raise ValueError("requires PP1, full-world ordered EP, and contiguous DP-major DPxTP=EP topology")
+    members = list(range(world))
+    if list(ep_ranks) != members:
+        raise ValueError("requires PP1, full-world ordered EP, and contiguous DP-major DPxTP=EP topology")
+    tp_list = list(tp_ranks)
+    tp_size = len(tp_list)
+    if tp_size < 1 or tp_size > world or world % tp_size != 0:
+        raise ValueError("requires PP1, full-world ordered EP, and contiguous DP-major DPxTP=EP topology")
+    dp_size = world // tp_size
+    dp_rank = rank // tp_size
+    tp_rank = rank % tp_size
+    expected_tp = list(range(dp_rank * tp_size, (dp_rank + 1) * tp_size))
+    if tp_list != expected_tp:
+        raise ValueError("requires PP1, full-world ordered EP, and contiguous DP-major DPxTP=EP topology")
+    tp_partition = [list(range(d * tp_size, (d + 1) * tp_size)) for d in range(dp_size)]
+    return dp_size, tp_size, dp_rank, tp_rank, tp_partition
+
+
+def agree_dp_tp_ep_topology(
+    *,
+    pp_world: int,
+    tp_ranks: list[int] | tuple[int, ...],
+    ep_ranks: list[int] | tuple[int, ...],
+    rank: int,
+    world: int,
+    control_group: Any,
+    local_tp_rank: Any = None,
+    local_error: Exception | None = None,
+) -> tuple[int, int, int, int, list[list[int]]]:
+    """Validate and globally agree on DP x TP = EP topology across all EP ranks.
+
+    Must run on the full-world CPU Gloo ``control_group`` BEFORE creating any
+    per-DP TP subgroups so asymmetric rank views or local validation errors fail
+    together on every rank instead of hanging inside ``dist.new_group``.
+    """
+    err_msg: str | None = None if local_error is None else f"{type(local_error).__name__}: {local_error}"
+    topo = None
+    if err_msg is None:
+        try:
+            dp_size, tp_size, dp_rank, tp_rank, tp_partition = validate_dp_tp_ep_topology(
+                pp_world=pp_world,
+                tp_ranks=tp_ranks,
+                ep_ranks=ep_ranks,
+                rank=rank,
+                world=world,
+            )
+            if local_tp_rank is not None:
+                if type(local_tp_rank) is not int or local_tp_rank != tp_rank:
+                    raise ValueError("TP rank_in_group disagrees with DPxTP=EP partition")
+            topo = (dp_size, tp_size, dp_rank, tp_rank, tp_partition)
+        except Exception as exc:
+            err_msg = f"{type(exc).__name__}: {exc}"
+    gathered: list[Any] = [None] * world
+    dist.all_gather_object(gathered, {"rank": rank, "error": err_msg, "topo": topo}, group=control_group)
+    if any(item is None or item.get("error") is not None for item in gathered):
+        if local_error is not None:
+            raise local_error
+        if err_msg is not None:
+            raise ValueError(err_msg)
+        errors = [(item.get("rank"), item.get("error")) for item in gathered if item and item.get("error")]
+        raise ValueError(f"DP x TP = EP topology validation failed across ranks: {errors}")
+    first_topo = gathered[0]["topo"]
+    dp_size, tp_size, _, _, tp_partition = first_topo
+    expected = [(dp_size, tp_size, r // tp_size, r % tp_size, tp_partition) for r in range(world)]
+    if [item["rank"] for item in gathered] != list(range(world)) or [item["topo"] for item in gathered] != expected:
+        raise RuntimeError("DP x TP = EP topology disagrees across ranks")
+    assert topo is not None
+    return topo
+
+
+def agree_dp_execute_mode(local_dummy, device, group, *, scratch=None):
+    """Agree across EP ranks whether any rank is dummy and whether any rank is active.
+
+    Returns ``(any_dummy, any_active)`` using one 2-int32 CPU Gloo MAX all_reduce:
+    - ``(False, True)``: all ranks active (normal MegaKernel step agreement follows).
+    - ``(True, False)``: all ranks dummy (e.g. lockstep graph capture; no mixed sync).
+    - ``(True, True)``: mixed active + dummy DP step (requires pre-forward error sync).
+    """
+    if _usable_scratch(scratch) and scratch.numel() >= 2:
+        flags = scratch[:2]
+    else:
+        flags = torch.empty(2, dtype=torch.int32, device=device)
+    flags[0] = 1 if bool(local_dummy) else 0
+    flags[1] = 0 if bool(local_dummy) else 1
+    dist.all_reduce(flags, op=dist.ReduceOp.MAX, group=group)
+    vals = _to_int_list(flags)
+    return bool(vals[0]), bool(vals[1])
+
+
+def agree_dp_execute_active(local_dummy, device, group, *, scratch=None):
+    """Agree across EP ranks that no DP rank is executing a dummy step."""
+    flag = (
+        scratch[:1]
+        if (_usable_scratch(scratch) and scratch.numel() >= 1)
+        else torch.empty(1, dtype=torch.int32, device=device)
+    )
+    flag[0] = int(bool(local_dummy))
+    dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=group)
+    return not bool(flag.item())
+
+
+def sync_dp_mixed_prepare_error(local_error, device, group, *, scratch=None):
+    """Propagate any active-rank prepare_inputs failure across all EP ranks on a mixed DP step."""
+    flag = (
+        scratch[:1]
+        if (_usable_scratch(scratch) and scratch.numel() >= 1)
+        else torch.empty(1, dtype=torch.int32, device=device)
+    )
+    flag[0] = 1 if local_error is not None else 0
+    dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=group)
+    if bool(flag.item()):
+        raise MegaKernelCollectiveError(
+            "mixed DP active/dummy step preparation failed on at least one rank; abort job"
+        ) from local_error
+
+
+def _is_sha256_hex(digest):
+    return (
+        isinstance(digest, str) and len(digest) == 64 and all(character in "0123456789abcdef" for character in digest)
+    )
+
+
+def _digest_to_words(digest):
+    return [int(digest[i : i + 4], 16) for i in range(0, 64, 4)]
+
+
+def agree_dp_tp_ep_step_contract(
+    accepted,
+    rows,
+    tp_digest,
+    ep_digest,
+    max_rows_per_source,
+    max_total_rows,
+    world,
+    device,
+    ep_group,
+    *,
+    tp_group=None,
+    tp_size=1,
+    tp_scratch=None,
+    ep_scratch=None,
+    local_error=None,
+):
+    """Agree exact per-TP batch contract and cross-EP padded geometry without deadlock.
+
+    Within each DP replica's TP group (when ``tp_size > 1``), every rank must
+    agree on the exact ``tp_digest`` (including ordered request IDs and active
+    row count) and ``rows``. Across all EP ranks, every rank must agree on the
+    uniform ``ep_digest`` (mode, physical rows, tokens_per_req, padded_tokens)
+    and ``rows`` while permitting independent per-DP request IDs and active row
+    counts. Any rank-local exception escalates to a job-wide abort across all
+    EP ranks so peers never hang waiting on a failed DP replica.
+    """
+    valid_tp_digest = _is_sha256_hex(tp_digest)
+    valid_ep_digest = _is_sha256_hex(ep_digest)
+    valid_rows = (
+        not isinstance(rows, bool)
+        and isinstance(rows, int)
+        and 1 <= rows <= max_rows_per_source
+        and rows * world <= max_total_rows
+        and rows < 2**31
+    )
+    local_ok = accepted is True and valid_tp_digest and valid_ep_digest and valid_rows
+
+    if tp_group is not None and tp_size > 1:
+        if local_error is not None:
+            tp_status_in = 2
+            tp_row_val = 0
+            tp_words = [0] * _DIGEST_WORDS
+        elif local_ok:
+            tp_status_in = 0
+            tp_row_val = rows
+            tp_words = _digest_to_words(tp_digest)
+        else:
+            tp_status_in = 1
+            tp_row_val = 0
+            tp_words = [0] * _DIGEST_WORDS
+        tp_payload = [tp_status_in, tp_row_val, -tp_row_val, *tp_words, *(-w for w in tp_words)]
+        if _usable_scratch(tp_scratch):
+            tp_values = tp_scratch
+            tp_values.copy_(torch.tensor(tp_payload, dtype=torch.int32))
+        else:
+            tp_values = torch.tensor(tp_payload, dtype=torch.int32, device=device)
+        dist.all_reduce(tp_values, op=dist.ReduceOp.MAX, group=tp_group)
+        tp_reduced = _to_int_list(tp_values)
+        if tp_reduced[0] >= 2:
+            tp_status = 2
+        elif tp_reduced[0] != 0:
+            tp_status = 1
+        else:
+            tp_max_r, tp_neg_min_r = tp_reduced[1], tp_reduced[2]
+            tp_digest_ok = all(tp_reduced[3 + i] == -tp_reduced[3 + _DIGEST_WORDS + i] for i in range(_DIGEST_WORDS))
+            tp_rows_ok = (
+                tp_max_r == -tp_neg_min_r
+                and 1 <= tp_max_r <= max_rows_per_source
+                and tp_max_r * world <= max_total_rows
+            )
+            tp_status = 0 if (tp_digest_ok and tp_rows_ok) else 1
+    else:
+        tp_status = 2 if local_error is not None else (0 if local_ok else 1)
+
+    if local_error is not None or tp_status >= 2:
+        ep_status_in = 2
+        ep_row_val = 0
+        ep_words = [0] * _DIGEST_WORDS
+    elif tp_status == 0 and local_ok:
+        ep_status_in = 0
+        ep_row_val = rows
+        ep_words = _digest_to_words(ep_digest)
+    else:
+        ep_status_in = 1
+        ep_row_val = 0
+        ep_words = [0] * _DIGEST_WORDS
+    ep_payload = [ep_status_in, ep_row_val, -ep_row_val, *ep_words, *(-w for w in ep_words)]
+    if _usable_scratch(ep_scratch):
+        ep_values = ep_scratch
+        ep_values.copy_(torch.tensor(ep_payload, dtype=torch.int32))
+    else:
+        ep_values = torch.tensor(ep_payload, dtype=torch.int32, device=device)
+    dist.all_reduce(ep_values, op=dist.ReduceOp.MAX, group=ep_group)
+    ep_reduced = _to_int_list(ep_values)
+    if ep_reduced[0] >= 2:
+        raise MegaKernelCollectiveError(
+            "step contract coordination failed on at least one rank; abort job"
+        ) from local_error
+    if ep_reduced[0] != 0:
+        return False, 0
+    max_rows, neg_min_rows = ep_reduced[1], ep_reduced[2]
+    ep_digest_ok = all(ep_reduced[3 + i] == -ep_reduced[3 + _DIGEST_WORDS + i] for i in range(_DIGEST_WORDS))
+    rows_ok = max_rows == -neg_min_rows and 1 <= max_rows <= max_rows_per_source and max_rows * world <= max_total_rows
+    if not (ep_digest_ok and rows_ok):
         return False, 0
     return True, int(max_rows)
 

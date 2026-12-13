@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,7 @@ from vllm_ascend.models.glm5next.mega_kernel_abi import (
     HEAD_FIELDS,
     MODEL_FIELDS,
     NATIVE_SHARED_PROTOCOL,
+    PADDING_PROTOCOL,
     SHARED_FIELDS,
     ReviewedAbi,
     StepIdentity,
@@ -43,9 +45,15 @@ from vllm_ascend.models.glm5next.mega_kernel_collectives import (
     HcclDomainInspector,
     admission_control,
     agree_decode_step_contract,
+    agree_dp_execute_mode,
+    agree_dp_tp_ep_step_contract,
+    agree_dp_tp_ep_topology,
     agree_or_abort,
     digest_agreement,
+    sync_dp_mixed_prepare_error,
+    validate_dp_tp_ep_topology,
 )
+from vllm_ascend.models.glm5next.mega_kernel_manifest import validate_shared_expert_tp_layout
 from vllm_ascend.models.glm5next.mega_kernel_scheduler import V2SchedulerEvidence
 from vllm_ascend.models.glm5next.mega_kernel_torch_session import (
     Mc2SessionConfig,
@@ -61,6 +69,8 @@ from vllm_ascend.models.glm5next.mega_kernel_weights import (
     map_mla_static_weights,
     map_static_weights,
 )
+
+logger = logging.getLogger(__name__)
 
 _gate = None
 
@@ -156,6 +166,7 @@ def _build_mla_session_config(
     ep_rank: int,
     ep_world: int,
     device: Any,
+    tp_size: int | None = None,
     mla_mode: int = 1,
     kda_heads_for_bank: int = 8,
 ) -> MlaSessionConfig:
@@ -163,6 +174,7 @@ def _build_mla_session_config(
     indexer = getattr(attn, "indexer", None)
     is_mtp = bool(getattr(layer, "is_mtp_layer", False))
     enable_mhc = bool(getattr(layer, "mhc", False)) and not is_mtp
+    eff_tp_size = ep_world if tp_size is None else int(tp_size)
     return MlaSessionConfig(
         tp_group_name=tp_name,
         ep_group_name=ep_name,
@@ -173,7 +185,7 @@ def _build_mla_session_config(
         compute_device=device,
         mla_mode=int(mla_mode),
         enable_mhc=enable_mhc,
-        reduce_attn_tp=(ep_world > 1),
+        reduce_attn_tp=(eff_tp_size > 1),
         num_local_heads=int(attn.num_local_heads),
         q_lora_rank=int(attn.q_lora_rank),
         kv_lora_rank=int(attn.kv_lora_rank),
@@ -253,12 +265,37 @@ def _verify_layer_weights_startup(
     tp_rank: int,
     ep_rank: int,
     world: int,
+    tp_size: int | None = None,
 ) -> tuple[str, bytes]:
+    eff_tp_size = world if tp_size is None else int(tp_size)
     validate_projection_shapes(weights, heads)
-    shared_width = int(manifest_item["model_shared_intermediate"])
+    raw_shared_width = manifest_item.get("model_shared_intermediate")
+    if type(raw_shared_width) is not int:
+        raise ValueError("model_shared_intermediate in manifest must be an integer")
+    shared_width = raw_shared_width
     local_shared_width = int(weights["expert_down_weight"].shape[1])
-    if shared_width <= 0 or shared_width > 2048 * world:
+    if shared_width <= 0 or shared_width > 2048 * eff_tp_size:
         raise ValueError("unsupported model_shared_intermediate in manifest")
+    if local_shared_width <= 0 or local_shared_width > 2048:
+        raise ValueError("unsupported local shared intermediate width")
+    observed_widths = manifest_item.get("observed_local_shared_widths")
+    if observed_widths is not None:
+        if (
+            not isinstance(observed_widths, list)
+            or len(observed_widths) != eff_tp_size
+            or any(type(w) is not int or w <= 0 or w > 2048 for w in observed_widths)
+            or sum(observed_widths) != shared_width
+            or observed_widths[tp_rank] != local_shared_width
+        ):
+            raise ValueError("observed_local_shared_widths disagrees with model_shared_intermediate or local shard")
+    elif local_shared_width * eff_tp_size != shared_width:
+        raise ValueError("local shared intermediate width * tp_size disagrees with model_shared_intermediate")
+    if len(manifest_item["expert_shard_digests"]) != world:
+        raise ValueError("expert_shard_digests length disagrees with EP world size")
+    if len(manifest_item["head_shard_digests"]) != eff_tp_size:
+        raise ValueError("head_shard_digests length disagrees with TP size")
+    if len(manifest_item["shared_shard_digests"]) != eff_tp_size:
+        raise ValueError("shared_shard_digests length disagrees with TP size")
     validate_expert_bank(weights, ep_rank, world, "sharded", shared_width=local_shared_width)
     if expert_bank_digest(weights) != manifest_item["expert_shard_digests"][ep_rank]:
         raise ValueError("local expert shard disagrees with reviewed manifest")
@@ -322,12 +359,45 @@ def bootstrap(runner: Any, config_path: str):
             "FULL_DECODE_ONLY",
             "FULL_AND_PIECEWISE",
         )
-        if (
-            get_pp_group().world_size != 1
-            or dist.get_process_group_ranks(get_tp_group().device_group) != members
-            or dist.get_process_group_ranks(get_ep_group().device_group) != members
-        ):
-            raise ValueError("requires PP1 and full-world ordered TP=EP in this bootstrap")
+        tp_group_wrapper = get_tp_group()
+        tp_ranks_local = dist.get_process_group_ranks(tp_group_wrapper.device_group)
+        ep_ranks_local = dist.get_process_group_ranks(get_ep_group().device_group)
+        pp_world_local = get_pp_group().world_size
+        dp_size, tp_size, dp_rank, tp_rank, tp_partition = validate_dp_tp_ep_topology(
+            pp_world=pp_world_local,
+            tp_ranks=tp_ranks_local,
+            ep_ranks=ep_ranks_local,
+            rank=rank,
+            world=world,
+        )
+        wrapper_tp_rank = getattr(tp_group_wrapper, "rank_in_group", None)
+        if wrapper_tp_rank is not None and (type(wrapper_tp_rank) is not int or wrapper_tp_rank != tp_rank):
+            raise ValueError("TP group rank_in_group disagrees with contiguous DP-major TP rank")
+        ascend_cfg = getattr(runner, "ascend_config", None)
+        if ascend_cfg is None:
+            try:
+                from vllm_ascend.ascend_config import get_ascend_config
+
+                ascend_cfg = get_ascend_config()
+            except Exception:
+                ascend_cfg = None
+        if tp_size > 1 and getattr(ascend_cfg, "enable_shared_expert_dp", False) is True:
+            raise ValueError(
+                "MegaKernel with TP > 1 requires TP-sharded shared experts; enable_shared_expert_dp is unsupported"
+            )
+        fg_tp_cfg = getattr(ascend_cfg, "finegrained_tp_config", None)
+        fg_shared_tp = getattr(fg_tp_cfg, "shared_expert_tensor_parallel_size", None)
+        if fg_shared_tp is not None:
+            if type(fg_shared_tp) is not int or fg_shared_tp < 0:
+                raise ValueError(f"invalid shared_expert_tensor_parallel_size: {fg_shared_tp!r}")
+            if fg_shared_tp > 1:
+                raise ValueError(
+                    f"MegaKernel does not support fine-grained shared_expert_tensor_parallel_size={fg_shared_tp}"
+                )
+        expected_protocol = PADDING_PROTOCOL if tp_size == 1 else NATIVE_SHARED_PROTOCOL
+        expected_stage = 25 if tp_size == 1 else 28
+        shared_tp_sharded = tp_size > 1
+        native_shared = tp_size > 1
         repeatable_executor = _opt_bool(cfg, "repeatable_executor", True)
         sync_per_layer_cfg = _opt_optional_bool(cfg, "sync_per_layer")
         consumer_readback = _opt_bool(cfg, "consumer_readback", False)
@@ -352,8 +422,18 @@ def bootstrap(runner: Any, config_path: str):
                 raise ValueError("supply a reviewed manifest or explicitly accept a loaded-weight observation")
             manifest_raw = b""
             manifest = None
-        enable_mla = _opt_bool(cfg, "enable_mla", False)
-        enable_mtp = _opt_bool(cfg, "enable_mtp", False)
+        enable_mla_req = _opt_bool(cfg, "enable_mla", False)
+        enable_mtp_req = _opt_bool(cfg, "enable_mtp", False)
+        enable_mla = enable_mla_req and dp_size == 1
+        enable_mtp = enable_mtp_req and dp_size == 1
+        if dp_size > 1 and (enable_mla_req or enable_mtp_req):
+            logger.warning(
+                "MegaKernel MLA/MTP currently requires TP == EP (dp_size=1); skipping MLA/MTP takeover under "
+                "DP=%d TP=%d EP=%d (KDA layers remain active)",
+                dp_size,
+                tp_size,
+                world,
+            )
         mla_mode_raw = cfg.get("mla_mode", 1)
         if type(mla_mode_raw) is not int or mla_mode_raw != 1:
             raise ValueError(f"mla_mode must be integer 1 (FULL_MLA), got {mla_mode_raw!r}")
@@ -398,9 +478,42 @@ def bootstrap(runner: Any, config_path: str):
     # never interleaves with device HCCL / AICPU streams during Decode steps.
     control = dist.new_group(ranks=members, backend="gloo")
     control_device = torch.device("cpu")
-    tp = dist.new_group(ranks=members, backend="hccl")
+    dp_size, tp_size, dp_rank, tp_rank, tp_partition = agree_dp_tp_ep_topology(
+        pp_world=pp_world_local,
+        tp_ranks=tp_ranks_local,
+        ep_ranks=ep_ranks_local,
+        rank=rank,
+        world=world,
+        control_group=control,
+        local_tp_rank=wrapper_tp_rank,
+    )
+    tp_control = None
+    if dp_size > 1 and tp_size > 1:
+        tp_control_groups = [dist.new_group(ranks=g, backend="gloo") for g in tp_partition]
+        tp_control = tp_control_groups[dp_rank]
+    tp_groups = [dist.new_group(ranks=g, backend="hccl") for g in tp_partition]
+    tp = tp_groups[dp_rank]
     ep = dist.new_group(ranks=members, backend="hccl")
     digest_agreement(cfg_raw + b"\0" + manifest_raw, control_device, control, "MC2 bootstrap config and manifest")
+
+    def _norm_sizes(val: Any) -> tuple[int, ...] | None:
+        return tuple(val) if isinstance(val, (list, tuple)) else None
+
+    scheduler_cfg = getattr(runner.vllm_config, "scheduler_config", None)
+    local_cg_sig = (
+        enforce_eager,
+        cg_mode_name,
+        use_full_graph,
+        _norm_sizes(getattr(compilation_cfg, "cudagraph_capture_sizes", None)),
+        _norm_sizes(getattr(compilation_cfg, "cudagraph_prefill_capture_sizes", None)),
+        _norm_sizes(getattr(compilation_cfg, "cudagraph_decode_capture_sizes", None)),
+        getattr(compilation_cfg, "max_cudagraph_capture_size", None),
+        getattr(scheduler_cfg, "max_num_seqs", None),
+    )
+    all_cg_sigs: list[Any] = [None] * world
+    dist.all_gather_object(all_cg_sigs, local_cg_sig, group=control)
+    if any(sig != local_cg_sig for sig in all_cg_sigs):
+        raise RuntimeError("graph mode or cudagraph capture configuration disagrees across ranks")
     all_ids = [None] * world
     dist.all_gather_object(all_ids, ids, group=control)
     if any(x != ids for x in all_ids):
@@ -431,18 +544,22 @@ def bootstrap(runner: Any, config_path: str):
         )
     local_error = None
     try:
-        if (
-            manifest.get("schema") != "megakernel.model_manifest.v1"
-            or manifest.get("protocol") != NATIVE_SHARED_PROTOCOL
-        ):
-            raise ValueError("unsupported checkpoint manifest schema or protocol")
+        if manifest.get("schema") != "megakernel.model_manifest.v1":
+            raise ValueError("unsupported checkpoint manifest schema")
+        if manifest.get("protocol") != expected_protocol:
+            if tp_size == 1 and manifest.get("protocol") == NATIVE_SHARED_PROTOCOL:
+                raise ValueError(
+                    "TP=1 (including single-card world=1 and DPxTP1=EP) requires PADDING_PROTOCOL "
+                    "(stage_limit=25); regenerate and re-review legacy stage-28 manifest"
+                )
+            raise ValueError("unsupported checkpoint manifest protocol")
         if header_hash != manifest["generated_header_sha256"]:
             raise ValueError("generated header differs from reviewed manifest")
         if set(map(str, ids)) != set(manifest["layers"]):
             raise ValueError("manifest must cover exactly every target layer")
         abi = ReviewedAbi(
             manifest["generated_header_sha256"],
-            NATIVE_SHARED_PROTOCOL,
+            expected_protocol,
             manifest["max_rows_per_source"],
             manifest["max_total_rows"],
             True,
@@ -457,13 +574,50 @@ def bootstrap(runner: Any, config_path: str):
     agree_or_abort(local_error, control_device, control, "MC2 manifest and HCCL domain admission")
     if local_error is not None:
         raise local_error
-    for group, count in ((tp, world), (ep, world)):
+    # Globally verify TP/EP HCCL domain names across all EP ranks on CPU Gloo
+    # BEFORE any TP/EP device collectives so a single TP subgroup mismatch can
+    # never leave peer DP replicas hanging in subsequent EP collectives.
+    all_domain_names: list[Any] = [None] * world
+    dist.all_gather_object(all_domain_names, (tp_name, ep_name), group=control)
+    ep_names = [pair[1] for pair in all_domain_names]
+    if len(set(ep_names)) != 1:
+        raise RuntimeError("MC2 EP HCCL domain name disagrees across ranks")
+    dp_tp_names = []
+    for d in range(dp_size):
+        grp_names = [all_domain_names[r][0] for r in tp_partition[d]]
+        if len(set(grp_names)) != 1:
+            raise RuntimeError(f"MC2 TP domain name disagrees within DP replica {d}")
+        dp_tp_names.append(grp_names[0])
+    if len(set(dp_tp_names)) != dp_size or ep_name in dp_tp_names:
+        raise RuntimeError("MC2 TP/EP HCCL communicator domains must be distinct across DP replicas")
+
+    # Each device warmup collective is followed immediately by a full-EP CPU Gloo
+    # agree_or_abort barrier before any subsequent device collective runs so a
+    # local check failure on one rank can never strand peer ranks in a later
+    # device collective. Domain name identity was already proved above on control.
+    tp_warmup_error: Exception | None = None
+    try:
         ping = torch.ones(16, dtype=torch.float32, device=device)
-        dist.all_reduce(ping, group=group)
-        if not bool(torch.all(ping == count).item()):
-            raise ValueError("HCCL domain warmup mismatch")
-    digest_agreement(json.dumps(tp_name).encode("utf-8"), device, tp, "MC2 TP domain name")
-    digest_agreement(json.dumps(ep_name).encode("utf-8"), device, ep, "MC2 EP domain name")
+        dist.all_reduce(ping, group=tp)
+        if not bool(torch.all(ping == tp_size).item()):
+            raise ValueError("HCCL TP domain warmup mismatch")
+    except Exception as exc:
+        tp_warmup_error = exc
+    agree_or_abort(tp_warmup_error, control_device, control, "MC2 TP HCCL warmup")
+    if tp_warmup_error is not None:
+        raise tp_warmup_error
+
+    ep_warmup_error: Exception | None = None
+    try:
+        ping = torch.ones(16, dtype=torch.float32, device=device)
+        dist.all_reduce(ping, group=ep)
+        if not bool(torch.all(ping == world).item()):
+            raise ValueError("HCCL EP domain warmup mismatch")
+    except Exception as exc:
+        ep_warmup_error = exc
+    agree_or_abort(ep_warmup_error, control_device, control, "MC2 EP HCCL warmup")
+    if ep_warmup_error is not None:
+        raise ep_warmup_error
     torch.npu.synchronize(device)
 
     use_repeatable = repeatable_executor and prepare_fn is not None
@@ -473,30 +627,80 @@ def bootstrap(runner: Any, config_path: str):
     step_contract_scratch = pool.get_step_contract_scratch()
     sequence = [0]
 
-    def agree_step(accepted, step_digest, rows, local_error=None):
-        same, _ = agree_decode_step_contract(
-            accepted,
-            rows,
-            step_digest,
-            abi.max_rows_per_source,
-            abi.max_total_rows,
-            world,
-            control_device,
-            control,
-            scratch=step_contract_scratch,
-            local_error=local_error,
-        )
-        if same:
-            if sequence[0] >= 2**31 - 1:
-                raise RuntimeError("MC2 session step counter exhausted; restart the job")
-            sequence[0] += 1
-        return same
+    if dp_size == 1:
+
+        def agree_step(accepted, step_digest, rows, local_error=None):
+            same, _ = agree_decode_step_contract(
+                accepted,
+                rows,
+                step_digest,
+                abi.max_rows_per_source,
+                abi.max_total_rows,
+                world,
+                control_device,
+                control,
+                scratch=step_contract_scratch,
+                local_error=local_error,
+            )
+            if same:
+                if sequence[0] >= 2**31 - 1:
+                    raise RuntimeError("MC2 session step counter exhausted; restart the job")
+                sequence[0] += 1
+            return same
+
+    else:
+        tp_step_contract_scratch = pool.get_tp_step_contract_scratch()
+        dp_execute_scratch = pool.get_dp_execute_scratch()
+        dp_mixed_sync_scratch = pool.get_dp_mixed_sync_scratch()
+
+        def dp_execute_gate(local_dummy: bool) -> tuple[bool, bool]:
+            return agree_dp_execute_mode(
+                local_dummy,
+                control_device,
+                control,
+                scratch=dp_execute_scratch,
+            )
+
+        def dp_mixed_prepare_sync(local_error: Exception | None) -> None:
+            sync_dp_mixed_prepare_error(
+                local_error,
+                control_device,
+                control,
+                scratch=dp_mixed_sync_scratch,
+            )
+
+        _gate.set_dp_execute_gate(dp_execute_gate)
+        _gate.set_dp_mixed_prepare_sync(dp_mixed_prepare_sync)
+        _gate.attach_mixed_dummy_hooks(runner)
+
+        def agree_step(accepted, tp_digest, ep_digest, rows, local_error=None):
+            same, _ = agree_dp_tp_ep_step_contract(
+                accepted,
+                rows,
+                tp_digest,
+                ep_digest,
+                abi.max_rows_per_source,
+                abi.max_total_rows,
+                world,
+                control_device,
+                control,
+                tp_group=tp_control,
+                tp_size=tp_size,
+                tp_scratch=tp_step_contract_scratch,
+                ep_scratch=step_contract_scratch,
+                local_error=local_error,
+            )
+            if same:
+                if sequence[0] >= 2**31 - 1:
+                    raise RuntimeError("MC2 session step counter exhausted; restart the job")
+                sequence[0] += 1
+            return same
 
     _gate.set_max_rows_per_source(abi.max_rows_per_source)
     _gate.set_step_agreement(agree_step)
 
     sessions, layer_backends = [], []
-    prop_rounds = admission_control(1, world, True)
+    prop_rounds = admission_control(1, tp_size, True)
     for ordinal, layer in enumerate(layers):
         item = manifest["layers"][str(layer.layer_idx)]
         local_error = None
@@ -504,12 +708,25 @@ def bootstrap(runner: Any, config_path: str):
             heads = int(layer.self_attn.local_num_heads)
             model_heads = int(layer.self_attn.num_heads)
             head_rank = int(layer.self_attn.tp_rank)
+            if head_rank != tp_rank or heads * tp_size != model_heads:
+                raise ValueError("KDA layer TP head shard disagrees with DPxTP=EP topology")
             local_range = (head_rank * heads, (head_rank + 1) * heads)
             weights = map_static_weights(
                 layer, ep_rank=rank, ep_world=world, allow_nz=cfg.get("allow_nz") is True, expert_postprocessed=True
             )
             weights = _reuse_or_align_weights(weights, device, check_abi_tensor, aligned_copy)
-            _check_attrs(layer, item["attrs"], 28, world)
+            local_shared_width = int(weights["expert_down_weight"].shape[1])
+            raw_shared_inter = item.get("model_shared_intermediate")
+            if type(raw_shared_inter) is not int:
+                raise ValueError("model_shared_intermediate in manifest must be an integer")
+            validate_shared_expert_tp_layout(
+                layer,
+                tp_rank=head_rank,
+                tp_size=tp_size,
+                local_shared_width=local_shared_width,
+                model_shared_intermediate=raw_shared_inter,
+            )
+            _check_attrs(layer, item["attrs"], expected_stage, world)
             rep_hash, fa_ga_digest = _verify_layer_weights_startup(
                 weights,
                 item,
@@ -517,6 +734,7 @@ def bootstrap(runner: Any, config_path: str):
                 tp_rank=head_rank,
                 ep_rank=rank,
                 world=world,
+                tp_size=tp_size,
             )
             sc = Mc2SessionConfig(
                 cfg["opapi_path"],
@@ -536,8 +754,8 @@ def bootstrap(runner: Any, config_path: str):
                 shared_shard_digests=tuple(item["shared_shard_digests"]),
                 model_shared_intermediate=item["model_shared_intermediate"],
                 padding_supported=True,
-                shared_tp_sharded=True,
-                native_shared=True,
+                shared_tp_sharded=shared_tp_sharded,
+                native_shared=native_shared,
                 consumer_readback=consumer_readback,
                 repeatable_executor=repeatable_executor,
                 sync_per_layer=sync_per_layer,
@@ -576,6 +794,13 @@ def bootstrap(runner: Any, config_path: str):
             local_error = exc
         if not _all_true(local_error is None, control_device, control):
             raise RuntimeError(f"group-wide MC2 model bootstrap failed; local error: {local_error}")
+        all_shared_widths: list[Any] = [None] * world
+        dist.all_gather_object(all_shared_widths, local_shared_width, group=control)
+        tp0_widths = all_shared_widths[:tp_size]
+        if sum(tp0_widths) != raw_shared_inter or any(
+            all_shared_widths[d * tp_size : (d + 1) * tp_size] != tp0_widths for d in range(dp_size)
+        ):
+            raise RuntimeError("startup shared-expert widths disagree across TP/DP replicas or manifest")
         digest_agreement(rep_hash.encode("ascii"), control_device, control, "startup replicated weight contract")
         expected_rep = item.get("observed_replicated_digest")
         if isinstance(expected_rep, str) and rep_hash != expected_rep:
@@ -914,14 +1139,22 @@ def bootstrap(runner: Any, config_path: str):
             world=world,
             control_device=control_device,
             control_group=control,
+            dp_size=dp_size,
             direct_live_ssm=direct_live_ssm,
             fast_full_graph_replay=fast_full_graph_replay,
             status_check_interval=status_check_interval,
         )
         controller.install()
-        if skip_steady_state_step_agreement:
+        if skip_steady_state_step_agreement and dp_size == 1:
             _gate.set_steady_state_predicate(controller.is_verified_fast_replay)
             _gate.set_skip_non_decode_predicate(controller.can_skip_non_decode_step_agreement)
+        elif skip_steady_state_step_agreement and dp_size > 1:
+            logger.info(
+                "MegaKernel retaining per-step CPU Gloo agreement under DP=%d TP=%d EP=%d to prevent cross-DP desync",
+                dp_size,
+                tp_size,
+                world,
+            )
 
     for layer, adapter in adapters:
         adapter.install(

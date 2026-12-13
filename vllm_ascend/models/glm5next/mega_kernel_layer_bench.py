@@ -307,29 +307,70 @@ class _MlaCacheSnapshot:
         return kv_cpu, idx_cpu, tail_cpu
 
 
-def _original_route_indices(rows, captured_rows, rank, world):
+def _resolve_tp_coords(layer: Any, rank: int, world: int) -> tuple[int, int]:
+    """Return ``(tp_rank, tp_size)`` for the current worker, defaulting to ``(rank, world)``."""
+    try:
+        from vllm.distributed.parallel_state import get_tp_group
+
+        tp_group = get_tp_group()
+        tp_size = getattr(tp_group, "world_size", None)
+        tp_rank = getattr(tp_group, "rank_in_group", None)
+        if type(tp_size) is int and type(tp_rank) is int and 1 <= tp_size <= world and 0 <= tp_rank < tp_size:
+            return tp_rank, tp_size
+    except Exception:
+        pass
+    attn = getattr(layer, "self_attn", None)
+    tp_size = getattr(attn, "tp_size", None)
+    tp_rank = getattr(attn, "tp_rank", None)
+    if type(tp_size) is int and type(tp_rank) is int and 1 <= tp_size <= world and 0 <= tp_rank < tp_size:
+        return tp_rank, tp_size
+    return rank, world
+
+
+def _original_route_indices(rows, captured_rows, rank, world, *, tp_rank=None, tp_size=None):
     """Map the observed original router rows to source rows, or reject.
 
     MC2/All2All prepare splits contiguous token rows across TP before calling
     the router. Only the verified, unpadded layout is handled here; never infer
-    a mapping from matching tensor sizes alone.
+    a mapping from matching tensor sizes alone (e.g. ``rows == 1`` padded to
+    ``tp_size`` where a pure-padding rank still observes ``captured_rows == 1``).
     """
-    if captured_rows == rows:
-        return torch.arange(rows, dtype=torch.int64)
-    from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+    eff_tp_rank = rank if tp_rank is None else int(tp_rank)
+    eff_tp_size = world if tp_size is None else int(tp_size)
+    if eff_tp_size == 1:
+        if captured_rows == rows:
+            return torch.arange(rows, dtype=torch.int64)
+        raise ValueError("cannot establish the original router token partition")
+
+    try:
+        from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+    except ImportError:
+        _EXTRA_CTX = None
 
     comm = getattr(_EXTRA_CTX, "moe_comm_method", None)
     prepare = getattr(comm, "prepare_finalize", None)
-    cls = type(prepare)
-    if (
-        cls.__module__ != "vllm_ascend.ops.fused_moe.prepare_finalize"
-        or cls.__name__ not in ("PrepareAndFinalizeWithMC2", "PrepareAndFinalizeWithAll2All")
-        or getattr(prepare, "tp_size", None) != world
-        or getattr(prepare, "tp_rank", None) != rank
-        or getattr(prepare, "replace_allreduce", None) is not False
-    ):
+    cls = type(prepare) if prepare is not None else None
+    is_tp_sharded_prepare = (
+        cls is not None
+        and cls.__module__ == "vllm_ascend.ops.fused_moe.prepare_finalize"
+        and cls.__name__ in ("PrepareAndFinalizeWithMC2", "PrepareAndFinalizeWithAll2All")
+        and getattr(prepare, "replace_allreduce", None) is False
+    )
+    if not is_tp_sharded_prepare:
+        if (
+            captured_rows == rows
+            and prepare is not None
+            and cls is not None
+            and cls.__module__ == "vllm_ascend.ops.fused_moe.prepare_finalize"
+            and (
+                cls.__name__ == "PrepareAndFinalizeWithAllGather" or getattr(prepare, "replace_allreduce", None) is True
+            )
+        ):
+            return torch.arange(rows, dtype=torch.int64)
         raise ValueError("cannot establish the original router token partition")
-    if rows < world:
+    if getattr(prepare, "tp_size", None) != eff_tp_size or getattr(prepare, "tp_rank", None) != eff_tp_rank:
+        raise ValueError("cannot establish the original router token partition")
+    if rows < eff_tp_size:
         raise ValueError("padded original router partitions are not supported by this comparison")
     if cls.__name__ == "PrepareAndFinalizeWithMC2":
         if getattr(_EXTRA_CTX, "padded_num_tokens", None) != rows:
@@ -339,7 +380,7 @@ def _original_route_indices(rows, captured_rows, rank, world):
             raise ValueError("MC2 router validity mask is missing")
         if not bool(torch.all(mask).item()):
             raise ValueError("MC2 router contains invalid rows")
-    indices = torch.tensor_split(torch.arange(rows, dtype=torch.int64), world)[rank]
+    indices = torch.tensor_split(torch.arange(rows, dtype=torch.int64), eff_tp_size)[eff_tp_rank]
     if indices.numel() != captured_rows:
         raise ValueError("original router partition size does not match TP token splitting")
     return indices
@@ -579,7 +620,8 @@ def measure(
         "original": {"event_ms": [], "consumer_ready_ms": []},
         "fused": {"event_ms": [], "consumer_ready_ms": []},
     }
-    use_fp32_ref = _resolve_fp32_ref_allreduce(world, fp32_reference_allreduce)
+    tp_rank, tp_size = _resolve_tp_coords(layer, rank, world)
+    use_fp32_ref = _resolve_fp32_ref_allreduce(tp_size, fp32_reference_allreduce)
     fp32_ref_applied = False
     verified_fused_outputs = None
     verified_fused_state = None
@@ -680,7 +722,9 @@ def measure(
                 routed = [(_clone(w), _clone(i)) for w, i in routes]
                 original_indices = None
                 if capture and mode == "original" and len(routed) == 1:
-                    original_indices = _original_route_indices(expected_rows, routed[0][1].shape[0], rank, world)
+                    original_indices = _original_route_indices(
+                        expected_rows, routed[0][1].shape[0], rank, world, tp_rank=tp_rank, tp_size=tp_size
+                    )
             except Exception as exc:
                 error = exc
             _agree(error, control_device, control_group, f"live layer {mode} execution")
@@ -751,6 +795,8 @@ def measure(
             "rows": expected_rows,
             "rank": rank,
             "world_size": world,
+            "tp_size": tp_size,
+            "dp_size": world // tp_size if world % tp_size == 0 else 1,
             "warmup": warmup,
             "samples": samples,
             "device_consumer_snapshot": True,
@@ -887,7 +933,8 @@ def measure_mla(
         "original": {"event_ms": [], "consumer_ready_ms": []},
         "fused": {"event_ms": [], "consumer_ready_ms": []},
     }
-    use_fp32_ref = _resolve_fp32_ref_allreduce(world, fp32_reference_allreduce)
+    tp_rank, tp_size = _resolve_tp_coords(layer, rank, world)
+    use_fp32_ref = _resolve_fp32_ref_allreduce(tp_size, fp32_reference_allreduce)
     fp32_ref_applied = False
     verified_fused_outputs = None
     verified_fused_state = None
@@ -988,7 +1035,9 @@ def measure_mla(
                 routed = [(_clone(w), _clone(i)) for w, i in routes]
                 original_indices = None
                 if capture and mode == "original" and len(routed) == 1:
-                    original_indices = _original_route_indices(expected_rows, routed[0][1].shape[0], rank, world)
+                    original_indices = _original_route_indices(
+                        expected_rows, routed[0][1].shape[0], rank, world, tp_rank=tp_rank, tp_size=tp_size
+                    )
             except Exception as exc:
                 error = exc
             _agree(error, control_device, control_group, f"live MLA layer {mode} execution")
@@ -1053,6 +1102,8 @@ def measure_mla(
             "rows": expected_rows,
             "rank": rank,
             "world_size": world,
+            "tp_size": tp_size,
+            "dp_size": world // tp_size if world % tp_size == 0 else 1,
             "warmup": warmup,
             "samples": samples,
             "device_consumer_snapshot": True,

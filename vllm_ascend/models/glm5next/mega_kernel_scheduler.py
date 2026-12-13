@@ -26,7 +26,7 @@ import hashlib
 import inspect
 import json
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -52,6 +52,7 @@ class _StepClassification:
     physical_rows: int
     tokens_per_req: int
     padded_tokens: int
+    ep_step_id: str = ""
 
 
 @dataclass
@@ -61,11 +62,16 @@ class _Frame:
     scheduler_output: Any
     thread_id: int
     permitted_execute: bool
+    local_dummy: bool = False
+    needs_mixed_prepare_sync: bool = False
+    mixed_prepare_synced: bool = False
+    post_dp_sync_entered: bool = False
     prepare_calls: int = 0
     pure: bool = False
     reason: str = "unprepared"
     execution_mode: str = "unsupported"
     logical_step_id: str | None = None
+    ep_step_id: str | None = None
     rows: int = 0
     actual_rows: int = 0
     tokens_per_req: int = 0
@@ -101,6 +107,17 @@ def _int(obj: Any, name: str) -> int:
     if isinstance(x, (bool, np.bool_)) or not isinstance(x, (int, np.integer)):
         raise EvidenceUnavailable(f"{name} is unavailable")
     return int(x)
+
+
+def _has_scheduled_tokens(scheduler_output: Any) -> bool:
+    """Return False when a real V2 SchedulerOutput explicitly schedules 0 tokens."""
+    total = getattr(scheduler_output, "total_num_scheduled_tokens", None)
+    if type(total) is int:
+        return total > 0
+    mapping = getattr(scheduler_output, "num_scheduled_tokens", None)
+    if isinstance(mapping, Mapping):
+        return sum(int(v) for v in mapping.values()) > 0
+    return True
 
 
 def _classify_step(
@@ -263,8 +280,18 @@ def _classify_step(
         digest = hashlib.sha256(
             json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         ).hexdigest()
+        ep_payload = {
+            "mode": execution_mode,
+            "physical_rows": physical_rows,
+            "tokens_per_req": tokens_per_req,
+            "padded_tokens": padded_tokens,
+        }
+        ep_digest = hashlib.sha256(
+            json.dumps(ep_payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
     else:
         digest = ""
+        ep_digest = ""
     return _StepClassification(
         logical_step_id=digest,
         execution_mode=execution_mode,
@@ -272,6 +299,7 @@ def _classify_step(
         physical_rows=physical_rows,
         tokens_per_req=tokens_per_req,
         padded_tokens=padded_tokens,
+        ep_step_id=ep_digest,
     )
 
 
@@ -301,14 +329,75 @@ class V2SchedulerEvidence:
         self.capture_guard = capture_guard
         self._originals: dict[str, Any] = {}
         self._wrappers: dict[str, Any] = {}
+        self._instance_hooks: list[tuple[Any, str, bool, Any, Any]] = []
         self._installed = False
         self._step_agreement = None
         self._step_agreement_arity = 0
         self._step_agreement_third_is_error = False
+        self._dp_execute_gate: Callable[[bool], bool | tuple[bool, bool]] | None = None
+        self._dp_mixed_prepare_sync: Callable[[Exception | None], None] | None = None
         self._steady_state_predicate: Callable[[Any], bool] | None = None
         self._skip_non_decode_predicate: Callable[[Any], bool] | None = None
         self._max_rows_per_source: int | None = None
         self._execute_lock = threading.Lock()
+
+    def set_dp_execute_gate(self, gate_fn: Callable[[bool], bool | tuple[bool, bool]] | None) -> None:
+        if gate_fn is not None and not callable(gate_fn):
+            raise TypeError("dp_execute_gate must be callable or None")
+        self._dp_execute_gate = gate_fn
+
+    def set_dp_mixed_prepare_sync(self, sync_fn: Callable[[Exception | None], None] | None) -> None:
+        if sync_fn is not None and not callable(sync_fn):
+            raise TypeError("dp_mixed_prepare_sync must be callable or None")
+        self._dp_mixed_prepare_sync = sync_fn
+
+    def is_local_dummy(self) -> bool:
+        frame = self._active_frame()
+        return True if frame is None else bool(frame.local_dummy)
+
+    def attach_mixed_dummy_hooks(self, runner: Any) -> None:
+        """Attach idempotent post-DP-sync pre-forward hooks on a runner's dummy paths.
+
+        Covers dummy DP ranks when ``skip_attn_for_dummy_run=True`` (skipping
+        ``prepare_dummy_attn``) or in trace-only FULL graph mode (without
+        ``MegaKernelGraphController``), always AFTER native ``dispatch_cg_and_sync_dp``
+        and BEFORE ``VocabParallelEmbedding`` / model forward / graph replay.
+        """
+        gate = self
+        targets: list[tuple[Any, str]] = []
+        model_state = getattr(runner, "model_state", None)
+        if model_state is not None and callable(getattr(model_state, "prepare_dummy_inputs", None)):
+            targets.append((model_state, "prepare_dummy_inputs"))
+        cg_mgr = getattr(runner, "cudagraph_manager", None)
+        if cg_mgr is not None and callable(getattr(cg_mgr, "run_fullgraph", None)):
+            targets.append((cg_mgr, "run_fullgraph"))
+        for target, attr in targets:
+            if any(t is target and a == attr for t, a, _, _, _ in self._instance_hooks):
+                continue
+            had_own = hasattr(target, "__dict__") and attr in target.__dict__
+            orig_own = target.__dict__.get(attr) if had_own else None
+            orig_callable = getattr(target, attr)
+
+            @functools.wraps(orig_callable)
+            def _wrapped(*args: Any, _orig: Any = orig_callable, **kwargs: Any):
+                gate.sync_mixed_step_if_needed(None)
+                return _orig(*args, **kwargs)
+
+            setattr(target, attr, _wrapped)
+            self._instance_hooks.append((target, attr, had_own, orig_own, _wrapped))
+
+    def sync_mixed_step_if_needed(self, local_error: Exception | None = None) -> None:
+        frame = self._active_frame()
+        if (
+            frame is None
+            or not frame.needs_mixed_prepare_sync
+            or frame.mixed_prepare_synced
+            or self._dp_mixed_prepare_sync is None
+        ):
+            return
+        frame.post_dp_sync_entered = True
+        frame.mixed_prepare_synced = True
+        self._dp_mixed_prepare_sync(local_error)
 
     def set_steady_state_predicate(self, predicate: Callable[[Any], bool] | None) -> None:
         if predicate is not None and not callable(predicate):
@@ -364,6 +453,12 @@ class V2SchedulerEvidence:
         if frame is None or frame.logical_step_id is None:
             raise EvidenceUnavailable("step digest requested outside a verified Decode execution")
         return frame.logical_step_id
+
+    def current_step_ep_digest(self) -> str:
+        frame = self._current()
+        if frame is None or frame.ep_step_id is None:
+            raise EvidenceUnavailable("EP step digest requested outside a verified Decode execution")
+        return frame.ep_step_id
 
     def current_step_rows(self) -> int:
         frame = self._current()
@@ -465,34 +560,90 @@ class V2SchedulerEvidence:
             bound.apply_defaults()
             if _frame.get() is not None or not gate._execute_lock.acquire(blocking=False):
                 raise RuntimeError("concurrent or nested V2 execution is unsupported; abort the job")
-            frame = _Frame(
-                gate,
-                runner,
-                bound.arguments["scheduler_output"],
-                threading.get_ident(),
-                bound.arguments["dummy_run"] is False and bound.arguments["is_profile"] is False,
-            )
-            token = _frame.set(frame)
+            token = None
+            frame = None
             failed = True
+            exec_error: Exception | None = None
             try:
+                is_profile = bound.arguments["is_profile"] is not False
+                local_dummy = bound.arguments["dummy_run"] is not False
+                local_has_tokens = _has_scheduled_tokens(bound.arguments["scheduler_output"])
+                will_run_forward = local_dummy or local_has_tokens
+                permitted_execute = (not local_dummy) and (not is_profile) and local_has_tokens
+                pre_reason = (
+                    "no_scheduled_tokens"
+                    if (not is_profile and not local_dummy and not local_has_tokens)
+                    else "unprepared"
+                )
+                needs_mixed_sync = False
+                if not is_profile and will_run_forward and gate._dp_execute_gate is not None:
+                    gate_res = gate._dp_execute_gate(local_dummy)
+                    if (
+                        isinstance(gate_res, tuple)
+                        and len(gate_res) == 2
+                        and type(gate_res[0]) is bool
+                        and type(gate_res[1]) is bool
+                    ):
+                        any_dummy, any_active = gate_res
+                        all_active = (not any_dummy) and any_active
+                        needs_mixed_sync = any_dummy and any_active
+                    elif type(gate_res) is bool:
+                        all_active = gate_res
+                        needs_mixed_sync = not all_active
+                    else:
+                        raise RuntimeError("DP execute gate did not return a boolean or (any_dummy, any_active) pair")
+                    if not all_active:
+                        permitted_execute = False
+                        pre_reason = "dp_rank_dummy_run"
+                frame = _Frame(
+                    gate,
+                    runner,
+                    bound.arguments["scheduler_output"],
+                    threading.get_ident(),
+                    permitted_execute,
+                    local_dummy=local_dummy,
+                    needs_mixed_prepare_sync=needs_mixed_sync,
+                    reason=pre_reason,
+                )
+                token = _frame.set(frame)
                 result = execute(runner, *args, **kwargs)
                 failed = False
                 return result
+            except Exception as exc:
+                exec_error = exc
+                raise
             finally:
-                cleanup_error = None
-                for hook in reversed(frame.step_abort_hooks):
+                mixed_sync_error: Exception | None = None
+                if (
+                    frame is not None
+                    and frame.needs_mixed_prepare_sync
+                    and not frame.mixed_prepare_synced
+                    and gate._dp_mixed_prepare_sync is not None
+                    and (exec_error is None or frame.post_dp_sync_entered)
+                ):
+                    frame.mixed_prepare_synced = True
                     try:
-                        hook(failed)
+                        gate._dp_mixed_prepare_sync(exec_error)
                     except Exception as exc:
-                        if cleanup_error is None:
-                            cleanup_error = exc
-                frame.step_abort_hooks.clear()
-                frame.step_preflight_verdict = None
-                frame.step_metadata_cache.clear()
-                frame.input_batch = None
-                frame.batch_desc = None
-                _frame.reset(token)
+                        mixed_sync_error = exc
+                cleanup_error = None
+                if frame is not None:
+                    for hook in reversed(frame.step_abort_hooks):
+                        try:
+                            hook(failed)
+                        except Exception as exc:
+                            if cleanup_error is None:
+                                cleanup_error = exc
+                    frame.step_abort_hooks.clear()
+                    frame.step_preflight_verdict = None
+                    frame.step_metadata_cache.clear()
+                    frame.input_batch = None
+                    frame.batch_desc = None
+                if token is not None:
+                    _frame.reset(token)
                 gate._execute_lock.release()
+                if mixed_sync_error is not None:
+                    raise mixed_sync_error
                 if cleanup_error is not None and not failed:
                     raise cleanup_error
 
@@ -516,7 +667,31 @@ class V2SchedulerEvidence:
             frame.batch_desc = None
             frame.input_batch = None
             if not frame.permitted_execute:
-                frame.reason = "dummy or profile"
+                if frame.reason == "unprepared":
+                    frame.reason = "dummy or profile"
+                if not frame.local_dummy:
+                    # Preserve real batch_desc / input_batch on active DP ranks when
+                    # another DP rank is dummy so FULL graph eager fallback still runs
+                    # real model_state.prepare_inputs and retains is_padding masks.
+                    # Also synchronize mixed-step prepare completion/failure BEFORE
+                    # returning from prepare_inputs (ahead of VocabParallelEmbedding
+                    # and all native model collectives across eager/graph/trace-only).
+                    frame.post_dp_sync_entered = True
+                    prep_err: Exception | None = None
+                    batch_real = None
+                    try:
+                        bound_real = prepare_sig.bind(runner, *args, **kwargs)
+                        bound_real.apply_defaults()
+                        frame.batch_desc = bound_real.arguments["batch_desc"]
+                        batch_real = prepare(runner, *args, **kwargs)
+                        frame.input_batch = batch_real
+                    except Exception as exc:
+                        prep_err = exc
+                    if frame.needs_mixed_prepare_sync:
+                        gate.sync_mixed_step_if_needed(prep_err)
+                    if prep_err is not None:
+                        raise prep_err
+                    return batch_real
                 return prepare(runner, *args, **kwargs)
             local_error: Exception | None = None
             batch = None
@@ -561,6 +736,7 @@ class V2SchedulerEvidence:
                             compute_digest=not skip_agreement_candidate,
                         )
                         frame.logical_step_id = classified.logical_step_id
+                        frame.ep_step_id = classified.ep_step_id
                         frame.execution_mode = classified.execution_mode
                         frame.rows = classified.physical_rows
                         frame.actual_rows = classified.actual_rows
@@ -594,7 +770,11 @@ class V2SchedulerEvidence:
                 # All ranks must execute the same ordinary model step here.
                 # Dummy/profile runs never enter this collective. A transport
                 # failure must be handled by the distributed job watchdog.
-                if gate._step_agreement_arity >= 4:
+                if gate._step_agreement_arity >= 5:
+                    accepted = gate._step_agreement(
+                        frame.pure, frame.logical_step_id, frame.ep_step_id, frame.rows, local_error
+                    )
+                elif gate._step_agreement_arity == 4:
                     accepted = gate._step_agreement(frame.pure, frame.logical_step_id, frame.rows, local_error)
                 elif gate._step_agreement_arity == 3:
                     third = local_error if gate._step_agreement_third_is_error else frame.rows
@@ -617,6 +797,19 @@ class V2SchedulerEvidence:
 
         self._originals = {"execute_model": execute, "prepare_inputs": prepare}
         self._wrappers = {"execute_model": execute_model, "prepare_inputs": prepare_inputs}
+        orig_dummy_attn = getattr(cls, "prepare_dummy_attn", None)
+        if callable(orig_dummy_attn):
+
+            @functools.wraps(orig_dummy_attn)
+            def prepare_dummy_attn(runner: Any, *args: Any, **kwargs: Any):
+                # Dummy ranks reach prepare_dummy_attn AFTER native
+                # dispatch_cg_and_sync_dp and BEFORE VocabParallelEmbedding /
+                # model forward / graph replay.
+                gate.sync_mixed_step_if_needed(None)
+                return orig_dummy_attn(runner, *args, **kwargs)
+
+            self._originals["prepare_dummy_attn"] = orig_dummy_attn
+            self._wrappers["prepare_dummy_attn"] = prepare_dummy_attn
         for name, wrapper in self._wrappers.items():
             setattr(cls, name, wrapper)
         self._installed = True
@@ -626,6 +819,13 @@ class V2SchedulerEvidence:
             raise RuntimeError("not installed")
         if self._execute_lock.locked():
             raise RuntimeError("cannot uninstall the Decode phase hook during a model step")
+        for target, attr, had_own, orig_own, wrapped in reversed(self._instance_hooks):
+            if getattr(target, attr, None) is wrapped:
+                if had_own:
+                    setattr(target, attr, orig_own)
+                else:
+                    delattr(target, attr)
+        self._instance_hooks.clear()
         for name, wrapper in self._wrappers.items():
             if getattr(self.runner_class, name) is not wrapper:
                 raise RuntimeError("runner hook changed externally; refusing to overwrite it")

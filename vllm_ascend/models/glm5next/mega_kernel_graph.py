@@ -169,6 +169,7 @@ class MegaKernelGraphController:
         world: int,
         control_device: Any,
         control_group: Any,
+        dp_size: int = 1,
         manager_cls: type | None = None,
         direct_live_ssm: bool = False,
         fast_full_graph_replay: bool = False,
@@ -182,6 +183,7 @@ class MegaKernelGraphController:
         self._layer_backends: dict[int, Any] = {layer.layer_idx: backend for layer, backend in self.layer_entries}
         self.abi = abi
         self.world = int(world)
+        self.dp_size = max(1, int(dp_size))
         self.control_device = torch.device(control_device)
         self.control_group = control_group
         self.manager_cls = manager_cls if manager_cls is not None else _default_manager_cls()
@@ -201,12 +203,16 @@ class MegaKernelGraphController:
         self._originals: dict[str, Any] = {}
         self._wrappers: dict[str, Any] = {}
 
+    @property
+    def _effective_fast_replay(self) -> bool:
+        return bool(self.fast_full_graph_replay and self.dp_size == 1)
+
     def active_capture_plan(self) -> FullGraphPlan | None:
         return self._active_capture_plan.get()
 
     def is_verified_fast_replay(self, desc: Any) -> bool:
         """Return True when desc is a verified self-contained FULL graph step eligible to skip per-step Gloo."""
-        if not self.fast_full_graph_replay or desc is None:
+        if self.dp_size > 1 or not self.fast_full_graph_replay or desc is None:
             return False
         plan = self._plans.get(desc)
         if plan is None or not _is_self_contained_ssm(plan) or not plan.verified_once or plan.tokens_per_req != 1:
@@ -215,7 +221,7 @@ class MegaKernelGraphController:
 
     def can_skip_non_decode_step_agreement(self, desc: Any) -> bool:
         """Return True when a non-FULL step (prefill/mixed chunk) may skip per-step Gloo agreement."""
-        if not self.fast_full_graph_replay or desc is None:
+        if self.dp_size > 1 or not self.fast_full_graph_replay or desc is None:
             return False
         return _cg_mode_name(getattr(desc, "cg_mode", None)) != "FULL"
 
@@ -706,14 +712,17 @@ class MegaKernelGraphController:
                 layer_bindings[layer.layer_idx] = binding
                 prev_entry = (layer, backend, binding)
             assert bucket is not None
+            kda_entries = [(lyr, b) for lyr, b in self.layer_entries if getattr(lyr, "layer_kind", None) != "mla"]
+            # Always record capture-time live KDA cache pointers for every bound
+            # KDA layer (including ordinary direct_live_ssm=False and T>1 plans),
+            # because captured forward_layer_graph gathers directly from the live
+            # cache addresses pinned at capture time.
             rep_live_ptrs: dict[int, tuple[int, int]] = {}
-            if use_direct or use_in_graph_commit:
-                for layer, _ in group_rep_layers:
-                    cs, rs = layer.self_attn.kv_cache
-                    rep_live_ptrs[layer.layer_idx] = (int(cs.data_ptr()), int(rs.data_ptr()))
+            for layer, _ in kda_entries:
+                cs, rs = layer.self_attn.kv_cache
+                rep_live_ptrs[layer.layer_idx] = (int(cs.data_ptr()), int(rs.data_ptr()))
             self.pool.pin_geometry(bucket_key)
             first_bufs = slot_groups[group_keys[0]]
-            kda_entries = [(lyr, b) for lyr, b in self.layer_entries if getattr(lyr, "layer_kind", None) != "mla"]
             status_slab_view = (
                 _contiguous_status_slab_view(
                     [getattr(layer_bindings[layer.layer_idx], "status_slab_slice", None) for layer, _ in kda_entries],
@@ -895,14 +904,18 @@ class MegaKernelGraphController:
             kv = getattr(attn, "kv_cache", None)
             expected_ptrs = plan.rep_live_ptrs.get(layer.layer_idx)
             if (
-                not isinstance(kv, (tuple, list))
+                expected_ptrs is None
+                or not isinstance(kv, (tuple, list))
                 or len(kv) != 2
-                or (
-                    expected_ptrs is not None
-                    and (int(kv[0].data_ptr()) != expected_ptrs[0] or int(kv[1].data_ptr()) != expected_ptrs[1])
-                )
+                or int(kv[0].data_ptr()) != expected_ptrs[0]
+                or int(kv[1].data_ptr()) != expected_ptrs[1]
             ):
-                return False, None, [], UnsupportedDecode("live SSM cache pointer changed during fast FULL replay")
+                return (
+                    False,
+                    None,
+                    [],
+                    UnsupportedDecode("live SSM cache pointer changed or missing during fast FULL replay"),
+                )
             decode = getattr(meta, "non_spec_decode_metadata", None)
             conv_meta = getattr(decode, "causal_conv1d", None)
             conv_slots = getattr(conv_meta, "cache_indices", None)
@@ -929,6 +942,24 @@ class MegaKernelGraphController:
                     ),
                 )
             )
+        for kda_layer, _ in self.layer_entries:
+            if getattr(kda_layer, "layer_kind", None) == "mla":
+                continue
+            exp_ptrs = plan.rep_live_ptrs.get(kda_layer.layer_idx)
+            kv = getattr(kda_layer.self_attn, "kv_cache", None)
+            if (
+                exp_ptrs is None
+                or not isinstance(kv, (tuple, list))
+                or len(kv) != 2
+                or int(kv[0].data_ptr()) != exp_ptrs[0]
+                or int(kv[1].data_ptr()) != exp_ptrs[1]
+            ):
+                return (
+                    False,
+                    None,
+                    [],
+                    UnsupportedDecode("live SSM cache pointer changed or missing during fast FULL replay"),
+                )
         if not per_layer_decoded and not plan.mla_layers:
             return False, None, [], UnsupportedDecode("no target layers for fast FULL replay")
         if plan.mla_layers:
@@ -978,7 +1009,7 @@ class MegaKernelGraphController:
 
     def _preflight_replay(self, plan: FullGraphPlan) -> tuple[bool, Any, list[tuple[Any, Any]], Exception | None]:
         fast_path = bool(
-            self.fast_full_graph_replay
+            self._effective_fast_replay
             and _is_self_contained_ssm(plan)
             and plan.verified_once
             and plan.tokens_per_req == 1
@@ -1079,6 +1110,16 @@ class MegaKernelGraphController:
                     per_layer_decoded.append((layer, decoded))
                     continue
                 backend.validate_static_once(layer)
+                exp_ptrs = plan.rep_live_ptrs.get(layer.layer_idx)
+                kv = getattr(layer.self_attn, "kv_cache", None)
+                if (
+                    exp_ptrs is None
+                    or not isinstance(kv, (tuple, list))
+                    or len(kv) != 2
+                    or int(kv[0].data_ptr()) != exp_ptrs[0]
+                    or int(kv[1].data_ptr()) != exp_ptrs[1]
+                ):
+                    raise UnsupportedDecode("live SSM cache pointer changed or missing during FULL graph replay")
                 if tokens_per_req > 1 and int(decoded.conv_state.shape[1]) < 2 + tokens_per_req:
                     raise UnsupportedDecode("conv_state width is insufficient for MTP WriteBackStateSpec")
                 group_key = plan.layer_slot_groups.get(layer.layer_idx, ("layer", layer.layer_idx))
@@ -1145,7 +1186,7 @@ class MegaKernelGraphController:
         actual_rows = first_decoded.actual_rows or first_decoded.rows
         need_status_check = (
             (not plan.verified_once)
-            or (not self.fast_full_graph_replay)
+            or (not self._effective_fast_replay)
             or (self.status_check_interval > 0 and (plan.replay_count + 1) % self.status_check_interval == 0)
         )
         if need_status_check and plan.tokens_per_req == 1:
@@ -1248,7 +1289,7 @@ class MegaKernelGraphController:
         if _is_self_contained_ssm(plan):
             need_status_check = (
                 (not plan.verified_once)
-                or (not self.fast_full_graph_replay)
+                or (not self._effective_fast_replay)
                 or (self.status_check_interval > 0 and plan.replay_count % self.status_check_interval == 0)
             )
             if need_status_check:
@@ -1291,7 +1332,7 @@ class MegaKernelGraphController:
                         "(direct_live_ssm=%s, in_graph_ssm_commit=%s, fast_replay=%s)",
                         getattr(plan, "direct_live_ssm", False),
                         getattr(plan, "in_graph_ssm_commit", False),
-                        self.fast_full_graph_replay,
+                        self._effective_fast_replay,
                     )
             for layer, _ in self.layer_entries:
                 stats = getattr(layer, "_megakernel_stats", None)
@@ -1414,9 +1455,10 @@ class MegaKernelGraphController:
         attn_metadata = getattr(model_state, "attn_metadata", None)
         device_metadata = getattr(model_state, "device_metadata", None)
         input_batch = self.gate.current_step_batch()
+        is_local_dummy = bool(getattr(self.gate, "is_local_dummy", lambda: False)())
         inputs_embeds, drop_input_ids = self._resolve_eager_fallback_embeds(model_state, num_tokens)
 
-        if input_batch is not None:
+        if input_batch is not None and not is_local_dummy:
             model_inputs = {
                 "input_ids": None if (inputs_embeds is not None and drop_input_ids) else input_batch.input_ids,
                 "positions": input_batch.positions,
@@ -1453,7 +1495,7 @@ class MegaKernelGraphController:
                 except ImportError:
                     batch_descriptor = None
 
-                dp_size = max(1, int(getattr(self.runner, "dp_size", 1)))
+                dp_size = max(1, int(getattr(self.runner, "dp_size", self.dp_size)))
                 stack.enter_context(set_current_vllm_config(self.runner.vllm_config))
                 stack.enter_context(
                     set_forward_context(
@@ -1487,6 +1529,53 @@ class MegaKernelGraphController:
             return model_output[:num_tokens]
         return model_output
 
+    def _agree_capture_descriptors(self, manager: Any) -> None:
+        """Verify ordered PIECEWISE + FULL capture descriptors and plan reuse state match across all EP ranks."""
+        if self.dp_size <= 1 or self.control_group is None or not dist.is_initialized():
+            return
+        capture_descs = getattr(manager, "_capture_descs", None)
+        if isinstance(capture_descs, dict):
+            # Mirror upstream ModelCudaGraphManager.capture execution order: PIECEWISE first,
+            # then FULL, then any remaining mode sorted deterministically by name.
+            def _mode_sort_key(item: tuple[Any, Any]) -> tuple[int, str]:
+                mname = _cg_mode_name(item[0])
+                order = {"PIECEWISE": 0, "FULL": 1}.get(mname, 2)
+                return (order, mname)
+
+            mode_sigs = []
+            for mode, descs in sorted(capture_descs.items(), key=_mode_sort_key):
+                mname = _cg_mode_name(mode)
+                desc_list = list(descs)
+                mode_sigs.append(
+                    (
+                        mname,
+                        len(desc_list),
+                        tuple(
+                            (
+                                _cg_mode_name(getattr(d, "cg_mode", mode)),
+                                getattr(d, "num_tokens", None),
+                                getattr(d, "num_reqs", None),
+                                getattr(d, "uniform_token_count", None),
+                                getattr(d, "max_query_len", None),
+                                getattr(d, "num_ubatches", 1),
+                                getattr(d, "num_active_loras", 0),
+                                d in self._plans,
+                            )
+                            for d in desc_list
+                        ),
+                    )
+                )
+            capture_sig: Any = tuple(mode_sigs)
+        else:
+            capture_sig = None
+        all_sigs: list[Any] = [None] * self.world
+        dist.all_gather_object(all_sigs, capture_sig, group=self.control_group)
+        if any(sig != capture_sig for sig in all_sigs):
+            raise MegaKernelCollectiveError(
+                "graph capture descriptor sequence (PIECEWISE/FULL) or plan reuse state disagrees across ranks; "
+                "abort job"
+            )
+
     def install(self) -> None:
         if self._installed:
             raise RuntimeError("MegaKernelGraphController is already installed")
@@ -1508,6 +1597,7 @@ class MegaKernelGraphController:
             if not controller._capture_lock.acquire(blocking=False):
                 raise RuntimeError("concurrent FULL graph capture is unsupported; abort job")
             try:
+                controller._agree_capture_descriptors(mgr_self)
                 controller._reserve_capture_pools(mgr_self)
                 if direct_factory_capture:
                     create_forward_fn = kwargs.pop("create_forward_fn", None)
@@ -1539,11 +1629,41 @@ class MegaKernelGraphController:
         def wrapped_run_fullgraph(mgr_self: Any, desc: Any, *args: Any, **kwargs: Any):
             if not controller._is_target_manager(mgr_self):
                 return orig_run(mgr_self, desc, *args, **kwargs)
+            sync_mixed = getattr(controller.gate, "sync_mixed_step_if_needed", None)
+            if callable(sync_mixed):
+                sync_mixed(None)
             plan = controller._plans.get(desc)
-            if plan is None:
+            if controller.dp_size > 1:
+                if not controller.gate.is_pure_decode():
+                    # Step rejection (dummy_run, mixed active/dummy, or group
+                    # step contract mismatch) was already globally agreed across
+                    # all EP ranks; emit zero extra Gloo collectives here so
+                    # plan-present, plan-absent, and non-FULL ranks stay lockstep.
+                    if plan is None:
+                        return orig_run(mgr_self, desc, *args, **kwargs)
+                    return controller._run_eager_fallback(
+                        mgr_self,
+                        desc,
+                        local_reason=UnsupportedDecode(
+                            f"scheduler did not verify FULL replay step: {controller.gate.current_step_reason()}"
+                        ),
+                    )
+                if plan is None:
+                    # Step was globally accepted as FULL decode, so match any
+                    # peer that has a MegaKernel plan in one preflight collective
+                    # and force the entire EP group to fall back cleanly.
+                    coordinate_layer_preflight(
+                        UnsupportedDecode("no MegaKernel FULL graph plan for descriptor"),
+                        False,
+                        controller.control_device,
+                        controller.control_group,
+                        scratch=controller.pool.get_preflight_scratch(),
+                    )
+                    return orig_run(mgr_self, desc, *args, **kwargs)
+            elif plan is None:
                 return orig_run(mgr_self, desc, *args, **kwargs)
             was_fast_path = bool(
-                controller.fast_full_graph_replay
+                controller._effective_fast_replay
                 and _is_self_contained_ssm(plan)
                 and plan.verified_once
                 and plan.tokens_per_req == 1

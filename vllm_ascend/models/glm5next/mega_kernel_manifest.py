@@ -32,10 +32,14 @@ from vllm_ascend.models.glm5next.mega_kernel_abi import (
     HEAD_FIELDS,
     MODEL_FIELDS,
     NATIVE_SHARED_PROTOCOL,
+    PADDING_PROTOCOL,
     SHARED_FIELDS,
     expert_bank_digest,
+)
+from vllm_ascend.models.glm5next.mega_kernel_abi import (
     tensor_sha256 as _tensor_hash,
 )
+from vllm_ascend.models.glm5next.mega_kernel_collectives import validate_dp_tp_ep_topology
 from vllm_ascend.models.glm5next.mega_kernel_weights import map_static_weights
 
 
@@ -65,18 +69,34 @@ def _int(value: Any, label: str) -> int:
     return value
 
 
-def model_attributes(layer: Any, ep_world: int) -> dict[str, int | float]:
-    """Derive supported stage-28 attrs from the actual live model configuration."""
+def model_attributes(
+    layer: Any,
+    ep_world: int,
+    *,
+    stage_limit: int | None = None,
+    tp_size: int | None = None,
+) -> dict[str, int | float]:
+    """Derive supported stage-25/28 attrs from the actual live model configuration."""
     attn = layer.self_attn
     if type(ep_world) is not int or ep_world <= 0:
         raise ValueError("invalid EP world size")
+    eff_tp_size = ep_world if tp_size is None else tp_size
+    if type(eff_tp_size) is not int or eff_tp_size <= 0 or eff_tp_size > ep_world or ep_world % eff_tp_size != 0:
+        raise ValueError("invalid TP size for EP world")
+    expected_stage = 25 if eff_tp_size == 1 else 28
+    if stage_limit is None:
+        stage_limit = expected_stage
+    elif type(stage_limit) is not int or stage_limit not in (25, 28) or stage_limit != expected_stage:
+        raise ValueError(
+            f"invalid MC2 stage_limit={stage_limit!r} for tp_size={eff_tp_size} (expected {expected_stage})"
+        )
     values = {
         "hc_mult": _int(layer.n, "hc_mult"),
         "hc_sinkhorn_iters": _int(layer.mhc_sinkhorn_iterations, "hc_sinkhorn_iters"),
         "hc_eps": _finite_float(layer.hc_eps, "hc_eps"),
         "norm_eps": _finite_float(layer.rms_norm_eps, "norm_eps"),
         "layer_rms_eps": _finite_float(layer.input_layernorm.variance_epsilon, "layer_rms_eps"),
-        "stage_limit": 28,
+        "stage_limit": stage_limit,
         "conv_slot": 0,
         "lower_bound": _finite_float(attn.kda_lower_bound, "lower_bound"),
         "output_norm_eps": _finite_float(attn.o_norm.eps, "output_norm_eps"),
@@ -104,25 +124,159 @@ def _hash_model_group(weights, selector):
     return _tensor_hash(fields).hex()
 
 
-def _local_layer(layer, rank, world, *, allow_nz, expert_postprocessed):
+def validate_shared_expert_tp_layout(
+    layer: Any,
+    *,
+    tp_rank: int,
+    tp_size: int,
+    local_shared_width: int,
+    model_shared_intermediate: int | None = None,
+) -> None:
+    """Verify shared_experts weights are TP-sharded across the exact current TP group.
+
+    Rejects replicated shared-expert DP (``enable_shared_expert_dp`` where
+    ``tp_size == 1`` on linear projections under ``tp_size > 1``), mismatched
+    fine-grained shared-expert TP, and manifest/global intermediate width drift.
+    """
+    if type(local_shared_width) is not int or local_shared_width <= 0 or local_shared_width > 2048:
+        raise ValueError(f"unsupported local shared expert intermediate width: {local_shared_width}")
+    expected_total = local_shared_width * tp_size
+    if model_shared_intermediate is not None:
+        if type(model_shared_intermediate) is not int or model_shared_intermediate != expected_total:
+            raise ValueError(
+                f"shared expert total width {model_shared_intermediate!r} disagrees with "
+                f"local_shared_width={local_shared_width} * tp_size={tp_size}"
+            )
+    mlp = getattr(layer, "mlp", None)
+    shared = getattr(mlp, "shared_experts", None)
+    if shared is None:
+        raise ValueError("layer lacks shared_experts")
+    has_sharding_proof = tp_size == 1
+    for proj_name in ("gate_up_proj", "down_proj"):
+        proj = getattr(shared, proj_name, None)
+        if proj is None:
+            continue
+        proj_tp_size = getattr(proj, "tp_size", None)
+        if proj_tp_size is not None:
+            if type(proj_tp_size) is not int or proj_tp_size != tp_size:
+                raise ValueError(
+                    f"shared_experts.{proj_name}.tp_size={proj_tp_size!r} disagrees with TP size {tp_size} "
+                    "(enable_shared_expert_dp or independent shared-expert TP is unsupported)"
+                )
+            has_sharding_proof = True
+        proj_tp_rank = getattr(proj, "tp_rank", None)
+        if proj_tp_rank is not None:
+            if type(proj_tp_rank) is not int or proj_tp_rank != tp_rank:
+                raise ValueError(
+                    f"shared_experts.{proj_name}.tp_rank={proj_tp_rank!r} disagrees with TP rank {tp_rank}"
+                )
+        custom_op = getattr(proj, "custom_op", None)
+        if custom_op is not None:
+            if type(custom_op).__name__ in ("SharedExpertColumnParallelOp", "SharedExpertRowParallelOp"):
+                raise ValueError(
+                    f"shared_experts.{proj_name} uses fine-grained {type(custom_op).__name__} (unsupported)"
+                )
+            op_tp_size = getattr(custom_op, "tp_size", None)
+            op_tp_rank = getattr(custom_op, "tp_rank", None)
+            if op_tp_size is not None and (type(op_tp_size) is not int or op_tp_size != tp_size):
+                raise ValueError(
+                    f"shared_experts.{proj_name}.custom_op.tp_size={op_tp_size!r} disagrees with TP size {tp_size}"
+                )
+            if op_tp_rank is not None and (type(op_tp_rank) is not int or op_tp_rank != tp_rank):
+                raise ValueError(
+                    f"shared_experts.{proj_name}.custom_op.tp_rank={op_tp_rank!r} disagrees with TP rank {tp_rank}"
+                )
+    down_proj = getattr(shared, "down_proj", None)
+    if down_proj is not None:
+        in_part = getattr(down_proj, "input_size_per_partition", None)
+        if in_part is not None and (type(in_part) is not int or in_part != local_shared_width):
+            raise ValueError(
+                f"shared_experts.down_proj.input_size_per_partition={in_part!r} "
+                f"disagrees with weight width {local_shared_width}"
+            )
+        in_total = getattr(down_proj, "input_size", None)
+        if in_total is not None:
+            if type(in_total) is not int or in_total != expected_total:
+                raise ValueError(
+                    f"shared_experts.down_proj.input_size={in_total!r} disagrees with TP-sharded total "
+                    f"{expected_total} (shared experts may be replicated rather than TP-sharded)"
+                )
+            has_sharding_proof = True
+    gate_up = getattr(shared, "gate_up_proj", None)
+    if gate_up is not None:
+        out_sizes = getattr(gate_up, "output_sizes", None)
+        if out_sizes is not None:
+            if (
+                not isinstance(out_sizes, (list, tuple))
+                or len(out_sizes) != 2
+                or any(type(x) is not int for x in out_sizes)
+                or out_sizes[0] != expected_total
+                or out_sizes[1] != expected_total
+            ):
+                raise ValueError(
+                    f"shared_experts.gate_up_proj.output_sizes={out_sizes!r} "
+                    f"disagrees with TP-sharded total {expected_total}"
+                )
+            has_sharding_proof = True
+        else:
+            out_total = getattr(gate_up, "output_size", None)
+            if out_total is not None:
+                if type(out_total) is not int or out_total != 2 * expected_total:
+                    raise ValueError(
+                        f"shared_experts.gate_up_proj.output_size={out_total!r} disagrees with 2 * {expected_total}"
+                    )
+                has_sharding_proof = True
+    shared_inter = getattr(shared, "intermediate_size", None)
+    if shared_inter is not None:
+        if type(shared_inter) is not int or shared_inter != expected_total:
+            raise ValueError(
+                f"shared_experts.intermediate_size={shared_inter!r} disagrees with TP-sharded total {expected_total}"
+            )
+        has_sharding_proof = True
+    if not has_sharding_proof:
+        raise ValueError(
+            "cannot prove shared_experts is TP-sharded across TP > 1 (missing projection tp_size/global width metadata)"
+        )
+
+
+def _local_layer(
+    layer,
+    rank,
+    world,
+    *,
+    tp_rank,
+    tp_size,
+    stage_limit,
+    allow_nz,
+    expert_postprocessed,
+):
     weights = map_static_weights(
         layer, ep_rank=rank, ep_world=world, allow_nz=allow_nz, expert_postprocessed=expert_postprocessed
     )
     heads = _int(layer.self_attn.local_num_heads, "local_num_heads")
     total = _int(layer.self_attn.num_heads, "num_heads")
-    tp_rank = _int(layer.self_attn.tp_rank, "tp_rank")
-    if heads <= 0 or tp_rank != rank or heads * world != total:
+    layer_tp_rank = _int(layer.self_attn.tp_rank, "tp_rank")
+    if heads <= 0 or layer_tp_rank != tp_rank or heads * tp_size != total:
         raise ValueError("unequal or misordered TP head partitions unsupported by current bootstrap")
     down = weights.get("expert_down_weight")
     if not isinstance(down, torch.Tensor) or down.ndim != 2 or down.shape[1] <= 0:
         raise ValueError("shared expert down projection has no local intermediate width")
+    local_shared_width = int(down.shape[1])
+    validate_shared_expert_tp_layout(
+        layer,
+        tp_rank=tp_rank,
+        tp_size=tp_size,
+        local_shared_width=local_shared_width,
+    )
     return {
         "rank": rank,
+        "dp_rank": rank // tp_size,
+        "tp_rank": tp_rank,
         "layer": _int(layer.layer_idx, "layer_idx"),
-        "attrs": model_attributes(layer, world),
+        "attrs": model_attributes(layer, world, stage_limit=stage_limit, tp_size=tp_size),
         "heads": heads,
         "model_num_heads": total,
-        "shared_width": int(down.shape[1]),
+        "shared_width": local_shared_width,
         "expert": expert_bank_digest(weights),
         "head": _hash_model_group(weights, lambda n: n in HEAD_FIELDS),
         "shared": _hash_model_group(weights, lambda n: n in SHARED_FIELDS),
@@ -155,10 +309,23 @@ def build_loaded_manifest(
         raise RuntimeError("distributed backend must be initialized")
     rank, world = dist.get_rank(), dist.get_world_size()
     members = list(range(world))
-    if any(dist.get_process_group_ranks(g) != members for g in (control_group, tp_group, ep_group)):
-        raise ValueError("bootstrap requires same ordered full-world control/TP/EP groups")
+    if dist.get_process_group_ranks(control_group) != members:
+        raise ValueError("bootstrap requires ordered full-world control group")
     local_error = None
+    dp_size = tp_size = dp_rank = tp_rank = 0
+    tp_partition: list[list[int]] = []
+    protocol = PADDING_PROTOCOL
+    stage_limit = 25
     try:
+        dp_size, tp_size, dp_rank, tp_rank, tp_partition = validate_dp_tp_ep_topology(
+            pp_world=1,
+            tp_ranks=dist.get_process_group_ranks(tp_group),
+            ep_ranks=dist.get_process_group_ranks(ep_group),
+            rank=rank,
+            world=world,
+        )
+        protocol = PADDING_PROTOCOL if tp_size == 1 else NATIVE_SHARED_PROTOCOL
+        stage_limit = 25 if tp_size == 1 else 28
         if not 1 <= world <= 32:
             raise ValueError("EP group exceeds the stage-28 reviewed 1..32 member limit")
         layer_list = list(layers)
@@ -180,6 +347,10 @@ def build_loaded_manifest(
             "total_rows": max_total_rows,
             "allow_nz": allow_nz,
             "expert_postprocessed": True,
+            "dp_size": dp_size,
+            "tp_size": tp_size,
+            "tp_partition": tp_partition,
+            "protocol": protocol,
         }
     except Exception as exc:
         local_error = f"{type(exc).__name__}: {exc}"
@@ -194,7 +365,16 @@ def build_loaded_manifest(
     for layer in layer_list:
         local_error = None
         try:
-            observed = _local_layer(layer, rank, world, allow_nz=allow_nz, expert_postprocessed=expert_postprocessed)
+            observed = _local_layer(
+                layer,
+                rank,
+                world,
+                tp_rank=tp_rank,
+                tp_size=tp_size,
+                stage_limit=stage_limit,
+                allow_nz=allow_nz,
+                expert_postprocessed=expert_postprocessed,
+            )
         except Exception as exc:
             local_error = f"{type(exc).__name__}: {exc}"
             observed = None
@@ -209,28 +389,38 @@ def build_loaded_manifest(
         first = per_rank[0]
         for key in ("attrs", "heads", "model_num_heads", "replicated"):
             if any(x[key] != first[key] for x in per_rank):
-                raise ValueError(f"loaded model {key} differs across TP ranks")
-        shared_width = sum(x["shared_width"] for x in per_rank)
-        if shared_width <= 0 or shared_width > 2048 * world:
+                raise ValueError(f"loaded model {key} differs across ranks")
+        for d in range(dp_size):
+            for t in range(tp_size):
+                cur = per_rank[d * tp_size + t]
+                ref = per_rank[t]
+                if cur["dp_rank"] != d or cur["tp_rank"] != t:
+                    raise RuntimeError("loaded-weight DP/TP rank coordinates disagree with partition")
+                for key in ("head", "shared", "shared_width"):
+                    if cur[key] != ref[key]:
+                        raise ValueError(f"loaded model {key} differs across DP replicas for tp_rank={t}")
+        tp_ref = per_rank[:tp_size]
+        shared_width = sum(x["shared_width"] for x in tp_ref)
+        if shared_width <= 0 or shared_width > 2048 * tp_size:
             raise ValueError("unsupported total shared intermediate size")
         layer_manifest[str(layer.layer_idx)] = {
             "attrs": first["attrs"],
             "expert_shard_digests": [x["expert"] for x in per_rank],
-            "head_shard_digests": [x["head"] for x in per_rank],
-            "shared_shard_digests": [x["shared"] for x in per_rank],
+            "head_shard_digests": [x["head"] for x in tp_ref],
+            "shared_shard_digests": [x["shared"] for x in tp_ref],
             "model_shared_intermediate": shared_width,
             "observed_replicated_digest": first["replicated"],
-            "observed_local_shared_widths": [x["shared_width"] for x in per_rank],
+            "observed_local_shared_widths": [x["shared_width"] for x in tp_ref],
         }
     basis = {
         "header_sha256": header_sha256,
         "rank_order": members,
         "layers": layer_manifest,
-        "protocol": NATIVE_SHARED_PROTOCOL,
+        "protocol": protocol,
     }
     return {
         "schema": "megakernel.model_manifest.v1",
-        "protocol": NATIVE_SHARED_PROTOCOL,
+        "protocol": protocol,
         "generated_header_sha256": header_sha256,
         "max_rows_per_source": max_rows_per_source,
         "max_total_rows": max_total_rows,

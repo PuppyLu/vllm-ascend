@@ -298,7 +298,11 @@ class FakeDevComm:
 
 fake_dev_comm = FakeDevComm()
 ps_mod = install("vllm.distributed.parallel_state")
-ps_mod.get_tp_group = lambda: N(world_size=8, device_communicator=fake_dev_comm)
+ps_mod.get_tp_group = lambda: N(world_size=8, rank_in_group=0, device_communicator=fake_dev_comm)
+unsharded_prepare_cls = type(
+    "PrepareAndFinalizeWithAllGather", (), {"__module__": "vllm_ascend.ops.fused_moe.prepare_finalize"}
+)
+forward_context._EXTRA_CTX = N(moe_comm_method=N(prepare_finalize=unsharded_prepare_cls()))
 
 m.dist.get_world_size = lambda group: 8
 m.dist.get_rank = lambda group: 0

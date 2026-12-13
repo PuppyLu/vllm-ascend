@@ -723,6 +723,9 @@ class SharedStepBufferPool:
         self._agree_scratch: torch.Tensor | None = None
         self._preflight_scratch: torch.Tensor | None = None
         self._step_contract_scratch: torch.Tensor | None = None
+        self._tp_step_contract_scratch: torch.Tensor | None = None
+        self._dp_execute_scratch: torch.Tensor | None = None
+        self._dp_mixed_sync_scratch: torch.Tensor | None = None
         self.shared_workspace: torch.Tensor | None = None
         self.extra_workspaces: list[torch.Tensor] = []
         self._batched_commit_tables: OrderedDict[Any, tuple[torch.Tensor, ...]] = OrderedDict()
@@ -752,6 +755,24 @@ class SharedStepBufferPool:
             with torch.inference_mode(False):
                 self._step_contract_scratch = torch.zeros(35, dtype=torch.int32, device=self.control_device)
         return self._step_contract_scratch
+
+    def get_tp_step_contract_scratch(self) -> torch.Tensor:
+        if self._tp_step_contract_scratch is None:
+            with torch.inference_mode(False):
+                self._tp_step_contract_scratch = torch.zeros(35, dtype=torch.int32, device=self.control_device)
+        return self._tp_step_contract_scratch
+
+    def get_dp_execute_scratch(self) -> torch.Tensor:
+        if self._dp_execute_scratch is None:
+            with torch.inference_mode(False):
+                self._dp_execute_scratch = torch.zeros(2, dtype=torch.int32, device=self.control_device)
+        return self._dp_execute_scratch
+
+    def get_dp_mixed_sync_scratch(self) -> torch.Tensor:
+        if self._dp_mixed_sync_scratch is None:
+            with torch.inference_mode(False):
+                self._dp_mixed_sync_scratch = torch.zeros(1, dtype=torch.int32, device=self.control_device)
+        return self._dp_mixed_sync_scratch
 
     def touch_bucket(self, key: tuple[int, int]) -> None:
         if key in self._buckets:

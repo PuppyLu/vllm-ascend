@@ -50,7 +50,7 @@ from vllm_ascend.models.glm5next.mega_kernel_collectives import (
     agree_dp_tp_ep_topology,
     agree_or_abort,
     digest_agreement,
-    dp_unified_step_scratch_numel,
+    dp_unified_compact_scratch_numel,
     validate_dp_tp_ep_topology,
 )
 from vllm_ascend.models.glm5next.mega_kernel_manifest import validate_shared_expert_tp_layout
@@ -617,7 +617,9 @@ def bootstrap(runner: Any, config_path: str):
     sync_per_layer = (not use_repeatable) if sync_per_layer_cfg is None else sync_per_layer_cfg
 
     pool = SharedStepBufferPool(device, max_cached_geometries=max_cached_geometries, control_device=control_device)
-    step_contract_scratch = pool.get_step_contract_scratch()
+    step_contract_scratch = (
+        pool.get_step_contract_compact_scratch() if hasattr(pool, "get_step_contract_compact_scratch") else None
+    )
     sequence = [0]
 
     if dp_size == 1:
@@ -634,6 +636,7 @@ def bootstrap(runner: Any, config_path: str):
                 control,
                 scratch=step_contract_scratch,
                 local_error=local_error,
+                compact_bor=True,
             )
             if same:
                 if sequence[0] >= 2**31 - 1:
@@ -645,7 +648,11 @@ def bootstrap(runner: Any, config_path: str):
         _gate.set_step_agreement(agree_step)
 
     else:
-        dp_unified_scratch = pool.get_dp_unified_step_scratch(dp_unified_step_scratch_numel(dp_size, tp_size))
+        dp_unified_scratch = (
+            pool.get_dp_unified_compact_scratch(dp_unified_compact_scratch_numel(dp_size, tp_size))
+            if hasattr(pool, "get_dp_unified_compact_scratch")
+            else None
+        )
 
         def agree_dp_unified(
             *,
@@ -658,6 +665,7 @@ def bootstrap(runner: Any, config_path: str):
             need_sync_status=True,
             has_full_plan=False,
             tp_fingerprint_words=None,
+            actual_rows=None,
             local_error=None,
         ):
             decision = agree_dp_step_unified(
@@ -680,6 +688,8 @@ def bootstrap(runner: Any, config_path: str):
                 tp_fingerprint_words=tp_fingerprint_words,
                 scratch=dp_unified_scratch,
                 local_error=local_error,
+                compact_bor=True,
+                actual_rows=actual_rows,
             )
             if decision.accepted:
                 if sequence[0] >= 2**31 - 1:

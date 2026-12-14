@@ -9,6 +9,7 @@ import contextvars
 import functools
 import inspect
 import logging
+import sys
 import threading
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager, suppress
@@ -22,7 +23,10 @@ import torch.distributed as dist
 from vllm_ascend.models.glm5next.mega_kernel_abi import aligned_empty
 from vllm_ascend.models.glm5next.mega_kernel_adapter import (
     UnsupportedDecode,
+    _extract_mla_kv_caches,
+    _resolve_mla_metadata_key,
     coordinate_layer_preflight,
+    extract_mla_step_metadata,
     prepare_decode_inputs,
     validate_batched_non_spec_host_checks,
 )
@@ -32,6 +36,7 @@ from vllm_ascend.models.glm5next.mega_kernel_collectives import (
     agree_preflight,
 )
 from vllm_ascend.models.glm5next.mega_kernel_torch_session import (
+    MlaMetadataGroupBuffers,
     _contiguous_status_slab_view,
     _is_row_contiguous_strided,
     _PendingCommit,
@@ -51,6 +56,10 @@ def _cg_mode_name(cg_mode: Any) -> str | None:
 
 
 def _has_kv_transfer_group() -> bool:
+    mod = sys.modules.get("vllm.distributed.kv_transfer")
+    if mod is not None:
+        fn = getattr(mod, "has_kv_transfer_group", None)
+        return bool(fn()) if callable(fn) else False
     try:
         from vllm.distributed.kv_transfer import has_kv_transfer_group
 
@@ -130,6 +139,8 @@ class FullGraphPlan:
     rep_live_layouts: dict[int, tuple[Any, ...]] = field(default_factory=dict)
     mla_live_ptrs: dict[int, tuple[int, int, int]] = field(default_factory=dict)
     mla_live_layouts: dict[int, tuple[Any, ...]] = field(default_factory=dict)
+    layer_mla_meta_groups: dict[int, Any] = field(default_factory=dict)
+    mla_meta_groups: dict[Any, MlaMetadataGroupBuffers] = field(default_factory=dict)
 
     @property
     def is_self_contained_ssm(self) -> bool:
@@ -144,9 +155,17 @@ class FullGraphPlan:
             if self.in_graph_ssm_commit:
                 slot_bufs.conv_slots_i64.fill_(-1)
                 slot_bufs.rec_init_slots_i64.fill_(-1)
+        reset_shared_ids: set[int] = set()
         for mla_layer, _ in self.mla_layers:
             binding = self.layer_bindings.get(mla_layer.layer_idx)
             if binding is None:
+                continue
+            shared_bufs = getattr(binding, "shared_meta_bufs", None)
+            if shared_bufs is not None:
+                sid = id(shared_bufs)
+                if sid not in reset_shared_ids:
+                    reset_shared_ids.add(sid)
+                    shared_bufs.set_inactive_rows()
                 continue
             if getattr(binding, "row_valid_buf", None) is not None:
                 binding.row_valid_buf.zero_()
@@ -199,6 +218,8 @@ class MegaKernelGraphController:
         self.pool = pool
         self.layer_entries = list(layer_entries)
         self._layer_backends: dict[int, Any] = {layer.layer_idx: backend for layer, backend in self.layer_entries}
+        self._has_kda_layers: bool = any(getattr(lyr, "layer_kind", None) != "mla" for lyr, _ in self.layer_entries)
+        self._neg_one_scalars: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
         self.abi = abi
         self.world = int(world)
         self.dp_size = max(1, int(dp_size))
@@ -223,17 +244,28 @@ class MegaKernelGraphController:
         self._capture_lock = threading.Lock()
         self._originals: dict[str, Any] = {}
         self._wrappers: dict[str, Any] = {}
-        self._async_status_ring_size: int = 2
+        self._async_status_ring_size: int = 4
         self._async_status_hosts: list[torch.Tensor] | None = None
-        self._async_status_events: list[Any] = [None, None]
-        self._async_status_streams: list[Any] = [None, None]
-        self._async_status_pending: list[bool] = [False, False]
-        self._async_status_seq: list[int] = [0, 0]
+        self._async_status_events: list[Any] = [None] * self._async_status_ring_size
+        self._async_status_event_pool: list[Any] | None = None
+        self._async_status_event_cls: Any = None
+        self._async_status_streams: list[Any] = [None] * self._async_status_ring_size
+        self._async_status_pending: list[bool] = [False] * self._async_status_ring_size
+        self._async_status_seq: list[int] = [0] * self._async_status_ring_size
         self._async_status_cursor: int = 0
         self._async_status_submit_seq: int = 0
         self._last_status_stream: Any = None
         self._sticky_async_status_error: Exception | None = None
         self._native_release_failed: bool = False
+
+    def _neg_one_scalar(self, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        key = (device, dtype)
+        scalar = self._neg_one_scalars.get(key)
+        if scalar is None:
+            with torch.inference_mode(False):
+                scalar = torch.tensor(-1, dtype=dtype, device=device)
+            self._neg_one_scalars[key] = scalar
+        return scalar
 
     @property
     def _effective_fast_replay(self) -> bool:
@@ -499,6 +531,55 @@ class MegaKernelGraphController:
                 group_keys.append(group_key)
         return layer_slot_groups, group_keys
 
+    def _resolve_mla_metadata_groups(self) -> tuple[dict[int, Any], list[Any]]:
+        """Group MLA layers that share KV, Indexer KPool, and Tail KV-cache groups."""
+        kv_cache_config = getattr(self.runner, "kv_cache_config", None)
+        groups = getattr(kv_cache_config, "kv_cache_groups", None)
+        prefix_to_group: dict[str, int] = {}
+        if groups is not None:
+            try:
+                for group_id, group in enumerate(groups):
+                    for layer_name in getattr(group, "layer_names", ()) or ():
+                        if isinstance(layer_name, str) and layer_name:
+                            prefix_to_group[layer_name] = group_id
+            except TypeError:
+                pass
+        layer_mla_groups: dict[int, Any] = {}
+        group_keys: list[Any] = []
+        seen_keys: set[Any] = set()
+        for layer, _ in self.layer_entries:
+            if getattr(layer, "layer_kind", None) != "mla":
+                continue
+            attn = getattr(layer, "self_attn", None)
+            mla_inner = getattr(getattr(attn, "mla_attn", None), "mla_attn", None)
+            mla_key = _resolve_mla_metadata_key(attn, mla_inner) if attn is not None else None
+            indexer = getattr(attn, "indexer", None)
+            k_mod = getattr(indexer, "k_cache", None)
+            t_mod = getattr(indexer, "tail_cache", None)
+            idx_key = getattr(k_mod, "layer_name", None) or getattr(k_mod, "prefix", None)
+            tail_key = getattr(t_mod, "layer_name", None) or getattr(t_mod, "prefix", None)
+            if (
+                isinstance(mla_key, str)
+                and isinstance(idx_key, str)
+                and isinstance(tail_key, str)
+                and mla_key in prefix_to_group
+                and idx_key in prefix_to_group
+                and tail_key in prefix_to_group
+            ):
+                gkey: Any = (
+                    "mla_kv_group",
+                    prefix_to_group[mla_key],
+                    prefix_to_group[idx_key],
+                    prefix_to_group[tail_key],
+                )
+            else:
+                gkey = ("mla_layer", layer.layer_idx)
+            layer_mla_groups[layer.layer_idx] = gkey
+            if gkey not in seen_keys:
+                seen_keys.add(gkey)
+                group_keys.append(gkey)
+        return layer_mla_groups, group_keys
+
     def _check_local_direct_live_ssm(self) -> tuple[bool, bool, str | None]:
         """Return ``(eligible, uses_strided, reject_reason)`` for local KDA layers' live SSM direct writes."""
         uses_strided = False
@@ -731,6 +812,51 @@ class MegaKernelGraphController:
             mla_max_kv_blocks = max(1024, (max_model_len + cache_blk - 1) // cache_blk)
             mla_max_idx_blocks = mla_max_kv_blocks
 
+            layer_mla_meta_groups, mla_group_keys = self._resolve_mla_metadata_groups()
+            mla_meta_groups: dict[Any, MlaMetadataGroupBuffers] = {}
+            if mla_layers:
+                # Only share buffers across groups whose sessions support shared_meta_bufs.
+                can_share_mla_meta = True
+                for _, mla_backend in mla_layers:
+                    ens_fn = getattr(getattr(mla_backend, "session", None), "ensure_geometry", None)
+                    if not callable(ens_fn):
+                        can_share_mla_meta = False
+                        break
+                    try:
+                        sig_params = inspect.signature(ens_fn).parameters
+                        if "shared_meta_bufs" not in sig_params and not any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+                        ):
+                            can_share_mla_meta = False
+                            break
+                    except (TypeError, ValueError):
+                        can_share_mla_meta = False
+                        break
+                if can_share_mla_meta:
+                    meta_bucket = (
+                        self.pool.get_or_create_bucket(padded_rows, stream_ptr)
+                        if hasattr(self.pool, "get_or_create_bucket")
+                        else None
+                    )
+                    for mgkey in mla_group_keys:
+                        if meta_bucket is not None and hasattr(meta_bucket, "get_or_create_mla_meta_group"):
+                            bufs = meta_bucket.get_or_create_mla_meta_group(
+                                (tokens_per_req, mgkey),
+                                max_kv_blocks=mla_max_kv_blocks,
+                                max_idx_blocks=mla_max_idx_blocks,
+                                tail_bt_cols=2,
+                            )
+                            bufs.set_inactive_rows()
+                            mla_meta_groups[mgkey] = bufs
+                        else:
+                            mla_meta_groups[mgkey] = MlaMetadataGroupBuffers.allocate(
+                                padded_rows,
+                                max_kv_blocks=mla_max_kv_blocks,
+                                max_idx_blocks=mla_max_idx_blocks,
+                                tail_bt_cols=2,
+                                device=dev,
+                            )
+
             layer_bindings: dict[int, Any] = {}
             bucket = None
             aux_layers = self._aux_hidden_state_layers()
@@ -759,9 +885,10 @@ class MegaKernelGraphController:
                 if direct_prev_bank is not None:
                     ensure_kwargs["direct_prev_bank"] = direct_prev_bank
                 if is_mla:
-                    from vllm_ascend.models.glm5next.mega_kernel_adapter import _extract_mla_kv_caches
-
                     kv_cache, idx_k_cache, idx_tail_cache = _extract_mla_kv_caches(layer)
+                    mgkey = layer_mla_meta_groups.get(layer.layer_idx)
+                    if mgkey is not None and mgkey in mla_meta_groups:
+                        ensure_kwargs["shared_meta_bufs"] = mla_meta_groups[mgkey]
                     binding = backend.session.ensure_geometry(
                         padded_rows,
                         stream,
@@ -880,6 +1007,8 @@ class MegaKernelGraphController:
                 rep_live_layouts=rep_live_layouts,
                 mla_live_ptrs=mla_live_ptrs,
                 mla_live_layouts=mla_live_layouts,
+                layer_mla_meta_groups=layer_mla_meta_groups,
+                mla_meta_groups=mla_meta_groups,
             )
             # Warmup and capture run on padding rows (-1, -1) so dummy batches never mutate KV cache.
             plan.set_inactive_capture_rows()
@@ -1068,31 +1197,18 @@ class MegaKernelGraphController:
         if not per_layer_decoded and not plan.mla_layers:
             return False, None, [], UnsupportedDecode("no target layers for fast FULL replay")
         if plan.mla_layers:
-            from vllm_ascend.models.glm5next.mega_kernel_adapter import extract_mla_step_metadata
-
             input_batch = self.gate.current_step_batch()
             positions = getattr(input_batch, "positions", None)
             if positions is None:
                 positions = getattr(getattr(self.runner, "input_buffers", None), "positions", None)
-            for layer, _ in plan.mla_layers:
-                try:
-                    mla_meta = extract_mla_step_metadata(
-                        layer, attn_metadata, positions, actual_rows=actual_rows, max_rows=plan.padded_rows
-                    )
-                    self._validate_mla_plan_metadata(plan, layer, mla_meta)
-                except UnsupportedDecode as exc:
-                    return False, None, [], exc
-                per_layer_decoded.append(
-                    (
-                        layer,
-                        SimpleNamespace(
-                            is_mla=True,
-                            mla_meta=mla_meta,
-                            actual_rows=actual_rows,
-                            rows=plan.padded_rows,
-                        ),
+            try:
+                per_layer_decoded.extend(
+                    self._preflight_mla_layers(
+                        plan, attn_metadata, positions, actual_rows=actual_rows, validate_static=False
                     )
                 )
+            except UnsupportedDecode as exc:
+                return False, None, [], exc
         return True, per_layer_decoded[0][1], per_layer_decoded, None
 
     def _preflight_replay(self, plan: FullGraphPlan) -> tuple[bool, Any, list[tuple[Any, Any]], Exception | None]:
@@ -1114,98 +1230,119 @@ class MegaKernelGraphController:
                 raise UnsupportedDecode("step geometry differs from captured FULL graph plan")
             if not 1 <= actual_rows <= plan.padded_rows:
                 raise UnsupportedDecode("invalid active rows for captured FULL graph plan")
-            if _has_kv_transfer_group():
-                raise UnsupportedDecode("MC2 adapter does not support a KV transfer connector")
-            attn_metadata = getattr(getattr(self.runner, "model_state", None), "attn_metadata", None)
-            if not isinstance(attn_metadata, dict):
-                raise UnsupportedDecode("missing runtime attention metadata for FULL graph replay")
-            step_ctx = SimpleNamespace(attn_metadata=attn_metadata)
-            step_cache = self.gate.current_step_cache()
-            target_layers = self.layer_entries
-            group_refs: dict[Any, Any] = {}
-            # Defer host validation across layers into one batched check at the end of preflight.
-            pending_host_checks: list[dict[str, Any]] | None = [] if tokens_per_req == 1 else None
-            mla_positions = getattr(self.gate.current_step_batch(), "positions", None)
-            if mla_positions is None:
-                mla_positions = getattr(getattr(self.runner, "input_buffers", None), "positions", None)
-            for layer, backend in target_layers:
-                if getattr(layer, "layer_kind", None) == "mla":
-                    from vllm_ascend.models.glm5next.mega_kernel_adapter import extract_mla_step_metadata
-
+            periodic_sync_due = (
+                self.status_check_interval > 0 and (plan.replay_count + 1) % self.status_check_interval == 0
+            )
+            # H4 (Option A): Unlock zero-D2H local preflight for steady-state DP=1 multi-rank MLA
+            # plans while keeping coordinate_layer_preflight consensus and clean fallback semantics.
+            use_fast_local_preflight = (
+                self._effective_fast_replay
+                and plan.direct_live_ssm
+                and plan.verified_once
+                and plan.active_preflight_verified_once
+                and plan.tokens_per_req == 1
+                and tokens_per_req == 1
+                and not periodic_sync_due
+            )
+            if use_fast_local_preflight:
+                try:
+                    _, per_layer_decoded = self._fast_local_preflight_replay_no_collective(
+                        plan,
+                        actual_rows=actual_rows,
+                        physical_rows=physical_rows,
+                        tokens_per_req=tokens_per_req,
+                        input_batch=self.gate.current_step_batch(),
+                    )
+                except self._FastPreflightInconclusive:
+                    _, per_layer_decoded = self._local_preflight_replay_no_collective(
+                        plan,
+                        actual_rows=actual_rows,
+                        physical_rows=physical_rows,
+                        tokens_per_req=tokens_per_req,
+                        step_cache=self.gate.current_step_cache(),
+                        input_batch=self.gate.current_step_batch(),
+                    )
+            else:
+                if _has_kv_transfer_group():
+                    raise UnsupportedDecode("MC2 adapter does not support a KV transfer connector")
+                attn_metadata = getattr(getattr(self.runner, "model_state", None), "attn_metadata", None)
+                if not isinstance(attn_metadata, dict):
+                    raise UnsupportedDecode("missing runtime attention metadata for FULL graph replay")
+                step_ctx = SimpleNamespace(attn_metadata=attn_metadata)
+                step_cache = self.gate.current_step_cache()
+                target_layers = self.layer_entries
+                group_refs: dict[Any, Any] = {}
+                # Defer host validation across layers into one batched check at the end of preflight.
+                pending_host_checks: list[dict[str, Any]] | None = [] if tokens_per_req == 1 else None
+                mla_positions = getattr(self.gate.current_step_batch(), "positions", None)
+                if mla_positions is None:
+                    mla_positions = getattr(getattr(self.runner, "input_buffers", None), "positions", None)
+                for layer, backend in target_layers:
+                    if getattr(layer, "layer_kind", None) == "mla":
+                        continue
+                    decoded = prepare_decode_inputs(
+                        layer,
+                        step_ctx,
+                        None,
+                        None,
+                        None,
+                        None,
+                        execution_mode="full_graph",
+                        scheduler_pure_decode=True,
+                        step_cache=step_cache,
+                        compact_strided_conv=True,
+                        expected_physical_rows=plan.padded_rows,
+                        expected_actual_rows=actual_rows,
+                        expected_tokens_per_req=plan.tokens_per_req,
+                        device=self.pool.device,
+                        pending_host_checks=pending_host_checks,
+                    )
                     backend.validate_static_once(layer)
-                    mla_meta = extract_mla_step_metadata(
-                        layer, attn_metadata, mla_positions, actual_rows=actual_rows, max_rows=plan.padded_rows
-                    )
-                    self._validate_mla_plan_metadata(plan, layer, mla_meta)
-                    per_layer_decoded.append(
-                        (
-                            layer,
-                            SimpleNamespace(
-                                is_mla=True,
-                                mla_meta=mla_meta,
-                                actual_rows=actual_rows,
-                                rows=plan.padded_rows,
-                            ),
+                    if not self._kda_live_cache_matches(plan, layer):
+                        raise UnsupportedDecode(
+                            "live SSM cache pointer changed, layout changed, or missing during FULL graph replay"
+                        )
+                    if tokens_per_req > 1 and int(decoded.conv_state.shape[1]) < 2 + tokens_per_req:
+                        raise UnsupportedDecode("conv_state width is insufficient for MTP WriteBackStateSpec")
+                    group_key = plan.layer_slot_groups.get(layer.layer_idx, ("layer", layer.layer_idx))
+                    ref = group_refs.get(group_key)
+                    if ref is None:
+                        group_refs[group_key] = decoded
+                    else:
+                        slot_pairs = [
+                            (decoded.conv_slots_i64, ref.conv_slots_i64),
+                            (decoded.recurrent_slots_i64, ref.recurrent_slots_i64),
+                        ]
+                        if tokens_per_req > 1:
+                            slot_pairs.extend(
+                                [
+                                    (decoded.conv_offsets_i64, ref.conv_offsets_i64),
+                                    (decoded.spec_rec_slots_i64, ref.spec_rec_slots_i64),
+                                ]
+                            )
+                        for cur_t, ref_t in slot_pairs:
+                            if cur_t is not ref_t:
+                                if (
+                                    cur_t is None
+                                    or ref_t is None
+                                    or not torch.equal(
+                                        cur_t if cur_t.dtype == ref_t.dtype else cur_t.to(ref_t.dtype),
+                                        ref_t,
+                                    )
+                                ):
+                                    raise UnsupportedDecode(
+                                        "target layers in the same KV cache group have differing KDA slot mappings "
+                                        "during FULL graph replay"
+                                    )
+                    per_layer_decoded.append((layer, decoded))
+                if plan.mla_layers:
+                    per_layer_decoded.extend(
+                        self._preflight_mla_layers(
+                            plan, attn_metadata, mla_positions, actual_rows=actual_rows, validate_static=True
                         )
                     )
-                    continue
-                decoded = prepare_decode_inputs(
-                    layer,
-                    step_ctx,
-                    None,
-                    None,
-                    None,
-                    None,
-                    execution_mode="full_graph",
-                    scheduler_pure_decode=True,
-                    step_cache=step_cache,
-                    compact_strided_conv=True,
-                    expected_physical_rows=plan.padded_rows,
-                    expected_actual_rows=actual_rows,
-                    expected_tokens_per_req=plan.tokens_per_req,
-                    device=self.pool.device,
-                    pending_host_checks=pending_host_checks,
-                )
-                backend.validate_static_once(layer)
-                if not self._kda_live_cache_matches(plan, layer):
-                    raise UnsupportedDecode(
-                        "live SSM cache pointer changed, layout changed, or missing during FULL graph replay"
-                    )
-                if tokens_per_req > 1 and int(decoded.conv_state.shape[1]) < 2 + tokens_per_req:
-                    raise UnsupportedDecode("conv_state width is insufficient for MTP WriteBackStateSpec")
-                group_key = plan.layer_slot_groups.get(layer.layer_idx, ("layer", layer.layer_idx))
-                ref = group_refs.get(group_key)
-                if ref is None:
-                    group_refs[group_key] = decoded
-                else:
-                    slot_pairs = [
-                        (decoded.conv_slots_i64, ref.conv_slots_i64),
-                        (decoded.recurrent_slots_i64, ref.recurrent_slots_i64),
-                    ]
-                    if tokens_per_req > 1:
-                        slot_pairs.extend(
-                            [
-                                (decoded.conv_offsets_i64, ref.conv_offsets_i64),
-                                (decoded.spec_rec_slots_i64, ref.spec_rec_slots_i64),
-                            ]
-                        )
-                    for cur_t, ref_t in slot_pairs:
-                        if cur_t is not ref_t:
-                            if (
-                                cur_t is None
-                                or ref_t is None
-                                or not torch.equal(
-                                    cur_t if cur_t.dtype == ref_t.dtype else cur_t.to(ref_t.dtype),
-                                    ref_t,
-                                )
-                            ):
-                                raise UnsupportedDecode(
-                                    "target layers in the same KV cache group have differing KDA slot mappings "
-                                    "during FULL graph replay"
-                                )
-                per_layer_decoded.append((layer, decoded))
-            if pending_host_checks:
-                validate_batched_non_spec_host_checks(pending_host_checks)
+                if pending_host_checks:
+                    validate_batched_non_spec_host_checks(pending_host_checks)
         except Exception as exc:
             local_error = exc
 
@@ -1254,26 +1391,213 @@ class MegaKernelGraphController:
         return (
             (
                 int(kv_cache.data_ptr()),
-                tuple(int(s) for s in kv_cache.shape),
-                tuple(int(s) for s in kv_cache.stride()),
+                tuple(kv_cache.shape),
+                tuple(kv_cache.stride()),
                 kv_cache.dtype,
                 kv_cache.device,
             ),
             (
                 int(idx_k_cache.data_ptr()),
-                tuple(int(s) for s in idx_k_cache.shape),
-                tuple(int(s) for s in idx_k_cache.stride()),
+                tuple(idx_k_cache.shape),
+                tuple(idx_k_cache.stride()),
                 idx_k_cache.dtype,
                 idx_k_cache.device,
             ),
             (
                 int(idx_tail_cache.data_ptr()),
-                tuple(int(s) for s in idx_tail_cache.shape),
-                tuple(int(s) for s in idx_tail_cache.stride()),
+                tuple(idx_tail_cache.shape),
+                tuple(idx_tail_cache.stride()),
                 idx_tail_cache.dtype,
                 idx_tail_cache.device,
             ),
         )
+
+    @classmethod
+    def _mla_runtime_tensor_sig(cls, mla_meta: dict[str, Any]) -> tuple[Any, ...]:
+        return (
+            cls._slot_tensor_identity(mla_meta["block_table"]),
+            cls._slot_tensor_identity(mla_meta["slot_mapping"]),
+            cls._slot_tensor_identity(mla_meta["seq_lens"]),
+            cls._slot_tensor_identity(mla_meta["positions"]),
+            cls._slot_tensor_identity(mla_meta["idx_block_table"]),
+            cls._slot_tensor_identity(mla_meta["idx_slot_mapping"]),
+            cls._slot_tensor_identity(mla_meta["idx_tail_slot_mapping"]),
+            cls._slot_tensor_identity(mla_meta["idx_tail_block_table"]),
+            mla_meta.get("tail_ring_cap"),
+        )
+
+    @staticmethod
+    def _mla_raw_meta_objs(layer: Any, attn_metadata: dict[str, Any]) -> tuple[Any, Any, Any]:
+        attn = layer.self_attn
+        mla_inner = getattr(getattr(attn, "mla_attn", None), "mla_attn", None)
+        mla_prefix = _resolve_mla_metadata_key(attn, mla_inner)
+        mla_obj = attn_metadata.get(mla_prefix) if isinstance(mla_prefix, str) else None
+        indexer = getattr(attn, "indexer", None)
+        k_mod = getattr(indexer, "k_cache", None) if indexer is not None else None
+        t_mod = getattr(indexer, "tail_cache", None) if indexer is not None else None
+        idx_prefix = getattr(k_mod, "layer_name", None) or getattr(k_mod, "prefix", None)
+        tail_prefix = getattr(t_mod, "layer_name", None) or getattr(t_mod, "prefix", None)
+        idx_obj = attn_metadata.get(idx_prefix) if isinstance(idx_prefix, str) else None
+        tail_obj = attn_metadata.get(tail_prefix) if isinstance(tail_prefix, str) else None
+        return mla_obj, idx_obj, tail_obj
+
+    def _preflight_mla_layers(
+        self,
+        plan: FullGraphPlan,
+        attn_metadata: dict[str, Any],
+        mla_positions: Any,
+        *,
+        actual_rows: int,
+        validate_static: bool = False,
+    ) -> list[tuple[Any, Any]]:
+        """Validate all MLA layers on plan, deduplicating identical group metadata in O(1)."""
+        mla_groups = getattr(plan, "layer_mla_meta_groups", None) or {}
+        layouts = getattr(plan, "mla_live_layouts", None)
+        group_reps: dict[Any, tuple[Any, Any, Any, dict[str, Any], tuple[Any, ...] | None, Any]] = {}
+        out: list[tuple[Any, Any]] = []
+        for layer, backend in plan.mla_layers:
+            if validate_static:
+                backend.validate_static_once(layer)
+            gkey = mla_groups.get(layer.layer_idx, ("mla_layer", layer.layer_idx))
+            rep = group_reps.get(gkey)
+            if rep is None:
+                mla_meta = extract_mla_step_metadata(
+                    layer, attn_metadata, mla_positions, actual_rows=actual_rows, max_rows=plan.padded_rows
+                )
+                self._validate_mla_plan_metadata(plan, layer, mla_meta)
+                mla_obj, idx_obj, tail_obj = self._mla_raw_meta_objs(layer, attn_metadata)
+                group_reps[gkey] = (
+                    mla_obj,
+                    idx_obj,
+                    tail_obj,
+                    mla_meta,
+                    None,
+                    plan.layer_bindings[layer.layer_idx],
+                )
+                out.append(
+                    (
+                        layer,
+                        SimpleNamespace(
+                            is_mla=True,
+                            mla_meta=mla_meta,
+                            actual_rows=actual_rows,
+                            rows=plan.padded_rows,
+                        ),
+                    )
+                )
+                continue
+
+            ref_mla_obj, ref_idx_obj, ref_tail_obj, ref_mla_meta, ref_sig, ref_binding = rep
+            attn = layer.self_attn
+            if getattr(attn, "pcp_size", 1) not in (None, 1) or getattr(attn, "dcp_size", 1) not in (None, 1):
+                raise UnsupportedDecode("MLA MegaKernel does not support PCP/DCP")
+            mla_obj, idx_obj, tail_obj = self._mla_raw_meta_objs(layer, attn_metadata)
+            binding = plan.layer_bindings[layer.layer_idx]
+            same_meta_objs = (
+                mla_obj is ref_mla_obj
+                and idx_obj is ref_idx_obj
+                and tail_obj is ref_tail_obj
+                and (
+                    isinstance(mla_positions, torch.Tensor)
+                    or getattr(idx_obj, "positions", None) is ref_mla_meta["positions"]
+                )
+            )
+            if same_meta_objs:
+                kv_cache, idx_k_cache, idx_tail_cache = _extract_mla_kv_caches(layer)
+                if (
+                    not isinstance(kv_cache, torch.Tensor)
+                    or not isinstance(idx_k_cache, torch.Tensor)
+                    or not isinstance(idx_tail_cache, torch.Tensor)
+                ):
+                    raise UnsupportedDecode("MLA KV/KPool cache missing during FULL graph replay")
+                exp_ptrs = plan.mla_live_ptrs.get(layer.layer_idx)
+                cur_layout = self._mla_live_cache_layout(kv_cache, idx_k_cache, idx_tail_cache)
+                if exp_ptrs is not None and (cur_layout[0][0], cur_layout[1][0], cur_layout[2][0]) != exp_ptrs:
+                    raise UnsupportedDecode("MLA KV/KPool cache pointer changed during FULL graph replay")
+                if isinstance(layouts, dict) and layer.layer_idx in layouts:
+                    if cur_layout != layouts[layer.layer_idx]:
+                        raise UnsupportedDecode("MLA KV/KPool cache layout changed during FULL graph replay")
+                elif exp_ptrs is None:
+                    # Synthetic plan without capture layout snapshot: fall back to full validation.
+                    mla_meta = extract_mla_step_metadata(
+                        layer, attn_metadata, mla_positions, actual_rows=actual_rows, max_rows=plan.padded_rows
+                    )
+                    self._validate_mla_plan_metadata(plan, layer, mla_meta)
+                    out.append(
+                        (
+                            layer,
+                            SimpleNamespace(
+                                is_mla=True,
+                                mla_meta=mla_meta,
+                                actual_rows=actual_rows,
+                                rows=plan.padded_rows,
+                            ),
+                        )
+                    )
+                    continue
+                tail_cap = ref_mla_meta.get("tail_ring_cap")
+                if tail_cap is not None:
+                    live_tail_slots = int(idx_tail_cache.shape[1])
+                    bound_cap = int(getattr(binding, "tail_ring_cap", live_tail_slots))
+                    if tail_cap > live_tail_slots or tail_cap > bound_cap:
+                        raise UnsupportedDecode(
+                            f"MLA tail_ring_cap={tail_cap} exceeds live/bound tail cache ring slots "
+                            f"({live_tail_slots}/{bound_cap})"
+                        )
+                if getattr(binding, "shared_meta_bufs", None) is None or getattr(
+                    binding, "shared_meta_bufs", None
+                ) is not getattr(ref_binding, "shared_meta_bufs", None):
+                    self._validate_mla_plan_metadata(
+                        plan,
+                        layer,
+                        {
+                            **ref_mla_meta,
+                            "kv_cache": kv_cache,
+                            "idx_k_cache": idx_k_cache,
+                            "idx_tail_cache": idx_tail_cache,
+                        },
+                    )
+                out.append(
+                    (
+                        layer,
+                        SimpleNamespace(
+                            is_mla=True,
+                            mla_meta=ref_mla_meta,
+                            actual_rows=actual_rows,
+                            rows=plan.padded_rows,
+                        ),
+                    )
+                )
+                continue
+
+            # Metadata objects differ from group rep: run full extraction & check exact tensor identity.
+            mla_meta = extract_mla_step_metadata(
+                layer, attn_metadata, mla_positions, actual_rows=actual_rows, max_rows=plan.padded_rows
+            )
+            self._validate_mla_plan_metadata(plan, layer, mla_meta)
+            if getattr(binding, "shared_meta_bufs", None) is not None and (
+                getattr(binding, "shared_meta_bufs", None) is getattr(ref_binding, "shared_meta_bufs", None)
+            ):
+                if ref_sig is None:
+                    ref_sig = self._mla_runtime_tensor_sig(ref_mla_meta)
+                    group_reps[gkey] = (ref_mla_obj, ref_idx_obj, ref_tail_obj, ref_mla_meta, ref_sig, ref_binding)
+                if self._mla_runtime_tensor_sig(mla_meta) != ref_sig:
+                    raise UnsupportedDecode(
+                        "MLA layers sharing a KV metadata group have differing runtime metadata "
+                        "during FULL graph replay"
+                    )
+            out.append(
+                (
+                    layer,
+                    SimpleNamespace(
+                        is_mla=True,
+                        mla_meta=mla_meta,
+                        actual_rows=actual_rows,
+                        rows=plan.padded_rows,
+                    ),
+                )
+            )
+        return out
 
     def _validate_mla_plan_metadata(self, plan: FullGraphPlan, layer: Any, mla_meta: dict[str, Any]) -> None:
         expected_ptrs = plan.mla_live_ptrs.get(layer.layer_idx)
@@ -1401,11 +1725,13 @@ class MegaKernelGraphController:
         if hosts is None:
             return self._sticky_async_status_error
         is_device = self.pool.device.type != "cpu"
-        for slot in range(self._async_status_ring_size):
+        ring_len = self._async_status_ring_size
+        target_cursor = self._async_status_cursor
+        for slot in range(ring_len):
             if not self._async_status_pending[slot]:
                 continue
             ev = self._async_status_events[slot]
-            must_wait = drain_all or (reserve_next and slot == self._async_status_cursor)
+            must_wait = drain_all or (reserve_next and slot == target_cursor)
             done = False
             if must_wait:
                 if ev is not None and callable(getattr(ev, "synchronize", None)):
@@ -1480,7 +1806,7 @@ class MegaKernelGraphController:
 
     def _has_unified_async_status_slabs(self, plan: FullGraphPlan) -> bool:
         """Return True iff every bound KDA and MLA layer family on plan has a contiguous status slab."""
-        has_kda = any(getattr(lyr, "layer_kind", None) != "mla" for lyr, _ in self.layer_entries)
+        has_kda = self._has_kda_layers
         has_mla = bool(getattr(plan, "mla_layers", ()))
         kda_slab = getattr(plan, "status_slab_view", None)
         mla_slab = getattr(plan, "mla_status_slab_view", None)
@@ -1492,7 +1818,7 @@ class MegaKernelGraphController:
 
     def _enqueue_async_status_check(self, plan: FullGraphPlan) -> None:
         """Submit non-blocking async slab status reduction (KDA + MLA) and pinned D2H copy on the active stream."""
-        has_kda = any(getattr(lyr, "layer_kind", None) != "mla" for lyr, _ in self.layer_entries)
+        has_kda = self._has_kda_layers
         has_mla = bool(getattr(plan, "mla_layers", ()))
         kda_slab = getattr(plan, "status_slab_view", None)
         mla_slab = getattr(plan, "mla_status_slab_view", None)
@@ -1507,6 +1833,7 @@ class MegaKernelGraphController:
             return
         try:
             hosts = self._ensure_async_status_hosts()
+            ring_len = self._async_status_ring_size
             slot = self._async_status_cursor
             if self._async_status_pending[slot]:
                 self._poll_async_status_ring(reserve_next=True)
@@ -1520,16 +1847,25 @@ class MegaKernelGraphController:
                 ev_cls = getattr(npu_mod, "Event", None)
                 if not callable(ev_cls):
                     raise RuntimeError("NPU Event class is unavailable for async status tracking")
-                candidate = ev_cls(enable_timing=False)
-                if not all(callable(getattr(candidate, m, None)) for m in ("record", "query", "synchronize")):
-                    raise RuntimeError("NPU Event lacks required record/query/synchronize methods")
+                if self._async_status_event_cls is not ev_cls or self._async_status_event_pool is None:
+                    self._async_status_event_pool = [None] * self._async_status_ring_size
+                    self._async_status_event_cls = ev_cls
+                cached_ev = self._async_status_event_pool[slot] if slot < len(self._async_status_event_pool) else None
+                if cached_ev is not None:
+                    candidate = cached_ev
+                else:
+                    candidate = ev_cls(enable_timing=False)
+                    if not all(callable(getattr(candidate, m, None)) for m in ("record", "query", "synchronize")):
+                        raise RuntimeError("NPU Event lacks required record/query/synchronize methods")
+                    if slot < len(self._async_status_event_pool):
+                        self._async_status_event_pool[slot] = candidate
             if kda_slab is not None and mla_slab is not None:
-                bad_bool = torch.any(kda_slab != 0) | torch.any(mla_slab != 0)
+                bad_bool = torch.any(kda_slab) | torch.any(mla_slab)
             elif kda_slab is not None:
-                bad_bool = torch.any(kda_slab != 0)
+                bad_bool = torch.any(kda_slab)
             else:
                 assert mla_slab is not None
-                bad_bool = torch.any(mla_slab != 0)
+                bad_bool = torch.any(mla_slab)
             bad_dev = bad_bool.to(dtype=torch.int32).reshape(1)
             # CR-03: Reserve slot and producer-stream ownership BEFORE submitting the
             # non-blocking copy so a post-submission exception still forces sync before unpin.
@@ -1538,7 +1874,7 @@ class MegaKernelGraphController:
             self._async_status_events[slot] = None
             self._async_status_streams[slot] = cur_stream
             self._async_status_pending[slot] = True
-            self._async_status_cursor = (slot + 1) % self._async_status_ring_size
+            self._async_status_cursor = (slot + 1) % ring_len
             self._last_status_stream = cur_stream
             hosts[slot].copy_(bad_dev, non_blocking=True)
             if candidate is not None:
@@ -1580,24 +1916,6 @@ class MegaKernelGraphController:
             if getattr(layer, "layer_kind", None) == "mla":
                 if tokens_per_req > 1:
                     raise UnsupportedDecode("MLA FULL graph does not support speculative verification (T > 1)")
-                from vllm_ascend.models.glm5next.mega_kernel_adapter import extract_mla_step_metadata
-
-                backend.validate_static_once(layer)
-                mla_meta = extract_mla_step_metadata(
-                    layer, attn_metadata, mla_positions, actual_rows=actual_rows, max_rows=plan.padded_rows
-                )
-                self._validate_mla_plan_metadata(plan, layer, mla_meta)
-                per_layer_decoded.append(
-                    (
-                        layer,
-                        SimpleNamespace(
-                            is_mla=True,
-                            mla_meta=mla_meta,
-                            actual_rows=actual_rows,
-                            rows=plan.padded_rows,
-                        ),
-                    )
-                )
                 continue
             decoded = prepare_decode_inputs(
                 layer,
@@ -1662,6 +1980,14 @@ class MegaKernelGraphController:
                                 "during FULL graph replay"
                             )
             per_layer_decoded.append((layer, decoded))
+        if plan.mla_layers:
+            if tokens_per_req > 1:
+                raise UnsupportedDecode("MLA FULL graph does not support speculative verification (T > 1)")
+            per_layer_decoded.extend(
+                self._preflight_mla_layers(
+                    plan, attn_metadata, mla_positions, actual_rows=actual_rows, validate_static=True
+                )
+            )
         if pending_host_checks:
             validate_batched_non_spec_host_checks(pending_host_checks)
         if not per_layer_decoded:
@@ -1810,27 +2136,14 @@ class MegaKernelGraphController:
                     )
                 )
         if plan.mla_layers:
-            from vllm_ascend.models.glm5next.mega_kernel_adapter import extract_mla_step_metadata
-
             mla_positions = getattr(input_batch, "positions", None)
             if mla_positions is None:
                 mla_positions = getattr(getattr(self.runner, "input_buffers", None), "positions", None)
-            for layer, _ in plan.mla_layers:
-                mla_meta = extract_mla_step_metadata(
-                    layer, attn_metadata, mla_positions, actual_rows=actual_rows, max_rows=plan.padded_rows
+            per_layer_decoded.extend(
+                self._preflight_mla_layers(
+                    plan, attn_metadata, mla_positions, actual_rows=actual_rows, validate_static=False
                 )
-                self._validate_mla_plan_metadata(plan, layer, mla_meta)
-                per_layer_decoded.append(
-                    (
-                        layer,
-                        SimpleNamespace(
-                            is_mla=True,
-                            mla_meta=mla_meta,
-                            actual_rows=actual_rows,
-                            rows=plan.padded_rows,
-                        ),
-                    )
-                )
+            )
         if not per_layer_decoded:
             raise UnsupportedDecode("no target layers available for fast DP FULL graph replay")
         return per_layer_decoded[0][1], per_layer_decoded
@@ -2104,13 +2417,20 @@ class MegaKernelGraphController:
         if actual_rows == 0:
             plan.set_inactive_capture_rows()
             return
-        # Stage all MLA layers' pinned metadata buffers (padding-safe: row_valid=0, slot=-1 for padding rows).
+        # Stage MLA layers' pinned metadata buffers (deduplicated per shared KV-cache metadata group).
+        staged_mla_shared: set[int] = set()
         for layer, decoded in decoded_entries:
             if not getattr(decoded, "is_mla", False):
                 continue
+            binding = plan.layer_bindings[layer.layer_idx]
+            shared_meta = getattr(binding, "shared_meta_bufs", None)
+            if shared_meta is not None:
+                sid = id(shared_meta)
+                if sid in staged_mla_shared:
+                    continue
+                staged_mla_shared.add(sid)
             mla_meta = decoded.mla_meta
             backend = self._layer_backends[layer.layer_idx]
-            binding = plan.layer_bindings[layer.layer_idx]
             backend.session.stage_step_metadata(
                 binding,
                 active_rows=actual_rows,
@@ -2160,14 +2480,20 @@ class MegaKernelGraphController:
                     if conv_cap is not None and rec_cap is not None:
                         if same_src and conv_cap == rec_cap:
                             in_range = (conv_src >= 0) & (conv_src < conv_cap)
-                            safe_src = torch.where(in_range, conv_src, conv_src.new_full((), -1))
+                            safe_src = torch.where(
+                                in_range, conv_src, self._neg_one_scalar(conv_src.device, conv_src.dtype)
+                            )
                             slot_bufs.state_indices_i32[:actual_rows].copy_(safe_src.unsqueeze(1))
                         else:
                             safe_c = torch.where(
-                                (conv_src >= 0) & (conv_src < conv_cap), conv_src, conv_src.new_full((), -1)
+                                (conv_src >= 0) & (conv_src < conv_cap),
+                                conv_src,
+                                self._neg_one_scalar(conv_src.device, conv_src.dtype),
                             )
                             safe_r = torch.where(
-                                (rec_src >= 0) & (rec_src < rec_cap), rec_src, rec_src.new_full((), -1)
+                                (rec_src >= 0) & (rec_src < rec_cap),
+                                rec_src,
+                                self._neg_one_scalar(rec_src.device, rec_src.dtype),
                             )
                             slot_bufs.state_indices_i32[:actual_rows, 0].copy_(safe_c)
                             slot_bufs.state_indices_i32[:actual_rows, 1].copy_(safe_r)
@@ -2246,20 +2572,20 @@ class MegaKernelGraphController:
                 try:
                     if kda_entries:
                         if plan.tokens_per_req == 1 and plan.status_slab_view is not None:
-                            bad_kda = bool(torch.any(plan.status_slab_view != 0).item())
+                            bad_kda = bool(torch.any(plan.status_slab_view).item())
                         else:
                             kda_checks = [
-                                torch.any(status_tensor != 0)
+                                torch.any(status_tensor)
                                 for layer in kda_entries
                                 for status_tensor in plan.layer_bindings[layer.layer_idx].status_buffers.values()
                             ]
                             bad_kda = bool(torch.any(torch.stack(kda_checks)).item()) if kda_checks else False
                     if plan.mla_layers:
                         if plan.tokens_per_req == 1 and plan.mla_status_slab_view is not None:
-                            bad_mla = bool(torch.any(plan.mla_status_slab_view != 0).item())
+                            bad_mla = bool(torch.any(plan.mla_status_slab_view).item())
                         else:
                             mla_checks = [
-                                torch.any(plan.layer_bindings[layer.layer_idx].outputs[6] != 0)
+                                torch.any(plan.layer_bindings[layer.layer_idx].outputs[6])
                                 for layer, _ in plan.mla_layers
                             ]
                             bad_mla = bool(torch.any(torch.stack(mla_checks)).item()) if mla_checks else False

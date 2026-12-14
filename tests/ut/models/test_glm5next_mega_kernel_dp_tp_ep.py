@@ -2254,7 +2254,7 @@ def test_cr01_to_cr13_hardening_regressions():
     ):
         ctrl_c3._enqueue_async_status_check(plan_c2)
     assert isinstance(ctrl_c3._sticky_async_status_error, _COLLECTIVES.MegaKernelCollectiveError)
-    assert ctrl_c3._async_status_pending == [False, False]
+    assert ctrl_c3._async_status_pending == [False] * ctrl_c3._async_status_ring_size
 
     # record() fail retains slot+stream; non-blocking poll keeps pending; drain syncs producer stream!
     ctrl_c3._sticky_async_status_error = None
@@ -2805,9 +2805,12 @@ def test_closure_round2_regressions():
     try:
         ctrl_c4._plans["d_c4"] = plan_c4
         ctrl_c4._last_status_stream = object()
-        ctrl_c4._async_status_hosts = [torch.zeros(1, dtype=torch.int32), torch.zeros(1, dtype=torch.int32)]
-        ctrl_c4._async_status_pending = [False, True]
-        ctrl_c4._async_status_events = [None, types.SimpleNamespace(query=lambda: False, synchronize=lambda: None)]
+        ring_c4 = ctrl_c4._async_status_ring_size
+        ctrl_c4._async_status_hosts = [torch.zeros(1, dtype=torch.int32) for _ in range(ring_c4)]
+        ctrl_c4._async_status_pending = [False] * ring_c4
+        ctrl_c4._async_status_pending[1] = True
+        ctrl_c4._async_status_events = [None] * ring_c4
+        ctrl_c4._async_status_events[1] = types.SimpleNamespace(query=lambda: False, synchronize=lambda: None)
         frame_c4 = types.SimpleNamespace(
             local_dummy=False,
             dp_local_pure=True,
@@ -2825,7 +2828,7 @@ def test_closure_round2_regressions():
             out_4 = runner_c4.cudagraph_manager.run_fullgraph("d_c4")
             assert out_4.shape == (4, 16) and wait_calls == [1] and runner_c4.cudagraph_manager.runs == 1
     finally:
-        ctrl_c4._async_status_pending = [False, False]
+        ctrl_c4._async_status_pending = [False] * ctrl_c4._async_status_ring_size
         ctrl_c4.close()
 
     # 2. CR-03 + CR-05: Failed event+stream+device sync (and unavailable sync APIs) must NOT read host,
@@ -2890,10 +2893,11 @@ def test_closure_round2_regressions():
     ctrl_c3.install()
     try:
         ctrl_c3._captured_mk_descs.add("d_c3")
-        ctrl_c3._async_status_hosts = [_TrackedHost(), _TrackedHost()]
-        ctrl_c3._async_status_pending = [True, False]
-        ctrl_c3._async_status_events = [_FailEvent(), None]
-        ctrl_c3._async_status_streams = [_FailStream(), None]
+        ring_c3 = ctrl_c3._async_status_ring_size
+        ctrl_c3._async_status_hosts = [_TrackedHost() for _ in range(ring_c3)]
+        ctrl_c3._async_status_pending = [True] + [False] * (ring_c3 - 1)
+        ctrl_c3._async_status_events = [_FailEvent()] + [None] * (ring_c3 - 1)
+        ctrl_c3._async_status_streams = [_FailStream()] + [None] * (ring_c3 - 1)
 
         def _fail_dev_sync(d):
             events_log.append("device_sync_failed")
@@ -2914,8 +2918,8 @@ def test_closure_round2_regressions():
         # Unavailable fallback APIs (no stream, no torch.npu.synchronize) also keep pending and skip host read!
         events_log.clear()
         ctrl_c3._sticky_async_status_error = None
-        ctrl_c3._async_status_events = [None, None]
-        ctrl_c3._async_status_streams = [None, None]
+        ctrl_c3._async_status_events = [None] * ring_c3
+        ctrl_c3._async_status_streams = [None] * ring_c3
         with patch.object(torch, "npu", types.SimpleNamespace(), create=True):
             err_unavail = ctrl_c3.drain_async_status_checks()
         assert isinstance(err_unavail, _COLLECTIVES.MegaKernelCollectiveError)
@@ -3325,7 +3329,7 @@ def test_closure_round3_regressions():
         verified_once=True,
     )
     s_prod = _ProdStream(fail_sync=True)
-    ctrl_r3._async_status_hosts = [_PostSubmitFailHost(), _PostSubmitFailHost()]
+    ctrl_r3._async_status_hosts = [_PostSubmitFailHost() for _ in range(ctrl_r3._async_status_ring_size)]
     with (
         patch.object(_GRAPH, "_current_stream", return_value=s_prod),
         patch.object(torch, "npu", types.SimpleNamespace(Event=lambda enable_timing=False: _NoopEvent()), create=True),
@@ -3433,10 +3437,14 @@ def test_closure_round3_regressions():
         dp_async_status_check=True,
     )
     ctrl_c4m._plans["d_m"] = plan_r3
-    ctrl_c4m._async_status_hosts = [torch.zeros(1, dtype=torch.int32), torch.zeros(1, dtype=torch.int32)]
-    ctrl_c4m._async_status_pending = [False, True]
-    ctrl_c4m._async_status_events = [None, types.SimpleNamespace(query=lambda: False)]  # no synchronize
-    ctrl_c4m._async_status_streams = [None, object()]  # no synchronize
+    ring_c4m = ctrl_c4m._async_status_ring_size
+    ctrl_c4m._async_status_hosts = [torch.zeros(1, dtype=torch.int32) for _ in range(ring_c4m)]
+    ctrl_c4m._async_status_pending = [False] * ring_c4m
+    ctrl_c4m._async_status_pending[1] = True
+    ctrl_c4m._async_status_events = [None] * ring_c4m
+    ctrl_c4m._async_status_events[1] = types.SimpleNamespace(query=lambda: False)  # no synchronize
+    ctrl_c4m._async_status_streams = [None] * ring_c4m
+    ctrl_c4m._async_status_streams[1] = object()  # no synchronize
     ctrl_c4m._last_status_stream = ctrl_c4m._async_status_streams[1]
     frame_m = types.SimpleNamespace(
         local_dummy=False,
@@ -5545,3 +5553,949 @@ def test_p0_2b_dummy_dp_full_graph_replay_with_uses_inputs_embeds():
     finally:
         ctrl.close()
         gate.uninstall()
+
+
+def test_m7_h2_compact_bor_gloo_and_overflow_fallback():
+    """Verify M7 H2: compact BOR int64 consensus (1+2*dp_size words), CR-16 order, M7-02/04, & overflow fallback."""
+    assert _COLLECTIVES.dp_unified_compact_scratch_numel(2, 1) == 1
+    assert _COLLECTIVES.dp_unified_compact_scratch_numel(2, 4) == 5
+    assert _COLLECTIVES.dp_unified_compact_scratch_numel(2, 8) == 5
+    assert _COLLECTIVES.dp_unified_compact_scratch_numel(4, 4) == 9
+
+    dev = torch.device("cpu")
+    fp_dp0 = (11, 22, 33, 44, 55, 66, 77, 88)
+    fp_dp0_tail_diff = (11, 22, 33, 44, 55, 66, 77, 89)
+    fp_dp1 = (101, 202, 303, 404, 505, 606, 707, 808)
+
+    def _sim_compact_dp2_tp2(rank_specs: list[dict[str, Any]], *, max_rows=64, max_total=256):
+        packed = []
+        for idx, spec in enumerate(rank_specs):
+            w, _ = _COLLECTIVES._pack_dp_unified_compact_bor(
+                max_rows_per_source=max_rows,
+                max_total_rows=max_total,
+                world=4,
+                dp_size=2,
+                tp_size=2,
+                dp_rank=idx // 2,
+                local_error=spec.get("local_error"),
+                is_dummy=spec["is_dummy"],
+                accepted=spec["accepted"],
+                execution_mode=spec["execution_mode"],
+                rows=spec["rows"],
+                tokens_per_req=spec["tokens_per_req"],
+                padded_tokens=spec["padded_tokens"],
+                need_sync_status=spec.get("need_sync_status", False),
+                has_full_plan=spec.get("has_full_plan", True),
+                tp_fingerprint_words=spec.get("tp_fingerprint_words"),
+                actual_rows=spec.get("actual_rows"),
+            )
+            assert len(w) == 5
+            assert all(0 <= val < (1 << 63) for val in w), f"compact BOR word must stay non-negative 63-bit: {w}"
+            packed.append(w)
+        bor_res = [0] * 5
+        for w in packed:
+            for j in range(5):
+                bor_res[j] |= w[j]
+
+        seen_ops: list[Any] = []
+        legacy_calls = [0]
+
+        def _fake_ar(tensor, op=None, group=None):
+            seen_ops.append((op, tensor.dtype, int(tensor.numel())))
+            if op == _COLLECTIVES.dist.ReduceOp.BOR:
+                tensor.copy_(torch.tensor(bor_res, dtype=torch.int64))
+            else:
+                legacy_calls[0] += 1
+                leg_p = []
+                for idx, spec in enumerate(rank_specs):
+                    p, _ = _COLLECTIVES._pack_dp_unified_payload(
+                        max_rows_per_source=max_rows,
+                        max_total_rows=max_total,
+                        world=4,
+                        dp_size=2,
+                        tp_size=2,
+                        dp_rank=idx // 2,
+                        local_error=spec.get("local_error"),
+                        is_dummy=spec["is_dummy"],
+                        accepted=spec["accepted"],
+                        execution_mode=spec["execution_mode"],
+                        rows=spec["rows"],
+                        tokens_per_req=spec["tokens_per_req"],
+                        padded_tokens=spec["padded_tokens"],
+                        need_sync_status=spec.get("need_sync_status", False),
+                        has_full_plan=spec.get("has_full_plan", True),
+                        tp_fingerprint_words=spec.get("tp_fingerprint_words"),
+                    )
+                    leg_p.append(p)
+                max_res = [max(vals) for vals in zip(*leg_p)]
+                tensor.copy_(torch.tensor(max_res, dtype=torch.int32))
+
+        scratch = torch.zeros(5, dtype=torch.int64, device=dev)
+        with patch.object(_COLLECTIVES.dist, "all_reduce", side_effect=_fake_ar):
+            dec = _COLLECTIVES.agree_dp_step_unified(
+                is_dummy=rank_specs[0]["is_dummy"],
+                accepted=rank_specs[0]["accepted"],
+                execution_mode=rank_specs[0]["execution_mode"],
+                rows=rank_specs[0]["rows"],
+                tokens_per_req=rank_specs[0]["tokens_per_req"],
+                padded_tokens=rank_specs[0]["padded_tokens"],
+                max_rows_per_source=max_rows,
+                max_total_rows=max_total,
+                world=4,
+                dp_size=2,
+                tp_size=2,
+                dp_rank=0,
+                device=dev,
+                ep_group="ep",
+                need_sync_status=rank_specs[0].get("need_sync_status", False),
+                has_full_plan=rank_specs[0].get("has_full_plan", True),
+                tp_fingerprint_words=rank_specs[0].get("tp_fingerprint_words"),
+                scratch=scratch,
+                local_error=rank_specs[0].get("local_error"),
+                compact_bor=True,
+                actual_rows=rank_specs[0].get("actual_rows"),
+            )
+        return dec, seen_ops, legacy_calls[0]
+
+    base_dp0 = dict(
+        is_dummy=False,
+        accepted=True,
+        execution_mode="full_graph",
+        rows=32,
+        tokens_per_req=1,
+        padded_tokens=32,
+        tp_fingerprint_words=fp_dp0,
+        actual_rows=2,
+    )
+    base_dp1 = dict(
+        is_dummy=False,
+        accepted=True,
+        execution_mode="full_graph",
+        rows=32,
+        tokens_per_req=1,
+        padded_tokens=32,
+        tp_fingerprint_words=fp_dp1,
+        actual_rows=2,
+    )
+    dummy_dp1 = dict(
+        is_dummy=True,
+        accepted=True,
+        execution_mode="full_graph",
+        rows=32,
+        tokens_per_req=1,
+        padded_tokens=32,
+        tp_fingerprint_words=_COLLECTIVES.DUMMY_DP_TP_FINGERPRINT_WORDS,
+        actual_rows=0,
+    )
+
+    # 1. Active+Active & Active+Dummy FULL T=1 accept in 1 BOR call of 5 int64 words (1 + 2*dp_size)
+    assert _COLLECTIVES.dp_unified_compact_scratch_numel(2, 2) == 5
+    assert _COLLECTIVES.dp_unified_compact_scratch_numel(2, 1) == 1
+    assert _COLLECTIVES.step_contract_compact_scratch_numel() == 3
+    dec_aa, ops_aa, leg_aa = _sim_compact_dp2_tp2([base_dp0, base_dp0, base_dp1, base_dp1])
+    assert dec_aa == _COLLECTIVES.DpUnifiedStepDecision(True, 32, False, True, False, True)
+    assert ops_aa == [(_COLLECTIVES.dist.ReduceOp.BOR, torch.int64, 5)] and leg_aa == 0
+
+    dec_ad, ops_ad, leg_ad = _sim_compact_dp2_tp2([base_dp0, base_dp0, dummy_dp1, dummy_dp1])
+    assert dec_ad == _COLLECTIVES.DpUnifiedStepDecision(True, 32, True, True, False, True)
+    assert ops_ad == [(_COLLECTIVES.dist.ReduceOp.BOR, torch.int64, 5)] and leg_ad == 0
+
+    # 2. Single-bit diff in last TP fingerprint word (word 7) -> rejected cleanly
+    dec_fp, _, _ = _sim_compact_dp2_tp2(
+        [base_dp0, {**base_dp0, "tp_fingerprint_words": fp_dp0_tail_diff}, base_dp1, base_dp1]
+    )
+    assert dec_fp.accepted is False
+
+    # 2b. Regression: 30b/31b truncation collision pair (actual_rows=3 vs 4, padded_rows=4)
+    #     via real _classify_step MUST reject BOTH with actual_rows AND with actual_rows=None (51-bit hash),
+    #     AND forged identical tp_fingerprint_words with differing actual_rows MUST reject deterministically!
+    def _classify_pair(req_ids: list[str], padded: int = 4):
+        n = len(req_ids)
+        runner_m2 = types.SimpleNamespace(
+            vllm_config=types.SimpleNamespace(
+                model_config=types.SimpleNamespace(enforce_eager=False),
+                compilation_config=types.SimpleNamespace(cudagraph_mode=types.SimpleNamespace(name="FULL_DECODE_ONLY")),
+                speculative_config=None,
+            )
+        )
+        so = types.SimpleNamespace(
+            total_num_scheduled_tokens=n,
+            num_scheduled_tokens={rid: 1 for rid in req_ids},
+            scheduled_spec_decode_tokens={},
+        )
+        rs = types.SimpleNamespace(
+            req_ids=req_ids,
+            num_scheduled_tokens=np.ones(n, dtype=np.int32),
+            is_prefilling_np=np.zeros(n, dtype=np.bool_),
+            prefill_runs_as_decode_np=np.zeros(n, dtype=np.bool_),
+            prefill_len_np=np.full(n, 8, dtype=np.int32),
+            num_computed_prefill_tokens_np=np.full(n, 8, dtype=np.int32),
+        )
+        desc_m2 = types.SimpleNamespace(
+            cg_mode=types.SimpleNamespace(name="FULL"),
+            num_reqs=padded,
+            num_tokens=padded,
+            uniform_token_count=1,
+        )
+        batch_m2 = types.SimpleNamespace(
+            is_dummy=False,
+            req_ids=req_ids,
+            num_reqs=n,
+            num_tokens=n,
+            num_draft_tokens=0,
+            num_tokens_after_padding=padded,
+            num_reqs_after_padding=padded,
+            num_computed_tokens_np=np.full(n, 16, dtype=np.int32),
+        )
+        return _SCHED._classify_step(
+            runner_m2, so, rs, desc_m2, batch_m2, compute_digest=True, compute_tp_fingerprint=True
+        )
+
+    c_pair_a = _classify_pair(["r10204", "r10205", "r10206"], padded=4)
+    c_pair_b = _classify_pair(["r184103", "r184104", "r184105", "r184106"], padded=4)
+    assert c_pair_a.physical_rows == c_pair_b.physical_rows == 4
+    assert c_pair_a.actual_rows == 3 and c_pair_b.actual_rows == 4
+    # Reject via 51-bit hash + unhashed actual_rows
+    dec_col_ar, _, _ = _sim_compact_dp2_tp2(
+        [
+            {
+                **base_dp0,
+                "rows": 4,
+                "padded_tokens": 4,
+                "tp_fingerprint_words": c_pair_a.tp_fingerprint_words,
+                "actual_rows": 3,
+            },
+            {
+                **base_dp0,
+                "rows": 4,
+                "padded_tokens": 4,
+                "tp_fingerprint_words": c_pair_b.tp_fingerprint_words,
+                "actual_rows": 4,
+            },
+            {**base_dp1, "rows": 4, "padded_tokens": 4},
+            {**base_dp1, "rows": 4, "padded_tokens": 4},
+        ]
+    )
+    assert dec_col_ar.accepted is False
+    # Reject even when actual_rows=None via 51-bit hash
+    dec_col_noar, _, _ = _sim_compact_dp2_tp2(
+        [
+            {
+                **base_dp0,
+                "rows": 4,
+                "padded_tokens": 4,
+                "tp_fingerprint_words": c_pair_a.tp_fingerprint_words,
+                "actual_rows": None,
+            },
+            {
+                **base_dp0,
+                "rows": 4,
+                "padded_tokens": 4,
+                "tp_fingerprint_words": c_pair_b.tp_fingerprint_words,
+                "actual_rows": None,
+            },
+            {**base_dp1, "rows": 4, "padded_tokens": 4, "actual_rows": None},
+            {**base_dp1, "rows": 4, "padded_tokens": 4, "actual_rows": None},
+        ]
+    )
+    assert dec_col_noar.accepted is False
+    # Deterministic rejection on forged identical tp_fingerprint_words when actual_rows differs!
+    dec_forged_ar, _, _ = _sim_compact_dp2_tp2(
+        [
+            {
+                **base_dp0,
+                "rows": 4,
+                "padded_tokens": 4,
+                "tp_fingerprint_words": c_pair_a.tp_fingerprint_words,
+                "actual_rows": 3,
+            },
+            {
+                **base_dp0,
+                "rows": 4,
+                "padded_tokens": 4,
+                "tp_fingerprint_words": c_pair_a.tp_fingerprint_words,
+                "actual_rows": 4,
+            },
+            {**base_dp1, "rows": 4, "padded_tokens": 4, "actual_rows": 2},
+            {**base_dp1, "rows": 4, "padded_tokens": 4, "actual_rows": 2},
+        ]
+    )
+    assert dec_forged_ar.accepted is False
+    # 62-bit decode step contract rejects the 30b/31b collision pair digests too!
+    d62_a = _COLLECTIVES._fold_sha256_hex_62b(c_pair_a.logical_step_id)
+    d62_b = _COLLECTIVES._fold_sha256_hex_62b(c_pair_b.logical_step_id)
+    assert d62_a != d62_b
+
+    # 3. Geometry mismatch -> rejected cleanly
+    dec_gm, _, _ = _sim_compact_dp2_tp2([base_dp0, base_dp0, {**base_dp1, "rows": 16, "padded_tokens": 16}, base_dp1])
+    assert dec_gm.accepted is False
+
+    # 4. CR-16: dummy role mismatch within DP0 aborts EVEN when accepted=False!
+    with pytest.raises(_COLLECTIVES.MegaKernelCollectiveError, match="disagreed on dummy_run role"):
+        _sim_compact_dp2_tp2([{**base_dp0, "accepted": False}, {**dummy_dp1, "accepted": False}, base_dp1, base_dp1])
+
+    # 5. Zero-asymmetry overflow: rows=1024 (> 1023) triggers lockstep fallback to legacy int32 MAX!
+    ovf_dp0 = {**base_dp0, "rows": 1024, "padded_tokens": 1024, "actual_rows": 1024}
+    ovf_dp1 = {**base_dp1, "rows": 1024, "padded_tokens": 1024, "actual_rows": 1024}
+    dec_ovf, ops_ovf, leg_ovf = _sim_compact_dp2_tp2(
+        [ovf_dp0, ovf_dp0, ovf_dp1, ovf_dp1], max_rows=2048, max_total=8192
+    )
+    assert dec_ovf.accepted is True and dec_ovf.rows == 1024 and leg_ovf == 1
+    assert ops_ovf[0] == (_COLLECTIVES.dist.ReduceOp.BOR, torch.int64, 5)
+    assert ops_ovf[1] == (_COLLECTIVES.dist.ReduceOp.MAX, torch.int32, 45)
+
+    # 6. M7-04 regression: protocol selection NEVER depends on scratch dtype/inference_mode!
+    #    (a) compact_bor=False + int64 scratch -> MUST still execute legacy int32 MAX!
+    #    (b) compact_bor=True + int32/None/inference_mode scratch -> MUST still execute BOR int64!
+    proto_ops: list[Any] = []
+
+    def _rec_proto(t, op=None, group=None):
+        proto_ops.append((op, t.dtype, int(t.numel())))
+
+    i64_dp_scratch = torch.zeros(5, dtype=torch.int64, device=dev)
+    i32_dp_scratch = torch.zeros(45, dtype=torch.int32, device=dev)
+    with patch.object(_COLLECTIVES.dist, "all_reduce", side_effect=_rec_proto):
+        _COLLECTIVES.agree_dp_step_unified(
+            is_dummy=False,
+            accepted=True,
+            execution_mode="full_graph",
+            rows=4,
+            tokens_per_req=1,
+            padded_tokens=4,
+            max_rows_per_source=16,
+            max_total_rows=64,
+            world=4,
+            dp_size=2,
+            tp_size=2,
+            dp_rank=0,
+            device=dev,
+            ep_group="ep",
+            tp_fingerprint_words=fp_dp0,
+            scratch=i64_dp_scratch,
+            compact_bor=False,
+        )
+        _COLLECTIVES.agree_dp_step_unified(
+            is_dummy=False,
+            accepted=True,
+            execution_mode="full_graph",
+            rows=4,
+            tokens_per_req=1,
+            padded_tokens=4,
+            max_rows_per_source=16,
+            max_total_rows=64,
+            world=4,
+            dp_size=2,
+            tp_size=2,
+            dp_rank=0,
+            device=dev,
+            ep_group="ep",
+            tp_fingerprint_words=fp_dp0,
+            scratch=i32_dp_scratch,
+            compact_bor=True,
+        )
+        with torch.inference_mode(True):
+            _COLLECTIVES.agree_dp_step_unified(
+                is_dummy=False,
+                accepted=True,
+                execution_mode="full_graph",
+                rows=4,
+                tokens_per_req=1,
+                padded_tokens=4,
+                max_rows_per_source=16,
+                max_total_rows=64,
+                world=4,
+                dp_size=2,
+                tp_size=2,
+                dp_rank=0,
+                device=dev,
+                ep_group="ep",
+                tp_fingerprint_words=fp_dp0,
+                scratch=i64_dp_scratch,
+                compact_bor=True,
+            )
+    assert proto_ops == [
+        (_COLLECTIVES.dist.ReduceOp.MAX, torch.int32, 45),
+        (_COLLECTIVES.dist.ReduceOp.BOR, torch.int64, 5),
+        (_COLLECTIVES.dist.ReduceOp.BOR, torch.int64, 5),
+    ]
+
+    # 7. Compact 3x int64 BOR agree_decode_step_contract (62-bit digest, mixed scratch / inference_mode safe)
+    c_scratch = torch.zeros(3, dtype=torch.int64, device=dev)
+    c_ops: list[Any] = []
+
+    def _ar_contract_ok(t, op=None, group=None):
+        c_ops.append((op, t.dtype, int(t.numel())))
+        if op == _COLLECTIVES.dist.ReduceOp.BOR:
+            assert all(0 <= int(x) < (1 << 63) for x in t.tolist())
+
+    with patch.object(_COLLECTIVES.dist, "all_reduce", side_effect=_ar_contract_ok):
+        ok_c, rows_c = _COLLECTIVES.agree_decode_step_contract(
+            True, 48, "f" * 64, 64, 512, 8, dev, "g", scratch=c_scratch, compact_bor=True
+        )
+        # compact_bor=False with int64[3] scratch MUST keep legacy int32[35] MAX
+        ok_leg, rows_leg = _COLLECTIVES.agree_decode_step_contract(
+            True, 48, "f" * 64, 64, 512, 8, dev, "g", scratch=c_scratch, compact_bor=False
+        )
+        # compact_bor=True inside inference_mode with int32 scratch MUST stay BOR int64[3]
+        with torch.inference_mode(True):
+            ok_inf, rows_inf = _COLLECTIVES.agree_decode_step_contract(
+                True, 48, "f" * 64, 64, 512, 8, dev, "g", scratch=torch.zeros(35, dtype=torch.int32), compact_bor=True
+            )
+    assert ok_c is True and rows_c == 48 and ok_leg is True and rows_leg == 48 and ok_inf is True and rows_inf == 48
+    assert c_ops == [
+        (_COLLECTIVES.dist.ReduceOp.BOR, torch.int64, 3),
+        (_COLLECTIVES.dist.ReduceOp.MAX, torch.int32, 35),
+        (_COLLECTIVES.dist.ReduceOp.BOR, torch.int64, 3),
+    ]
+
+    # Digest mismatch on char 63 -> BOR combines both 62-bit dual-rail words -> rejected!
+    d0_lo, d0_hi = _COLLECTIVES._fold_sha256_hex_62b("f" * 64)
+    d1_lo, d1_hi = _COLLECTIVES._fold_sha256_hex_62b("f" * 63 + "e")
+    w1_other = d1_lo | (((~d1_lo) & _COLLECTIVES._CONTRACT_DIGEST_MASK) << _COLLECTIVES._CONTRACT_DIGEST_BITS)
+    w2_other = d1_hi | (((~d1_hi) & _COLLECTIVES._CONTRACT_DIGEST_MASK) << _COLLECTIVES._CONTRACT_DIGEST_BITS)
+
+    def _ar_contract_diff(t, op=None, group=None):
+        t[1] = int(t[1].item()) | w1_other
+        t[2] = int(t[2].item()) | w2_other
+
+    with patch.object(_COLLECTIVES.dist, "all_reduce", side_effect=_ar_contract_diff):
+        ok_d, rows_d = _COLLECTIVES.agree_decode_step_contract(
+            True, 48, "f" * 64, 64, 512, 8, dev, "g", scratch=c_scratch, compact_bor=True
+        )
+    assert ok_d is False and rows_d == 0 and (d0_lo, d0_hi) != (d1_lo, d1_hi)
+
+
+def test_m7_h1_h5_shared_mla_metadata_staging_and_preflight_dedup():
+    """Verify M7 H1+H5: shared MlaMetadataGroupBuffers (1x staging, shrink/grow/dummy safe) + 1x preflight dedup."""
+    dev = torch.device("cpu")
+    rows = 4
+    pool = _SESSION.SharedStepBufferPool(dev, control_device=dev)
+
+    def _make_mla_layer_and_session(layer_idx: int, ordinal: int):
+        kv = torch.zeros((8, 128, 512), dtype=torch.bfloat16, device=dev)
+        ik = torch.zeros((8, 32, 128), dtype=torch.bfloat16, device=dev)
+        it = torch.zeros((8, 4, 256), dtype=torch.float32, device=dev)
+        mla_pfx = f"model.layers.{layer_idx}.self_attn.mla_attn"
+        idx_pfx = f"model.layers.{layer_idx}.self_attn.indexer.k_cache"
+        tail_pfx = f"model.layers.{layer_idx}.self_attn.indexer.tail_cache"
+        layer = types.SimpleNamespace(
+            layer_idx=layer_idx,
+            num_hidden_layers=4,
+            layer_kind="mla",
+            _mlp_is_moe=True,
+            mhc=True,
+            is_mtp_layer=False,
+            is_sequence_parallel=False,
+            mlp=types.SimpleNamespace(enable_eplb=False),
+            self_attn=types.SimpleNamespace(
+                prefix=mla_pfx,
+                pcp_size=1,
+                dcp_size=1,
+                kv_lora_rank=512,
+                mla_attn=types.SimpleNamespace(mla_attn=types.SimpleNamespace(layer_name=mla_pfx, kv_cache=[kv])),
+                indexer=types.SimpleNamespace(
+                    head_dim=128,
+                    k_cache=types.SimpleNamespace(layer_name=idx_pfx, kv_cache=[ik]),
+                    tail_cache=types.SimpleNamespace(layer_name=tail_pfx, kv_cache=[it]),
+                ),
+            ),
+        )
+        cfg = _SESSION.MlaSessionConfig(
+            tp_group_name="tp",
+            ep_group_name="ep",
+            tp_algorithm="ring",
+            ep_algorithm="ring",
+            ep_rank=0,
+            ep_world=2,
+            tp_world=2,
+            compute_device=dev,
+            enable_mhc=True,
+        )
+        sess = _SESSION.MegaKernelMlaTorchSession(
+            cfg,
+            layer_idx=layer_idx,
+            layer_ordinal=ordinal,
+            static_weights={},
+            buffer_pool=pool,
+            op=None,
+            prepare_fn=None,
+        )
+        backend = types.SimpleNamespace(
+            session=sess,
+            validate_static_once=lambda _l: None,
+            forward_layer_graph=lambda *a, **k: None,
+        )
+        return layer, backend, mla_pfx, idx_pfx, tail_pfx
+
+    l0, b0, m0, i0, t0 = _make_mla_layer_and_session(0, 0)
+    l1, b1, m1, i1, t1 = _make_mla_layer_and_session(1, 1)
+
+    def _make_runtime_meta(n: int, ring_cap: int = 4, val_base: int = 10):
+        bt = torch.arange(n * 4, dtype=torch.int32, device=dev).reshape(n, 4) + val_base
+        sm = torch.arange(n, dtype=torch.int64, device=dev) + val_base
+        sl = torch.full((n,), 128 + val_base, dtype=torch.int32, device=dev)
+        pos = torch.full((n,), 127 + val_base, dtype=torch.int32, device=dev)
+        ibt = torch.arange(n * 2, dtype=torch.int32, device=dev).reshape(n, 2) + val_base
+        ism = torch.arange(n, dtype=torch.int64, device=dev) + 100 + val_base
+        tsm = torch.arange(n, dtype=torch.int64, device=dev) + 200 + val_base
+        tbt = (torch.arange(n, dtype=torch.int32, device=dev) + val_base).unsqueeze(1)
+        mm = types.SimpleNamespace(
+            num_prefills=0,
+            num_spec_decodes=0,
+            max_query_len=1,
+            pcp_context=None,
+            dcp_context=None,
+            uses_pcp_sharded_layout=False,
+            pcp_has_global_prefill=False,
+            pcp_hidden_restore_indices=None,
+            skip_topk=False,
+            index_share_for_mtp_iteration=False,
+            num_actual_tokens=n,
+            num_decodes=n,
+            num_decode_tokens=n,
+            slot_mapping=sm,
+            decode=types.SimpleNamespace(block_table=bt, seq_lens=sl, slot_mapping=sm),
+        )
+        im = types.SimpleNamespace(
+            indexer_row_shard=None,
+            write_metadata=None,
+            skip_topk=False,
+            index_share_for_mtp_iteration=False,
+            block_table=ibt,
+            slot_mapping=ism,
+            positions=pos,
+        )
+        tm = types.SimpleNamespace(block_table=tbt, slot_mapping=tsm, block_size=ring_cap)
+        return mm, im, tm, pos
+
+    mm4, im4, tm4, pos4 = _make_runtime_meta(4, ring_cap=4, val_base=10)
+    attn_metadata = {m0: mm4, m1: mm4, i0: im4, i1: im4, t0: tm4, t1: tm4}
+    runner = types.SimpleNamespace(
+        vllm_config=types.SimpleNamespace(
+            model_config=types.SimpleNamespace(max_model_len=131072),
+            cache_config=types.SimpleNamespace(block_size=128),
+        ),
+        kv_cache_config=types.SimpleNamespace(
+            kv_cache_groups=[
+                types.SimpleNamespace(layer_names=[m0, m1]),
+                types.SimpleNamespace(layer_names=[i0, i1]),
+                types.SimpleNamespace(layer_names=[t0, t1]),
+            ]
+        ),
+        model_state=types.SimpleNamespace(attn_metadata=attn_metadata),
+        input_buffers=types.SimpleNamespace(positions=pos4),
+    )
+    ctrl = _GRAPH.MegaKernelGraphController(
+        runner=runner,
+        gate=types.SimpleNamespace(),
+        coordinator=None,
+        pool=pool,
+        layer_entries=[(l0, b0), (l1, b1)],
+        abi=types.SimpleNamespace(max_rows_per_source=16, max_total_rows=64),
+        world=2,
+        control_device=dev,
+        control_group="ctrl",
+        dp_size=1,
+        manager_cls=type("_MgrH1", (), {"capture": lambda *a: None, "run_fullgraph": lambda *a: None}),
+        direct_live_ssm=True,
+        fast_full_graph_replay=True,
+    )
+
+    class _DescH1:
+        cg_mode = types.SimpleNamespace(name="FULL")
+        num_reqs = rows
+        num_tokens = rows
+        uniform_token_count = 1
+        num_ubatches = 1
+        num_active_loras = 0
+
+    desc = _DescH1()
+    with (
+        patch.dict(sys.modules, _pkg_stubs(_MODS)),
+        patch.object(_GRAPH.dist, "all_reduce", lambda t, op=None, group=None: None),
+        patch.object(_COLLECTIVES.dist, "all_reduce", lambda t, op=None, group=None: None),
+    ):
+        plan = ctrl.prepare_capture_plan(desc, types.SimpleNamespace(npu_stream=0))
+    assert plan is not None
+    bind0, bind1 = plan.layer_bindings[0], plan.layer_bindings[1]
+    assert bind0.shared_meta_bufs is not None and bind0.shared_meta_bufs is bind1.shared_meta_bufs
+    assert bind0.block_table_buf is bind1.block_table_buf
+    assert bind0.slot_mapping_buf is bind1.slot_mapping_buf
+    assert bind0.row_valid_buf is bind1.row_valid_buf
+
+    # H5: Preflight dedup calls extract_mla_step_metadata ONCE for 2 layers in same group!
+    orig_extract = _GRAPH.extract_mla_step_metadata
+    extract_calls = [0]
+
+    def _counting_extract(*a, **k):
+        extract_calls[0] += 1
+        return orig_extract(*a, **k)
+
+    with patch.object(_GRAPH, "extract_mla_step_metadata", side_effect=_counting_extract):
+        decoded_4 = ctrl._preflight_mla_layers(plan, attn_metadata, pos4, actual_rows=4)
+    assert extract_calls[0] == 1 and len(decoded_4) == 2
+
+    # H1: _stage_replay_buffers calls stage_step_metadata ONCE (not 2x!) and tracks shrink/grow/dummy!
+    stage_calls = [0]
+    orig_stage0 = b0.session.stage_step_metadata
+    orig_stage1 = b1.session.stage_step_metadata
+
+    def _wrap_stage(fn):
+        def _inner(*a, **k):
+            stage_calls[0] += 1
+            return fn(*a, **k)
+
+        return _inner
+
+    b0.session.stage_step_metadata = _wrap_stage(orig_stage0)
+    b1.session.stage_step_metadata = _wrap_stage(orig_stage1)
+
+    # Active=4
+    ctrl._stage_replay_buffers(plan, decoded_4, force_status_reset=False, skip_stream_sync=True)
+    assert stage_calls[0] == 1
+    assert bind0.row_valid_buf.tolist() == [1, 1, 1, 1]
+    assert bind0.slot_mapping_buf.tolist() == [10, 11, 12, 13]
+    assert bind0.idx_tail_block_table_buf[:, 1].tolist() == [4, 4, 4, 4]
+
+    # Shrink 4 -> 2: padding rows [2:4] MUST be reset to row_valid=0, slot=-1, seq_len=0!
+    mm2, im2, tm2, pos2 = _make_runtime_meta(2, ring_cap=3, val_base=50)
+    attn_metadata_2 = {m0: mm2, m1: mm2, i0: im2, i1: im2, t0: tm2, t1: tm2}
+    decoded_2 = ctrl._preflight_mla_layers(plan, attn_metadata_2, pos2, actual_rows=2)
+    ctrl._stage_replay_buffers(plan, decoded_2, force_status_reset=False, skip_stream_sync=True)
+    assert stage_calls[0] == 2
+    assert bind0.row_valid_buf.tolist() == [1, 1, 0, 0]
+    assert bind0.slot_mapping_buf.tolist() == [50, 51, -1, -1]
+    assert bind0.seq_lens_buf.tolist() == [178, 178, 0, 0]
+    assert bind0.idx_slot_mapping_buf.tolist() == [150, 151, -1, -1]
+    assert bind0.idx_tail_slot_mapping_buf.tolist() == [250, 251, -1, -1]
+    assert bind0.idx_tail_block_table_buf[:2, 1].tolist() == [3, 3]
+
+    # Grow 2 -> 3 with ring_cap=3: row 2 MUST get row_valid=1 and ring_cap=3!
+    mm3, im3, tm3, pos3 = _make_runtime_meta(3, ring_cap=3, val_base=70)
+    attn_metadata_3 = {m0: mm3, m1: mm3, i0: im3, i1: im3, t0: tm3, t1: tm3}
+    decoded_3 = ctrl._preflight_mla_layers(plan, attn_metadata_3, pos3, actual_rows=3)
+    ctrl._stage_replay_buffers(plan, decoded_3, force_status_reset=False, skip_stream_sync=True)
+    assert stage_calls[0] == 3
+    assert bind0.row_valid_buf.tolist() == [1, 1, 1, 0]
+    assert bind0.slot_mapping_buf.tolist() == [70, 71, 72, -1]
+    assert bind0.idx_tail_block_table_buf[:3, 1].tolist() == [3, 3, 3]
+
+    # Dummy reset (actual_rows=0) resets shared buffer & incremental state cleanly!
+    ctrl._stage_replay_buffers(plan, [], force_status_reset=False, skip_stream_sync=True)
+    assert bind0.row_valid_buf.tolist() == [0, 0, 0, 0]
+    assert bind0.slot_mapping_buf.tolist() == [-1, -1, -1, -1]
+    assert bind0.shared_meta_bufs.last_active_rows == 0 and bind0.shared_meta_bufs.last_ring_cap == -1
+
+    # H5 Fail-closed #1: Divergent runtime metadata on layer 1 while sharing buffers -> UnsupportedDecode!
+    mm4_div, im4_div, tm4_div, pos4_div = _make_runtime_meta(4, ring_cap=4, val_base=99)
+    div_meta = {m0: mm4, m1: mm4_div, i0: im4, i1: im4_div, t0: tm4, t1: tm4_div}
+    with pytest.raises(_GRAPH.UnsupportedDecode, match="differing runtime metadata"):
+        ctrl._preflight_mla_layers(plan, div_meta, pos4, actual_rows=4)
+
+    # H5 Fail-closed #2: Live kv_cache pointer change on non-rep layer 1 STILL caught under O(1) dedup!
+    orig_l1_kv = l1.self_attn.mla_attn.mla_attn.kv_cache
+    l1.self_attn.mla_attn.mla_attn.kv_cache = [torch.zeros((8, 128, 512), dtype=torch.bfloat16, device=dev)]
+    with pytest.raises(_GRAPH.UnsupportedDecode, match="pointer changed"):
+        ctrl._preflight_mla_layers(plan, attn_metadata, pos4, actual_rows=4)
+    l1.self_attn.mla_attn.mla_attn.kv_cache = orig_l1_kv
+
+    # M7-03 regression: 5 consecutive release_plans() + recapture cycles MUST reuse MlaMetadataGroupBuffers,
+    # keep session._bindings == 1, NOT exhaust _mla_status_slab, and keep _has_unified_async_status_slabs == True!
+    first_shared_bufs = bind0.shared_meta_bufs
+    assert len(b0.session._bindings) == 1 and len(b1.session._bindings) == 1
+    assert plan.bucket._mla_status_slab_used == 2
+    assert ctrl._has_unified_async_status_slabs(plan) is True
+    for cycle in range(5):
+        ctrl.release_plans()
+        with (
+            patch.dict(sys.modules, _pkg_stubs(_MODS)),
+            patch.object(_GRAPH.dist, "all_reduce", lambda t, op=None, group=None: None),
+            patch.object(_COLLECTIVES.dist, "all_reduce", lambda t, op=None, group=None: None),
+        ):
+            recap_plan = ctrl.prepare_capture_plan(desc, types.SimpleNamespace(npu_stream=0))
+        assert recap_plan is not None, f"cycle {cycle} recapture failed"
+        rb0, rb1 = recap_plan.layer_bindings[0], recap_plan.layer_bindings[1]
+        assert rb0.shared_meta_bufs is first_shared_bufs and rb1.shared_meta_bufs is first_shared_bufs
+        assert len(b0.session._bindings) == 1 and len(b1.session._bindings) == 1
+        assert recap_plan.bucket._mla_status_slab_used == 2
+        assert ctrl._has_unified_async_status_slabs(recap_plan) is True
+        assert rb0.row_valid_buf.tolist() == [0, 0, 0, 0]
+        assert first_shared_bufs.last_active_rows == 0
+
+
+def test_m7_h4_dp1_mla_zero_d2h_preflight_and_h6_ring4_event_reuse():
+    """Verify M7 H4 (DP1+TP8 MLA zero-D2H preflight + REG-01), H6 (4-slot Event reuse), and H7 (fast arg extract)."""
+    dev = torch.device("cpu")
+    conv_live = torch.zeros((8, 3, 2 * 384), dtype=torch.bfloat16, device=dev)
+    rec_live = torch.zeros((8, 2, 128, 128), dtype=torch.float32, device=dev)
+    qsl = torch.arange(5, dtype=torch.int32, device=dev)
+    slots = torch.arange(4, dtype=torch.int64, device=dev)
+    kda_layer = types.SimpleNamespace(
+        layer_idx=0,
+        num_hidden_layers=2,
+        layer_kind="kda",
+        _mlp_is_moe=True,
+        mhc=True,
+        is_mtp_layer=False,
+        is_sequence_parallel=False,
+        mlp=types.SimpleNamespace(enable_eplb=False),
+        self_attn=types.SimpleNamespace(
+            prefix="layers.0.self_attn",
+            local_num_heads=2,
+            pcp_size=1,
+            projection_tp=None,
+            use_recoverssm=False,
+            kv_cache=[conv_live, rec_live],
+            _conv_state_dim_first=False,
+        ),
+    )
+    kv = torch.zeros((8, 128, 512), dtype=torch.bfloat16, device=dev)
+    ik = torch.zeros((8, 32, 128), dtype=torch.bfloat16, device=dev)
+    it = torch.zeros((8, 4, 256), dtype=torch.float32, device=dev)
+    mla_layer = types.SimpleNamespace(
+        layer_idx=1,
+        num_hidden_layers=2,
+        layer_kind="mla",
+        self_attn=types.SimpleNamespace(
+            prefix="layers.1.mla",
+            pcp_size=1,
+            dcp_size=1,
+            kv_lora_rank=512,
+            mla_attn=types.SimpleNamespace(mla_attn=types.SimpleNamespace(layer_name="layers.1.mla", kv_cache=[kv])),
+            indexer=types.SimpleNamespace(
+                head_dim=128,
+                k_cache=types.SimpleNamespace(layer_name="layers.1.idx", kv_cache=[ik]),
+                tail_cache=types.SimpleNamespace(layer_name="layers.1.tail", kv_cache=[it]),
+            ),
+        ),
+    )
+    pos = torch.arange(4, dtype=torch.int32, device=dev)
+    bt = torch.zeros((4, 4), dtype=torch.int32, device=dev)
+    sm = torch.arange(4, dtype=torch.int64, device=dev)
+    sl = torch.full((4,), 64, dtype=torch.int32, device=dev)
+    tbt = torch.arange(4, dtype=torch.int32, device=dev).unsqueeze(1)
+    attn_metadata = {
+        "layers.0.self_attn": types.SimpleNamespace(
+            pcp_context=None,
+            num_prefills=0,
+            num_spec_decodes=0,
+            num_decodes=4,
+            num_actual_tokens=4,
+            num_decode_tokens=4,
+            non_spec_query_start_loc=qsl,
+            non_spec_state_indices_tensor=slots,
+            non_spec_decode_metadata=types.SimpleNamespace(
+                causal_conv1d=types.SimpleNamespace(cache_indices=slots),
+            ),
+        ),
+        "layers.1.mla": types.SimpleNamespace(
+            num_prefills=0,
+            num_spec_decodes=0,
+            max_query_len=1,
+            pcp_context=None,
+            dcp_context=None,
+            uses_pcp_sharded_layout=False,
+            pcp_has_global_prefill=False,
+            pcp_hidden_restore_indices=None,
+            skip_topk=False,
+            index_share_for_mtp_iteration=False,
+            num_actual_tokens=4,
+            num_decodes=4,
+            num_decode_tokens=4,
+            slot_mapping=sm,
+            decode=types.SimpleNamespace(block_table=bt, seq_lens=sl, slot_mapping=sm),
+        ),
+        "layers.1.idx": types.SimpleNamespace(
+            indexer_row_shard=None,
+            write_metadata=None,
+            skip_topk=False,
+            index_share_for_mtp_iteration=False,
+            block_table=bt,
+            slot_mapping=sm,
+            positions=pos,
+        ),
+        "layers.1.tail": types.SimpleNamespace(block_table=tbt, slot_mapping=sm, block_size=4),
+    }
+    mla_binding = types.SimpleNamespace(
+        block_table_buf=torch.zeros((4, 16), dtype=torch.int32),
+        idx_block_table_buf=torch.zeros((4, 16), dtype=torch.int32),
+        idx_tail_block_table_buf=torch.zeros((4, 2), dtype=torch.int32),
+        tail_ring_cap=4,
+        shared_meta_bufs=None,
+    )
+    kda_backend = types.SimpleNamespace(validate_static_once=lambda _l: None)
+    mla_backend = types.SimpleNamespace(validate_static_once=lambda _l: None)
+    plan = _GRAPH.FullGraphPlan(
+        desc="d_dp1_mla",
+        padded_rows=4,
+        tokens_per_req=1,
+        padded_tokens=4,
+        stream_ptr=0,
+        bucket_key=(4, 0),
+        bucket=types.SimpleNamespace(set_active_rows=lambda n: None),
+        layer_bindings={0: types.SimpleNamespace(), 1: mla_binding},
+        conv_slots_i64=torch.zeros(4, dtype=torch.int64),
+        rec_init_slots_i64=torch.zeros(4, dtype=torch.int64),
+        conv_offsets_i64=None,
+        spec_rec_slots_i64=None,
+        layer_slot_groups={0: ("kv_group", 0)},
+        slot_groups={},
+        status_slab_view=torch.zeros(8, dtype=torch.int32),
+        mla_status_slab_view=torch.zeros(8, dtype=torch.int32),
+        direct_live_ssm=True,
+        verified_once=True,
+        active_preflight_verified_once=True,
+        group_rep_layers=[(kda_layer, kda_backend)],
+        mla_layers=[(mla_layer, mla_backend)],
+        rep_live_ptrs={0: (int(conv_live.data_ptr()), int(rec_live.data_ptr()))},
+        mla_live_ptrs={1: (int(kv.data_ptr()), int(ik.data_ptr()), int(it.data_ptr()))},
+    )
+    gate = types.SimpleNamespace(
+        is_pure_decode=lambda: True,
+        execution_mode=lambda: "full_graph",
+        current_step_actual_rows=lambda: 4,
+        current_step_rows=lambda: 4,
+        current_step_tokens_per_req=lambda: 1,
+        current_step_reason=lambda: "pure_decode:full_graph",
+        current_step_cache=lambda: {},
+        current_step_batch=lambda: types.SimpleNamespace(positions=pos),
+    )
+    runner = types.SimpleNamespace(
+        model_state=types.SimpleNamespace(attn_metadata=attn_metadata),
+        input_buffers=types.SimpleNamespace(positions=pos),
+    )
+    pool = types.SimpleNamespace(
+        device=dev,
+        get_preflight_scratch=lambda: torch.zeros(1, dtype=torch.int32),
+        get_agree_scratch=lambda: torch.zeros(1, dtype=torch.int32),
+        _mark_sessions_failed=lambda: None,
+    )
+    ctrl = _GRAPH.MegaKernelGraphController(
+        runner=runner,
+        gate=gate,
+        coordinator=None,
+        pool=pool,
+        layer_entries=[(kda_layer, kda_backend), (mla_layer, mla_backend)],
+        abi=types.SimpleNamespace(max_rows_per_source=16, max_total_rows=128),
+        world=8,
+        control_device=dev,
+        control_group="ctrl",
+        dp_size=1,
+        manager_cls=type("_MgrH4", (), {"capture": lambda *a: None, "run_fullgraph": lambda *a: None}),
+        direct_live_ssm=True,
+        fast_full_graph_replay=True,
+        dp_async_status_check=True,
+    )
+    ctrl._plans["d_dp1_mla"] = plan
+    # REG-01 preserved: multi-rank MLA keeps is_verified_fast_replay False!
+    assert ctrl.is_verified_fast_replay("d_dp1_mla") is False
+    # H4 Option A: steady-state DP1+TP8 MLA uses zero-D2H preflight (0 host_checks!) while still coordinating!
+    coord_calls = [0]
+    host_check_calls = [0]
+
+    def _coord(*a, **k):
+        coord_calls[0] += 1
+        return True
+
+    def _host_chk(*a, **k):
+        host_check_calls[0] += 1
+
+    with (
+        patch.object(_GRAPH, "coordinate_layer_preflight", side_effect=_coord),
+        patch.object(_GRAPH, "validate_batched_non_spec_host_checks", side_effect=_host_chk),
+    ):
+        acc, first_dec, decoded, err = ctrl._preflight_replay(plan)
+    assert acc is True and err is None and first_dec is not None and len(decoded) == 2
+    assert coord_calls[0] == 1 and host_check_calls[0] == 0
+
+    # H6: 4-slot async status ring reuses pre-allocated Event instances across 10 steps!
+    assert ctrl._async_status_ring_size == 4
+    created_events = [0]
+
+    class _ReusableEvent:
+        def __init__(self, enable_timing=False):
+            del enable_timing
+            created_events[0] += 1
+            self.recorded = 0
+
+        def record(self, stream):
+            del stream
+            self.recorded += 1
+
+        def query(self):
+            return True
+
+        def synchronize(self):
+            return None
+
+    ctrl_dev = _GRAPH.MegaKernelGraphController(
+        runner=runner,
+        gate=gate,
+        coordinator=None,
+        pool=types.SimpleNamespace(device=torch.device("meta"), _mark_sessions_failed=lambda: None),
+        layer_entries=[(kda_layer, kda_backend), (mla_layer, mla_backend)],
+        abi=types.SimpleNamespace(max_rows_per_source=16, max_total_rows=128),
+        world=16,
+        control_device=dev,
+        control_group="ctrl",
+        dp_size=2,
+        manager_cls=type("_MgrH6", (), {"capture": lambda *a: None, "run_fullgraph": lambda *a: None}),
+        direct_live_ssm=True,
+        fast_full_graph_replay=True,
+        dp_async_status_check=True,
+    )
+    ctrl_dev._async_status_hosts = [torch.zeros(1, dtype=torch.int32) for _ in range(4)]
+    with (
+        patch.object(_GRAPH, "_current_stream", return_value=object()),
+        patch.object(torch, "npu", types.SimpleNamespace(Event=_ReusableEvent), create=True),
+    ):
+        for _ in range(10):
+            ctrl_dev._enqueue_async_status_check(plan)
+            assert ctrl_dev._poll_async_status_ring(reserve_next=False) is None
+    assert created_events[0] == 4, f"expected 4 pooled events across 10 steps, got {created_events[0]}"
+    # Non-zero status detected by torch.any(slab) (without != 0 bool allocation)
+    plan.mla_status_slab_view[2] = -7
+    with (
+        patch.object(_GRAPH, "_current_stream", return_value=object()),
+        patch.object(torch, "npu", types.SimpleNamespace(Event=_ReusableEvent), create=True),
+    ):
+        ctrl_dev._enqueue_async_status_check(plan)
+        err_nz = ctrl_dev._poll_async_status_ring(reserve_next=False)
+    assert isinstance(err_nz, _COLLECTIVES.MegaKernelCollectiveError)
+
+    # H7 / M7-05: V2SchedulerEvidence fast arg extractor matches Signature.bind for ALL invalid calls
+    # (unknown kwarg, too many positional args, duplicate pos+kw on tracked/untracked params, missing required)
+    # BEFORE acquiring _execute_lock or entering the wrapped body!
+    body_calls = [0]
+
+    class _FastArgRunner:
+        def execute_model(self, scheduler_output, intermediate_tensors=None, dummy_run=False, is_profile=False):
+            body_calls[0] += 1
+            return (scheduler_output, intermediate_tensors, dummy_run, is_profile)
+
+        def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc, extra_req):
+            body_calls[0] += 1
+            return (scheduler_output, batch_req_state, batch_desc, extra_req)
+
+    gate_h7 = _SCHED.V2SchedulerEvidence(_FastArgRunner, capture_guard=lambda: True)
+    gate_h7.install()
+    try:
+        r7 = _FastArgRunner()
+        so7 = types.SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={})
+        assert r7.execute_model(so7, dummy_run=True) == (so7, None, True, False)
+        assert body_calls[0] == 1
+        # Duplicate pos+kw on tracked param
+        with pytest.raises(TypeError):
+            r7.execute_model(so7, scheduler_output=so7)
+        # Unknown kwarg
+        with pytest.raises(TypeError):
+            r7.execute_model(so7, unknown_kwarg=123)
+        # Too many positional args
+        with pytest.raises(TypeError):
+            r7.execute_model(so7, None, False, False, "extra")
+        # Duplicate pos+kw on UNTRACKED param (intermediate_tensors)
+        with pytest.raises(TypeError):
+            r7.execute_model(so7, "it_pos", intermediate_tensors="it_kw")
+        assert body_calls[0] == 1 and not gate_h7._execute_lock.locked()
+    finally:
+        gate_h7.uninstall()

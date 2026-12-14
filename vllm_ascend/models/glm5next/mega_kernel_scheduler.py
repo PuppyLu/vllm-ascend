@@ -266,7 +266,7 @@ def _classify_step(
     n = len(ids)
     if not n or not all(isinstance(s, str) and s for s in ids) or len(set(ids)) != n:
         raise EvidenceUnavailable("empty, invalid or duplicate request IDs")
-    if list(batch_ids) != list(ids) or _int(batch, "num_reqs") != n:
+    if (batch_ids is not ids and list(batch_ids) != list(ids)) or _int(batch, "num_reqs") != n:
         raise EvidenceUnavailable("batch request mapping changed")
 
     counts = _cpu_int_array(req_state, "num_scheduled_tokens", n)
@@ -366,8 +366,8 @@ def _classify_step(
         tokens_per_req,
         padded_tokens,
         tuple(ids),
-        tuple(int(v) for v in computed),
-        tuple(int(v) for v in counts),
+        computed.copy(),
+        counts.copy(),
     )
     tp_fingerprint_words: tuple[int, ...] | None = None
     if compute_tp_fingerprint:
@@ -427,6 +427,7 @@ class V2SchedulerEvidence:
         self._dp_unified_agreement: Callable[..., Any] | None = None
         self._dp_unified_tp_size: int = 1
         self._dp_unified_accepts_full_plan: bool = False
+        self._dp_unified_accepts_actual_rows: bool = False
         self._dp_preflight_hook: Callable[[Any, Any], tuple[bool, bool, Any, Exception | None]] | None = None
         self._dp_fallback_prep_hook: Callable[[Any, Any], tuple[Any, Exception | None]] | None = None
         self._dp_fallback_error_sync: Callable[[Exception | None], None] | None = None
@@ -453,11 +454,12 @@ class V2SchedulerEvidence:
         self._dp_unified_tp_size = tp_size
         if agreement is None:
             self._dp_unified_accepts_full_plan = False
+            self._dp_unified_accepts_actual_rows = False
         else:
             params = inspect.signature(agreement).parameters
-            self._dp_unified_accepts_full_plan = "has_full_plan" in params or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-            )
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            self._dp_unified_accepts_full_plan = "has_full_plan" in params or has_varkw
+            self._dp_unified_accepts_actual_rows = "actual_rows" in params or has_varkw
 
     def set_dp_preflight_hook(
         self,
@@ -913,6 +915,8 @@ class V2SchedulerEvidence:
         }
         if self._dp_unified_accepts_full_plan:
             agree_kwargs["has_full_plan"] = need_post_vote_prep
+        if self._dp_unified_accepts_actual_rows:
+            agree_kwargs["actual_rows"] = 0 if frame.local_dummy else int(frame.actual_rows)
         try:
             decision = self._dp_unified_agreement(**agree_kwargs)
         except Exception:
@@ -1159,10 +1163,86 @@ class V2SchedulerEvidence:
             raise RuntimeError("unsupported prepare_inputs interface")
         gate = self
 
+        _missing = object()
+
+        def _compile_arg_spec(sig: inspect.Signature, names: tuple[str, ...]):
+            params = list(sig.parameters.values())[1:]  # skip self/runner
+            has_var_pos = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+            pos_params = [
+                p
+                for p in params
+                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            ]
+            max_pos: int | None = None if has_var_pos else len(pos_params)
+            pos_kw_idx = {
+                p.name: idx for idx, p in enumerate(pos_params) if p.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD
+            }
+            kw_allowed = frozenset(
+                p.name
+                for p in params
+                if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+            )
+            required_params: list[tuple[int | None, str, bool]] = []
+            for p in params:
+                if p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+                    continue
+                if p.default is inspect.Parameter.empty:
+                    p_idx = pos_params.index(p) if p in pos_params else None
+                    required_params.append((p_idx, p.name, p.kind != inspect.Parameter.POSITIONAL_ONLY))
+            specs: list[tuple[str, int | None, bool, Any]] = []
+            for pname in names:
+                p = sig.parameters[pname]
+                pos_idx: int | None = pos_params.index(p) if p in pos_params else None
+                kw_bindable = p.kind != inspect.Parameter.POSITIONAL_ONLY
+                default_val = _missing if p.default is inspect.Parameter.empty else p.default
+                specs.append((pname, pos_idx, kw_bindable, default_val))
+            return (max_pos, has_var_kw, pos_kw_idx, kw_allowed, tuple(required_params), tuple(specs))
+
+        def _extract_args(
+            sig: inspect.Signature,
+            compiled: tuple[Any, ...],
+            runner: Any,
+            args: tuple[Any, ...],
+            kwargs: dict[str, Any],
+        ) -> tuple[Any, ...]:
+            max_pos, has_var_kw, pos_kw_idx, kw_allowed, required_params, specs = compiled
+            n_args = len(args)
+            if max_pos is not None and n_args > max_pos:
+                bound = sig.bind(runner, *args, **kwargs)
+                bound.apply_defaults()
+                return tuple(bound.arguments[name] for name, _, _, _ in specs)
+            if kwargs:
+                for k in kwargs:
+                    if (not has_var_kw and k not in kw_allowed) or (pos_kw_idx.get(k, n_args) < n_args):
+                        bound = sig.bind(runner, *args, **kwargs)
+                        bound.apply_defaults()
+                        return tuple(bound.arguments[name] for name, _, _, _ in specs)
+            for req_idx, req_name, req_kw in required_params:
+                if not ((req_idx is not None and req_idx < n_args) or (req_kw and req_name in kwargs)):
+                    bound = sig.bind(runner, *args, **kwargs)
+                    bound.apply_defaults()
+                    return tuple(bound.arguments[name] for name, _, _, _ in specs)
+            vals: list[Any] = []
+            for pname, pos_idx, kw_bindable, default_val in specs:
+                if pos_idx is not None and pos_idx < n_args:
+                    vals.append(args[pos_idx])
+                elif kw_bindable and pname in kwargs:
+                    vals.append(kwargs[pname])
+                elif default_val is not _missing:
+                    vals.append(default_val)
+                else:
+                    bound = sig.bind(runner, *args, **kwargs)
+                    bound.apply_defaults()
+                    return tuple(bound.arguments[name] for name, _, _, _ in specs)
+            return tuple(vals)
+
+        exec_specs = _compile_arg_spec(execute_sig, ("scheduler_output", "dummy_run", "is_profile"))
+        prep_specs = _compile_arg_spec(prepare_sig, ("scheduler_output", "batch_req_state", "batch_desc"))
+
         @functools.wraps(execute)
         def execute_model(runner: Any, *args: Any, **kwargs: Any):
-            bound = execute_sig.bind(runner, *args, **kwargs)
-            bound.apply_defaults()
+            sched_out_arg, dummy_run_arg, is_profile_arg = _extract_args(execute_sig, exec_specs, runner, args, kwargs)
             if _frame.get() is not None or not gate._execute_lock.acquire(blocking=False):
                 raise RuntimeError("concurrent or nested V2 execution is unsupported; abort the job")
             token = None
@@ -1170,9 +1250,9 @@ class V2SchedulerEvidence:
             failed = True
             exec_error: Exception | None = None
             try:
-                is_profile = bound.arguments["is_profile"] is not False
-                local_dummy = bound.arguments["dummy_run"] is not False
-                local_has_tokens = _has_scheduled_tokens(bound.arguments["scheduler_output"])
+                is_profile = is_profile_arg is not False
+                local_dummy = dummy_run_arg is not False
+                local_has_tokens = _has_scheduled_tokens(sched_out_arg)
                 will_run_forward = local_dummy or local_has_tokens
                 permitted_execute = (not local_dummy) and (not is_profile) and local_has_tokens
                 pre_reason = (
@@ -1186,7 +1266,7 @@ class V2SchedulerEvidence:
                 frame = _Frame(
                     gate,
                     runner,
-                    bound.arguments["scheduler_output"],
+                    sched_out_arg,
                     threading.get_ident(),
                     permitted_execute,
                     local_dummy=local_dummy,
@@ -1275,11 +1355,14 @@ class V2SchedulerEvidence:
                 return prepare(runner, *args, **kwargs)
             local_error: Exception | None = None
             batch = None
-            bound = None
+            prep_sched_out: Any = None
+            prep_req_state: Any = None
+            prep_batch_desc: Any = None
             try:
-                bound = prepare_sig.bind(runner, *args, **kwargs)
-                bound.apply_defaults()
-                frame.batch_desc = bound.arguments["batch_desc"]
+                prep_sched_out, prep_req_state, prep_batch_desc = _extract_args(
+                    prepare_sig, prep_specs, runner, args, kwargs
+                )
+                frame.batch_desc = prep_batch_desc
                 batch = prepare(runner, *args, **kwargs)
                 frame.input_batch = batch
                 if frame.prepare_calls != 1:
@@ -1301,16 +1384,14 @@ class V2SchedulerEvidence:
                         frame.reason = "step_preparation_failed"
             if local_error is None:
                 try:
-                    assert bound is not None
-                    if bound.arguments["scheduler_output"] is not frame.scheduler_output:
+                    if prep_sched_out is not frame.scheduler_output:
                         frame.reason = "scheduler object changed"
                     else:
-                        req_state = bound.arguments["batch_req_state"]
                         classified = _classify_step(
                             runner,
                             frame.scheduler_output,
-                            req_state,
-                            bound.arguments["batch_desc"],
+                            prep_req_state,
+                            prep_batch_desc,
                             batch,
                             max_rows_per_source=gate._max_rows_per_source,
                             compute_digest=(not frame.dp_unified_mode) and (not skip_agreement_candidate),

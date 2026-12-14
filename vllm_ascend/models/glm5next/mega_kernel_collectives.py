@@ -174,7 +174,45 @@ def agree_decode_step(accepted, digest, device, group, *, scratch=None, local_er
     return reduced[0] == 0 and all(reduced[1 + i] == -reduced[1 + _DIGEST_WORDS + i] for i in range(_DIGEST_WORDS))
 
 
-def agree_decode_step_contract(
+_CONTRACT_BIT_FATAL = 1 << 0
+_CONTRACT_BIT_REJECTED = 1 << 1
+_CONTRACT_BIT_OVERFLOW = 1 << 2
+_CONTRACT_ROWS_SHIFT = 3
+_CONTRACT_ROWS_INV_SHIFT = 33
+_CONTRACT_ROWS_BITS = 30
+_CONTRACT_ROWS_MASK = (1 << _CONTRACT_ROWS_BITS) - 1
+_CONTRACT_DIGEST_BITS = 31
+_CONTRACT_DIGEST_MASK = (1 << _CONTRACT_DIGEST_BITS) - 1
+
+
+def _splitmix64_mix(val: int) -> int:
+    z = (val + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+    return (z ^ (z >> 31)) & 0xFFFFFFFFFFFFFFFF
+
+
+_STEP_CONTRACT_COMPACT_NUMEL = 3
+
+
+def step_contract_compact_scratch_numel() -> int:
+    """Return int64 element count for compact BOR decode step contract agreement (3 words)."""
+    return _STEP_CONTRACT_COMPACT_NUMEL
+
+
+def _fold_sha256_hex_62b(digest: str) -> tuple[int, int]:
+    """Fold all 256 bits of a validated 64-char hex SHA-256 digest into two 31-bit halves (62 bits total)."""
+    h0 = int(digest[0:16], 16)
+    h1 = int(digest[16:32], 16)
+    h2 = int(digest[32:48], 16)
+    h3 = int(digest[48:64], 16)
+    s0 = _splitmix64_mix(h0 ^ _splitmix64_mix(h1))
+    s1 = _splitmix64_mix(s0 ^ h2 ^ _splitmix64_mix(h3))
+    s2 = _splitmix64_mix(s1 ^ h0 ^ _splitmix64_mix(h2))
+    return s1 & _CONTRACT_DIGEST_MASK, s2 & _CONTRACT_DIGEST_MASK
+
+
+def _agree_decode_step_contract_legacy_i32(
     accepted,
     rows,
     digest,
@@ -187,7 +225,6 @@ def agree_decode_step_contract(
     scratch=None,
     local_error=None,
 ):
-    """Agree step eligibility, ordered SHA-256 digest, and equal row count in one int32 all_reduce."""
     valid_digest = (
         isinstance(digest, str) and len(digest) == 64 and all(character in "0123456789abcdef" for character in digest)
     )
@@ -211,7 +248,7 @@ def agree_decode_step_contract(
         row_val = 0
         words = [0] * _DIGEST_WORDS
     payload = [status, row_val, -row_val, *words, *(-word for word in words)]
-    if _usable_scratch(scratch):
+    if _usable_scratch(scratch) and scratch.dtype == torch.int32 and scratch.numel() == len(payload):
         values = scratch
         values.copy_(torch.tensor(payload, dtype=torch.int32))
     else:
@@ -230,6 +267,125 @@ def agree_decode_step_contract(
     if not (digest_ok and rows_ok):
         return False, 0
     return True, int(max_rows)
+
+
+def agree_decode_step_contract(
+    accepted,
+    rows,
+    digest,
+    max_rows_per_source,
+    max_total_rows,
+    world,
+    device,
+    group,
+    *,
+    scratch=None,
+    local_error=None,
+    compact_bor: bool = False,
+):
+    """Agree step eligibility, ordered SHA-256 digest, and equal row count in one all_reduce.
+
+    Protocol selection is controlled strictly by ``compact_bor`` (never by rank-local
+    ``scratch`` properties) so all ranks always enter the identical collective protocol.
+    When ``compact_bor=True``, uses a 3-word non-negative ``int64`` dual-rail ``ReduceOp.BOR``
+    collective (30-bit rows + 62-bit SHA-256 digest, ~3x faster on Gloo) with automatic
+    symmetric fallback to legacy 35-word ``int32`` MAX if ``rows >= 2^30``.
+    """
+    target_dev = torch.device(device)
+    if not bool(compact_bor):
+        return _agree_decode_step_contract_legacy_i32(
+            accepted,
+            rows,
+            digest,
+            max_rows_per_source,
+            max_total_rows,
+            world,
+            target_dev,
+            group,
+            scratch=scratch,
+            local_error=local_error,
+        )
+
+    valid_digest = (
+        isinstance(digest, str) and len(digest) == 64 and all(character in "0123456789abcdef" for character in digest)
+    )
+    valid_rows = (
+        not isinstance(rows, bool)
+        and isinstance(rows, int)
+        and 1 <= rows <= max_rows_per_source
+        and rows * world <= max_total_rows
+        and rows < 2**31
+    )
+    w0 = 0
+    w1 = 0
+    w2 = 0
+    if local_error is not None:
+        w0 = _CONTRACT_BIT_FATAL
+    elif accepted is True and valid_digest and valid_rows:
+        if rows > _CONTRACT_ROWS_MASK:
+            w0 = _CONTRACT_BIT_OVERFLOW
+        else:
+            w0 = (rows << _CONTRACT_ROWS_SHIFT) | (((~rows) & _CONTRACT_ROWS_MASK) << _CONTRACT_ROWS_INV_SHIFT)
+            d_lo31, d_hi31 = _fold_sha256_hex_62b(digest)
+            w1 = d_lo31 | (((~d_lo31) & _CONTRACT_DIGEST_MASK) << _CONTRACT_DIGEST_BITS)
+            w2 = d_hi31 | (((~d_hi31) & _CONTRACT_DIGEST_MASK) << _CONTRACT_DIGEST_BITS)
+    else:
+        w0 = _CONTRACT_BIT_REJECTED
+
+    if (
+        _usable_scratch(scratch)
+        and scratch.dtype == torch.int64
+        and scratch.numel() == _STEP_CONTRACT_COMPACT_NUMEL
+        and scratch.device == target_dev
+    ):
+        values = scratch
+        values[0] = w0
+        values[1] = w1
+        values[2] = w2
+    else:
+        values = torch.tensor([w0, w1, w2], dtype=torch.int64, device=target_dev)
+    dist.all_reduce(values, op=dist.ReduceOp.BOR, group=group)
+    rw0, rw1, rw2 = _to_int_list(values)
+    if rw0 & _CONTRACT_BIT_FATAL:
+        raise MegaKernelCollectiveError(
+            "step contract coordination failed on at least one rank; abort job"
+        ) from local_error
+    if rw0 & _CONTRACT_BIT_OVERFLOW:
+        return _agree_decode_step_contract_legacy_i32(
+            accepted,
+            rows,
+            digest,
+            max_rows_per_source,
+            max_total_rows,
+            world,
+            target_dev,
+            group,
+            scratch=None,
+            local_error=local_error,
+        )
+    if rw0 & _CONTRACT_BIT_REJECTED:
+        return False, 0
+    r_hi = (rw0 >> _CONTRACT_ROWS_SHIFT) & _CONTRACT_ROWS_MASK
+    r_lo = (rw0 >> _CONTRACT_ROWS_INV_SHIFT) & _CONTRACT_ROWS_MASK
+    d1_hi = rw1 & _CONTRACT_DIGEST_MASK
+    d1_lo = (rw1 >> _CONTRACT_DIGEST_BITS) & _CONTRACT_DIGEST_MASK
+    d2_hi = rw2 & _CONTRACT_DIGEST_MASK
+    d2_lo = (rw2 >> _CONTRACT_DIGEST_BITS) & _CONTRACT_DIGEST_MASK
+    rows_ok = (
+        (r_hi & r_lo) == 0
+        and (r_hi | r_lo) == _CONTRACT_ROWS_MASK
+        and 1 <= r_hi <= max_rows_per_source
+        and r_hi * world <= max_total_rows
+    )
+    digest_ok = (
+        (d1_hi & d1_lo) == 0
+        and (d1_hi | d1_lo) == _CONTRACT_DIGEST_MASK
+        and (d2_hi & d2_lo) == 0
+        and (d2_hi | d2_lo) == _CONTRACT_DIGEST_MASK
+    )
+    if not (rows_ok and digest_ok):
+        return False, 0
+    return True, int(r_hi)
 
 
 def validate_dp_tp_ep_topology(
@@ -551,7 +707,51 @@ def _pack_dp_unified_payload(
         return payload, exc
 
 
-def agree_dp_step_unified(
+def dp_unified_compact_scratch_numel(dp_size: int, tp_size: int) -> int:
+    """Return int64 element count for compact BOR DP-unified step agreement (1 if TP=1 else 1 + 2 * dp_size)."""
+    if type(dp_size) is not int or type(tp_size) is not int or dp_size < 1 or tp_size < 1:
+        raise ValueError("dp_size and tp_size must be positive integers")
+    return 1 if tp_size == 1 else 1 + 2 * dp_size
+
+
+_COMPACT_BIT_FATAL = 1 << 0
+_COMPACT_BIT_REJECTED = 1 << 1
+_COMPACT_BIT_ANY_DUMMY = 1 << 2
+_COMPACT_BIT_ANY_ACTIVE = 1 << 3
+_COMPACT_BIT_NEED_SYNC = 1 << 4
+_COMPACT_BIT_ANY_FULL_PLAN = 1 << 5
+_COMPACT_BIT_GEOM_OVERFLOW = 1 << 6
+_COMPACT_GEOM_SHIFT = 7
+_COMPACT_GEOM_INV_SHIFT = 35
+_COMPACT_GEOM_BITS = 28
+_COMPACT_GEOM_MASK = (1 << _COMPACT_GEOM_BITS) - 1
+_COMPACT_MAX_ROWS = 1023
+_COMPACT_MAX_TPR = 15
+_COMPACT_MAX_PADDED = 4095
+_COMPACT_ROLE_DUMMY = 1 << 0
+_COMPACT_ROLE_ACTIVE = 1 << 1
+_COMPACT_ROLE_BOTH = _COMPACT_ROLE_DUMMY | _COMPACT_ROLE_ACTIVE
+_COMPACT_FP_SHIFT = 2
+_COMPACT_FP_INV_SHIFT = 32
+_COMPACT_FP_LO_BITS = 30
+_COMPACT_FP_LO_MASK = (1 << _COMPACT_FP_LO_BITS) - 1
+_COMPACT_FP_HI_BITS = 21
+_COMPACT_FP_HI_MASK = (1 << _COMPACT_FP_HI_BITS) - 1
+_COMPACT_DP_W1_BITS = 31
+_COMPACT_DP_W1_MASK = (1 << _COMPACT_DP_W1_BITS) - 1
+_COMPACT_DP_AR_SHIFT = _COMPACT_FP_HI_BITS
+
+
+def _fold_tp_fingerprint_51b(words: Sequence[int]) -> tuple[int, int]:
+    """Fold all 8 validated uint16 TP fingerprint words into (30-bit, 21-bit) avalanche halves (51 bits total)."""
+    lo64 = words[0] | (words[1] << 16) | (words[2] << 32) | (words[3] << 48)
+    hi64 = words[4] | (words[5] << 16) | (words[6] << 32) | (words[7] << 48)
+    m0 = _splitmix64_mix(lo64 ^ _splitmix64_mix(hi64))
+    m1 = _splitmix64_mix(m0 ^ hi64 ^ _splitmix64_mix(lo64))
+    return m0 & _COMPACT_FP_LO_MASK, m1 & _COMPACT_FP_HI_MASK
+
+
+def _agree_dp_step_unified_legacy_i32(
     *,
     is_dummy: bool,
     accepted: bool,
@@ -565,30 +765,28 @@ def agree_dp_step_unified(
     dp_size: int,
     tp_size: int,
     dp_rank: int,
-    device,
+    target_dev: torch.device,
     ep_group,
-    need_sync_status: bool = True,
-    has_full_plan: bool = False,
-    tp_fingerprint_words: Sequence[int] | None = None,
-    scratch=None,
-    local_error: Exception | None = None,
+    need_sync_status: bool,
+    has_full_plan: bool,
+    tp_fingerprint_words: Sequence[int] | None,
+    scratch,
+    local_error: Exception | None,
+    actual_rows: int | None = None,
 ) -> DpUnifiedStepDecision:
-    """Agree dummy/active status, replay sync policy, cross-EP geometry, and per-DP TP batch equality in ONE EP Gloo."""
+    """Legacy int32 MAX all-reduce path for unified DP step agreement."""
+    eff_accepted = accepted
     if (
-        type(world) is not int
-        or type(dp_size) is not int
-        or type(tp_size) is not int
-        or type(dp_rank) is not int
-        or dp_size < 1
-        or tp_size < 1
-        or dp_size * tp_size != world
-        or not 0 <= dp_rank < dp_size
+        eff_accepted is True
+        and not is_dummy
+        and actual_rows is not None
+        and (type(actual_rows) is not int or not (type(rows) is int and 1 <= actual_rows <= rows))
     ):
-        raise ValueError("invalid DP x TP = EP topology parameters for agree_dp_step_unified")
+        eff_accepted = False
     numel = dp_unified_step_scratch_numel(dp_size, tp_size)
     payload, pack_error = _pack_dp_unified_payload(
         is_dummy=is_dummy,
-        accepted=accepted,
+        accepted=eff_accepted,
         execution_mode=execution_mode,
         rows=rows,
         tokens_per_req=tokens_per_req,
@@ -604,7 +802,6 @@ def agree_dp_step_unified(
         tp_fingerprint_words=tp_fingerprint_words,
         local_error=local_error,
     )
-    target_dev = torch.device(device)
     if (
         _usable_scratch(scratch)
         and scratch.numel() == numel
@@ -663,6 +860,288 @@ def agree_dp_step_unified(
                 if not ((0 <= hi <= 0xFFFF or hi == _DUMMY_TP_ROLE_WORD) and hi == -neg_lo):
                     return DpUnifiedStepDecision(False, 0, any_dummy, any_active, global_need_sync, any_full_plan)
     return DpUnifiedStepDecision(True, int(rows_hi), any_dummy, any_active, global_need_sync, any_full_plan)
+
+
+def _pack_dp_unified_compact_bor(
+    *,
+    is_dummy: bool,
+    accepted: bool,
+    execution_mode: str,
+    rows: int,
+    tokens_per_req: int,
+    padded_tokens: int,
+    max_rows_per_source: int,
+    max_total_rows: int,
+    world: int,
+    dp_size: int,
+    tp_size: int,
+    dp_rank: int,
+    need_sync_status: bool,
+    has_full_plan: bool,
+    tp_fingerprint_words: Sequence[int] | None,
+    local_error: Exception | None,
+    actual_rows: int | None = None,
+) -> tuple[list[int], Exception | None]:
+    """Pack non-negative 63-bit int64 dual-rail BOR words (1 if TP=1 else 1 + 2 * dp_size)."""
+    compact_numel = dp_unified_compact_scratch_numel(dp_size, tp_size)
+    words = [0] * compact_numel
+    w0 = _COMPACT_BIT_ANY_DUMMY if bool(is_dummy) else _COMPACT_BIT_ANY_ACTIVE
+    if bool(need_sync_status):
+        w0 |= _COMPACT_BIT_NEED_SYNC
+    if bool(has_full_plan):
+        w0 |= _COMPACT_BIT_ANY_FULL_PLAN
+    if local_error is not None:
+        words[0] = w0 | _COMPACT_BIT_FATAL
+        return words, local_error
+    dp_base = 1 + 2 * dp_rank
+    if tp_size > 1:
+        words[dp_base] = _COMPACT_ROLE_DUMMY if bool(is_dummy) else _COMPACT_ROLE_ACTIVE
+    if accepted is not True or (is_dummy and (execution_mode != "full_graph" or tokens_per_req != 1)):
+        words[0] = w0 | _COMPACT_BIT_REJECTED
+        return words, None
+    try:
+        mode_code = _EXEC_MODE_TO_CODE.get(execution_mode)
+        valid_geom = (
+            mode_code is not None
+            and _valid_int32_pos(rows)
+            and _valid_int32_pos(tokens_per_req)
+            and _valid_int32_pos(padded_tokens)
+            and rows <= max_rows_per_source
+            and rows * world <= max_total_rows
+        )
+        if not valid_geom:
+            words[0] = w0 | _COMPACT_BIT_REJECTED
+            return words, None
+        ar_enc = 0
+        if not is_dummy and actual_rows is not None:
+            if type(actual_rows) is not int or not 1 <= actual_rows <= rows:
+                words[0] = w0 | _COMPACT_BIT_REJECTED
+                return words, None
+            ar_enc = actual_rows
+        words_checked: list[int] | None = None
+        if tp_size > 1:
+            if tp_fingerprint_words is None or len(tp_fingerprint_words) != _DP_TP_DIGEST_WORDS:
+                words[0] = w0 | _COMPACT_BIT_REJECTED
+                return words, None
+            words_checked = []
+            for w in tp_fingerprint_words:
+                if is_dummy:
+                    if type(w) is not int or w != _DUMMY_TP_ROLE_WORD:
+                        raise ValueError(f"invalid dummy TP role word: {w!r}")
+                elif type(w) is not int or not 0 <= w <= 0xFFFF:
+                    raise ValueError(f"invalid TP fingerprint word: {w!r}")
+                words_checked.append(w)
+        assert mode_code is not None
+        if (
+            rows > _COMPACT_MAX_ROWS
+            or tokens_per_req > _COMPACT_MAX_TPR
+            or padded_tokens > _COMPACT_MAX_PADDED
+            or ar_enc > _COMPACT_MAX_ROWS
+        ):
+            words[0] = w0 | _COMPACT_BIT_GEOM_OVERFLOW
+            return words, None
+        geom = (mode_code << 26) | (rows << 16) | (tokens_per_req << 12) | padded_tokens
+        w0 |= (geom << _COMPACT_GEOM_SHIFT) | (((~geom) & _COMPACT_GEOM_MASK) << _COMPACT_GEOM_INV_SHIFT)
+        if words_checked is not None and not is_dummy:
+            fp_lo30, fp_hi21 = _fold_tp_fingerprint_51b(words_checked)
+            words[dp_base] |= (fp_lo30 << _COMPACT_FP_SHIFT) | (
+                ((~fp_lo30) & _COMPACT_FP_LO_MASK) << _COMPACT_FP_INV_SHIFT
+            )
+            w1_payload = (ar_enc << _COMPACT_DP_AR_SHIFT) | fp_hi21
+            words[dp_base + 1] = w1_payload | (((~w1_payload) & _COMPACT_DP_W1_MASK) << _COMPACT_DP_W1_BITS)
+        words[0] = w0
+        return words, None
+    except Exception as exc:
+        words = [0] * compact_numel
+        words[0] = w0 | _COMPACT_BIT_FATAL
+        return words, exc
+
+
+def agree_dp_step_unified(
+    *,
+    is_dummy: bool,
+    accepted: bool,
+    execution_mode: str,
+    rows: int,
+    tokens_per_req: int,
+    padded_tokens: int,
+    max_rows_per_source: int,
+    max_total_rows: int,
+    world: int,
+    dp_size: int,
+    tp_size: int,
+    dp_rank: int,
+    device,
+    ep_group,
+    need_sync_status: bool = True,
+    has_full_plan: bool = False,
+    tp_fingerprint_words: Sequence[int] | None = None,
+    scratch=None,
+    local_error: Exception | None = None,
+    compact_bor: bool = False,
+    actual_rows: int | None = None,
+) -> DpUnifiedStepDecision:
+    """Agree dummy/active status, replay sync policy, cross-EP geometry, and per-DP TP batch equality in ONE EP Gloo.
+
+    Protocol selection is controlled strictly by ``compact_bor`` (never by rank-local ``scratch``
+    properties) so all ranks always enter the identical collective protocol. When ``compact_bor=True``,
+    packs consensus into ``1`` (TP=1) or ``1 + 2 * dp_size`` (TP>1) non-negative ``int64`` dual-rail
+    ``ReduceOp.BOR`` words (51-bit BLAKE2b fingerprint + exact 10-bit unhashed ``actual_rows`` per DP
+    replica), with zero-asymmetry lockstep fallback to legacy ``int32`` MAX on geometry overflow.
+    """
+    if (
+        type(world) is not int
+        or type(dp_size) is not int
+        or type(tp_size) is not int
+        or type(dp_rank) is not int
+        or dp_size < 1
+        or tp_size < 1
+        or dp_size * tp_size != world
+        or not 0 <= dp_rank < dp_size
+    ):
+        raise ValueError("invalid DP x TP = EP topology parameters for agree_dp_step_unified")
+    target_dev = torch.device(device)
+    if not bool(compact_bor):
+        return _agree_dp_step_unified_legacy_i32(
+            is_dummy=is_dummy,
+            accepted=accepted,
+            execution_mode=execution_mode,
+            rows=rows,
+            tokens_per_req=tokens_per_req,
+            padded_tokens=padded_tokens,
+            max_rows_per_source=max_rows_per_source,
+            max_total_rows=max_total_rows,
+            world=world,
+            dp_size=dp_size,
+            tp_size=tp_size,
+            dp_rank=dp_rank,
+            target_dev=target_dev,
+            ep_group=ep_group,
+            need_sync_status=need_sync_status,
+            has_full_plan=has_full_plan,
+            tp_fingerprint_words=tp_fingerprint_words,
+            scratch=scratch,
+            local_error=local_error,
+            actual_rows=actual_rows,
+        )
+
+    compact_numel = dp_unified_compact_scratch_numel(dp_size, tp_size)
+    words, pack_error = _pack_dp_unified_compact_bor(
+        is_dummy=is_dummy,
+        accepted=accepted,
+        execution_mode=execution_mode,
+        rows=rows,
+        tokens_per_req=tokens_per_req,
+        padded_tokens=padded_tokens,
+        max_rows_per_source=max_rows_per_source,
+        max_total_rows=max_total_rows,
+        world=world,
+        dp_size=dp_size,
+        tp_size=tp_size,
+        dp_rank=dp_rank,
+        need_sync_status=need_sync_status,
+        has_full_plan=has_full_plan,
+        tp_fingerprint_words=tp_fingerprint_words,
+        local_error=local_error,
+        actual_rows=actual_rows,
+    )
+    if (
+        _usable_scratch(scratch)
+        and scratch.dtype == torch.int64
+        and scratch.numel() == compact_numel
+        and scratch.device == target_dev
+    ):
+        values = scratch
+        for idx, val in enumerate(words):
+            values[idx] = val
+    else:
+        values = torch.tensor(words, dtype=torch.int64, device=target_dev)
+    dist.all_reduce(values, op=dist.ReduceOp.BOR, group=ep_group)
+    reduced = _to_int_list(values)
+    rw0 = reduced[0]
+    if rw0 & _COMPACT_BIT_FATAL:
+        raise MegaKernelCollectiveError(
+            "unified DP step coordination failed on at least one rank; abort job"
+        ) from pack_error
+    if rw0 & _COMPACT_BIT_GEOM_OVERFLOW:
+        return _agree_dp_step_unified_legacy_i32(
+            is_dummy=is_dummy,
+            accepted=accepted,
+            execution_mode=execution_mode,
+            rows=rows,
+            tokens_per_req=tokens_per_req,
+            padded_tokens=padded_tokens,
+            max_rows_per_source=max_rows_per_source,
+            max_total_rows=max_total_rows,
+            world=world,
+            dp_size=dp_size,
+            tp_size=tp_size,
+            dp_rank=dp_rank,
+            target_dev=target_dev,
+            ep_group=ep_group,
+            need_sync_status=need_sync_status,
+            has_full_plan=has_full_plan,
+            tp_fingerprint_words=tp_fingerprint_words,
+            scratch=None,
+            local_error=local_error,
+            actual_rows=actual_rows,
+        )
+    if tp_size > 1:
+        for d in range(dp_size):
+            if (reduced[1 + 2 * d] & _COMPACT_ROLE_BOTH) == _COMPACT_ROLE_BOTH:
+                raise MegaKernelCollectiveError(
+                    f"TP ranks within DP replica {d} disagreed on dummy_run role; abort job"
+                )
+    any_dummy = bool(rw0 & _COMPACT_BIT_ANY_DUMMY)
+    any_active = bool(rw0 & _COMPACT_BIT_ANY_ACTIVE)
+    global_need_sync = bool(rw0 & _COMPACT_BIT_NEED_SYNC)
+    any_full_plan = bool(rw0 & _COMPACT_BIT_ANY_FULL_PLAN)
+    if (rw0 & _COMPACT_BIT_REJECTED) or not any_active:
+        return DpUnifiedStepDecision(False, 0, any_dummy, any_active, global_need_sync, any_full_plan)
+    g_hi = (rw0 >> _COMPACT_GEOM_SHIFT) & _COMPACT_GEOM_MASK
+    g_lo = (rw0 >> _COMPACT_GEOM_INV_SHIFT) & _COMPACT_GEOM_MASK
+    if (g_hi & g_lo) != 0 or (g_hi | g_lo) != _COMPACT_GEOM_MASK:
+        return DpUnifiedStepDecision(False, 0, any_dummy, any_active, global_need_sync, any_full_plan)
+    mode_code = (g_hi >> 26) & 0x3
+    rows_val = (g_hi >> 16) & 0x3FF
+    tpr_val = (g_hi >> 12) & 0xF
+    pad_val = g_hi & 0xFFF
+    geom_ok = (
+        mode_code in (1, 2, 3)
+        and (not any_dummy or (mode_code == _EXEC_MODE_TO_CODE["full_graph"] and tpr_val == 1))
+        and 1 <= rows_val <= max_rows_per_source
+        and rows_val * world <= max_total_rows
+        and 1 <= tpr_val <= _COMPACT_MAX_TPR
+        and 1 <= pad_val <= _COMPACT_MAX_PADDED
+    )
+    if not geom_ok:
+        return DpUnifiedStepDecision(False, 0, any_dummy, any_active, global_need_sync, any_full_plan)
+    if tp_size > 1:
+        for d in range(dp_size):
+            wd0 = reduced[1 + 2 * d]
+            wd1 = reduced[1 + 2 * d + 1]
+            role = wd0 & _COMPACT_ROLE_BOTH
+            if role == _COMPACT_ROLE_DUMMY:
+                if (wd0 >> _COMPACT_FP_SHIFT) != 0 or wd1 != 0:
+                    return DpUnifiedStepDecision(False, 0, any_dummy, any_active, global_need_sync, any_full_plan)
+            elif role == _COMPACT_ROLE_ACTIVE:
+                fp_hi = (wd0 >> _COMPACT_FP_SHIFT) & _COMPACT_FP_LO_MASK
+                fp_lo = (wd0 >> _COMPACT_FP_INV_SHIFT) & _COMPACT_FP_LO_MASK
+                w1_hi = wd1 & _COMPACT_DP_W1_MASK
+                w1_lo = (wd1 >> _COMPACT_DP_W1_BITS) & _COMPACT_DP_W1_MASK
+                if (
+                    (fp_hi & fp_lo) != 0
+                    or (fp_hi | fp_lo) != _COMPACT_FP_LO_MASK
+                    or (w1_hi & w1_lo) != 0
+                    or (w1_hi | w1_lo) != _COMPACT_DP_W1_MASK
+                ):
+                    return DpUnifiedStepDecision(False, 0, any_dummy, any_active, global_need_sync, any_full_plan)
+                ar_val = (w1_hi >> _COMPACT_DP_AR_SHIFT) & _COMPACT_MAX_ROWS
+                if ar_val > rows_val:
+                    return DpUnifiedStepDecision(False, 0, any_dummy, any_active, global_need_sync, any_full_plan)
+            else:
+                return DpUnifiedStepDecision(False, 0, any_dummy, any_active, global_need_sync, any_full_plan)
+    return DpUnifiedStepDecision(True, int(rows_val), any_dummy, any_active, global_need_sync, any_full_plan)
 
 
 def digest_agreement(raw, device, group, phase):

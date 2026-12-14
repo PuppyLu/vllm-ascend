@@ -12,7 +12,7 @@ from vllm_ascend.models.glm5next.mega_kernel_collectives import (
     agree_dp_step_unified,
     agree_dp_tp_ep_topology,
     agree_or_abort,
-    dp_unified_step_scratch_numel,
+    dp_unified_compact_scratch_numel,
     validate_dp_tp_ep_topology,
 )
 
@@ -82,7 +82,7 @@ def install_decode_step_trace(runner, gate, config, *, group_agreed):
 
         else:
             trace_scratch = torch.zeros(
-                dp_unified_step_scratch_numel(dp_size, tp_size), dtype=torch.int32, device=control_device
+                dp_unified_compact_scratch_numel(dp_size, tp_size), dtype=torch.int64, device=control_device
             )
 
             def agree_trace_dp_unified(
@@ -96,6 +96,7 @@ def install_decode_step_trace(runner, gate, config, *, group_agreed):
                 need_sync_status=True,
                 has_full_plan=False,
                 tp_fingerprint_words=None,
+                actual_rows=None,
                 local_error=None,
             ):
                 return agree_dp_step_unified(
@@ -118,6 +119,8 @@ def install_decode_step_trace(runner, gate, config, *, group_agreed):
                     tp_fingerprint_words=tp_fingerprint_words,
                     scratch=trace_scratch,
                     local_error=local_error,
+                    compact_bor=True,
+                    actual_rows=actual_rows,
                 )
 
             gate.set_dp_unified_agreement(agree_trace_dp_unified, tp_size=tp_size)

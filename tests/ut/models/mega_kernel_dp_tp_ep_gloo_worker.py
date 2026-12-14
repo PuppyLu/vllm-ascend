@@ -714,6 +714,229 @@ def _worker(rank: int, world_size: int, tp_size: int, store_file: str, header_pa
             )
             assert dec_tp_bad.accepted is False, (rank, dec_tp_bad)
 
+        # 6a-compact. Compact BOR int64 agree_dp_step_unified & agree_decode_step_contract on real Gloo (M7 H2/H4/02/04)
+        compact_numel = coord_mod.dp_unified_compact_scratch_numel(dp_size, tp_size)
+        assert compact_numel == (1 if tp_size == 1 else 1 + 2 * dp_size)
+        compact_scratch = torch.zeros(compact_numel, dtype=torch.int64, device=dev)
+        # M7-04: Mix scratch types & inference_mode across ranks with explicit compact_bor=True -> ZERO deadlock!
+        if rank % 3 == 0:
+            mixed_scratch = compact_scratch
+        elif rank % 3 == 1:
+            mixed_scratch = None
+        else:
+            mixed_scratch = torch.zeros(coord_mod.dp_unified_step_scratch_numel(dp_size, tp_size), dtype=torch.int32)
+        with torch.inference_mode(rank == world_size - 1):
+            dec_c_ok = coord_mod.agree_dp_step_unified(
+                is_dummy=False,
+                accepted=True,
+                execution_mode="full_graph",
+                rows=16,
+                tokens_per_req=1,
+                padded_tokens=16,
+                max_rows_per_source=64,
+                max_total_rows=64 * world_size,
+                world=world_size,
+                dp_size=dp_size,
+                tp_size=tp_size,
+                dp_rank=dp_rank,
+                device=dev,
+                ep_group=control,
+                need_sync_status=(rank == world_size - 1),
+                has_full_plan=True,
+                tp_fingerprint_words=my_fp if tp_size > 1 else None,
+                scratch=mixed_scratch,
+                compact_bor=True,
+                actual_rows=2,
+            )
+        assert dec_c_ok == coord_mod.DpUnifiedStepDecision(True, 16, False, True, True, True), (rank, dec_c_ok)
+        # Active DP0 + Dummy DP1 FULL T=1
+        is_dummy_dp = dp_rank == 1
+        dec_c_dummy = coord_mod.agree_dp_step_unified(
+            is_dummy=is_dummy_dp,
+            accepted=True,
+            execution_mode="full_graph",
+            rows=16,
+            tokens_per_req=1,
+            padded_tokens=16,
+            max_rows_per_source=64,
+            max_total_rows=64 * world_size,
+            world=world_size,
+            dp_size=dp_size,
+            tp_size=tp_size,
+            dp_rank=dp_rank,
+            device=dev,
+            ep_group=control,
+            need_sync_status=False,
+            has_full_plan=True,
+            tp_fingerprint_words=(
+                (coord_mod.DUMMY_DP_TP_FINGERPRINT_WORDS if is_dummy_dp else my_fp) if tp_size > 1 else None
+            ),
+            scratch=compact_scratch,
+            compact_bor=True,
+            actual_rows=0 if is_dummy_dp else 2,
+        )
+        assert dec_c_dummy == coord_mod.DpUnifiedStepDecision(True, 16, True, True, False, True), (rank, dec_c_dummy)
+        # Zero-asymmetry lockstep geometry overflow fallback (rows=1024 > 1023 on all ranks -> accepted!)
+        dec_c_ovf_ok = coord_mod.agree_dp_step_unified(
+            is_dummy=False,
+            accepted=True,
+            execution_mode="full_graph",
+            rows=1024,
+            tokens_per_req=1,
+            padded_tokens=1024,
+            max_rows_per_source=2048,
+            max_total_rows=2048 * world_size,
+            world=world_size,
+            dp_size=dp_size,
+            tp_size=tp_size,
+            dp_rank=dp_rank,
+            device=dev,
+            ep_group=control,
+            need_sync_status=False,
+            has_full_plan=True,
+            tp_fingerprint_words=my_fp if tp_size > 1 else None,
+            scratch=compact_scratch,
+            compact_bor=True,
+            actual_rows=1024,
+        )
+        assert dec_c_ovf_ok.accepted is True and dec_c_ovf_ok.rows == 1024, (rank, dec_c_ovf_ok)
+        # Asymmetric overflow (only rank 0 has rows=1024, peers have rows=16) -> all enter fallback & cleanly reject!
+        dec_c_ovf_bad = coord_mod.agree_dp_step_unified(
+            is_dummy=False,
+            accepted=True,
+            execution_mode="full_graph",
+            rows=1024 if rank == 0 else 16,
+            tokens_per_req=1,
+            padded_tokens=1024 if rank == 0 else 16,
+            max_rows_per_source=2048,
+            max_total_rows=2048 * world_size,
+            world=world_size,
+            dp_size=dp_size,
+            tp_size=tp_size,
+            dp_rank=dp_rank,
+            device=dev,
+            ep_group=control,
+            need_sync_status=False,
+            has_full_plan=True,
+            tp_fingerprint_words=my_fp if tp_size > 1 else None,
+            scratch=compact_scratch,
+            compact_bor=True,
+            actual_rows=1024 if rank == 0 else 16,
+        )
+        assert dec_c_ovf_bad.accepted is False, (rank, dec_c_ovf_bad)
+        if tp_size > 1:
+            bad_fp_c = (
+                coord_mod.compute_tp_batch_fingerprint_words(
+                    2, ["b0", "bZ"], np.full(2, 20, dtype=np.int64), np.ones(2, dtype=np.int32)
+                )
+                if rank == world_size - 1
+                else my_fp
+            )
+            dec_c_tp_bad = coord_mod.agree_dp_step_unified(
+                is_dummy=False,
+                accepted=True,
+                execution_mode="full_graph",
+                rows=16,
+                tokens_per_req=1,
+                padded_tokens=16,
+                max_rows_per_source=64,
+                max_total_rows=64 * world_size,
+                world=world_size,
+                dp_size=dp_size,
+                tp_size=tp_size,
+                dp_rank=dp_rank,
+                device=dev,
+                ep_group=control,
+                need_sync_status=False,
+                has_full_plan=True,
+                tp_fingerprint_words=bad_fp_c,
+                scratch=compact_scratch,
+                compact_bor=True,
+                actual_rows=2,
+            )
+            assert dec_c_tp_bad.accepted is False, (rank, dec_c_tp_bad)
+            # M7-02: Forged identical tp_fingerprint_words with differing actual_rows MUST reject deterministically!
+            dec_c_ar_bad = coord_mod.agree_dp_step_unified(
+                is_dummy=False,
+                accepted=True,
+                execution_mode="full_graph",
+                rows=4,
+                tokens_per_req=1,
+                padded_tokens=4,
+                max_rows_per_source=64,
+                max_total_rows=64 * world_size,
+                world=world_size,
+                dp_size=dp_size,
+                tp_size=tp_size,
+                dp_rank=dp_rank,
+                device=dev,
+                ep_group=control,
+                need_sync_status=False,
+                has_full_plan=True,
+                tp_fingerprint_words=my_fp,
+                scratch=compact_scratch,
+                compact_bor=True,
+                actual_rows=4 if (dp_rank == 0 and tp_rank == 1) else 3,
+            )
+            assert dec_c_ar_bad.accepted is False, (rank, dec_c_ar_bad)
+            # CR-16: dummy_run role mismatch within DP0 MUST raise MegaKernelCollectiveError even if accepted=False!
+            caught_c_role = False
+            try:
+                coord_mod.agree_dp_step_unified(
+                    is_dummy=(dp_rank == 0 and tp_rank == 1),
+                    accepted=False,
+                    execution_mode="full_graph",
+                    rows=16,
+                    tokens_per_req=1,
+                    padded_tokens=16,
+                    max_rows_per_source=64,
+                    max_total_rows=64 * world_size,
+                    world=world_size,
+                    dp_size=dp_size,
+                    tp_size=tp_size,
+                    dp_rank=dp_rank,
+                    device=dev,
+                    ep_group=control,
+                    need_sync_status=False,
+                    has_full_plan=True,
+                    tp_fingerprint_words=my_fp,
+                    scratch=compact_scratch,
+                    compact_bor=True,
+                    actual_rows=0 if (dp_rank == 0 and tp_rank == 1) else 2,
+                )
+            except coord_mod.MegaKernelCollectiveError:
+                caught_c_role = True
+            assert caught_c_role, f"rank {rank} compact BOR missed CR-16 dummy role mismatch"
+        # Compact 3x int64 BOR agree_decode_step_contract (mixed scratch & inference_mode safe, 62-bit digest)
+        contract_c_scratch = torch.zeros(3, dtype=torch.int64, device=dev)
+        with torch.inference_mode(rank == 0):
+            ok_cc, rows_cc = coord_mod.agree_decode_step_contract(
+                True,
+                16,
+                "a" * 64,
+                64,
+                64 * world_size,
+                world_size,
+                dev,
+                control,
+                scratch=contract_c_scratch if rank % 2 == 0 else None,
+                compact_bor=True,
+            )
+        assert ok_cc is True and rows_cc == 16
+        ok_cc_bad, rows_cc_bad = coord_mod.agree_decode_step_contract(
+            True,
+            16,
+            ("a" * 63 + "b") if rank == 0 else ("a" * 64),
+            64,
+            64 * world_size,
+            world_size,
+            dev,
+            control,
+            scratch=contract_c_scratch,
+            compact_bor=True,
+        )
+        assert ok_cc_bad is False and rows_cc_bad == 0
+
         # 6b. Full V2 runner lifecycle with unified DP vote + MegaKernelGraphController (DP-01/02/04/05/06/07/12)
         ep_gloo_counts = [0]
         orig_all_reduce = dist.all_reduce

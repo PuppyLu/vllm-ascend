@@ -1026,29 +1026,31 @@ def test_mla_graph_controller_spec_rejection_and_commit_ordering(tmp_path):
         finally:
             bootstrap_mod.uninstall_runner_hooks()
 
-    with pytest.raises(ValueError, match="mla_mode must be integer 1"):
-        _run_bad_cfg({"mla_mode": 0})
+    for bad_mla_mode in (0, 2, True, "1"):
+        with pytest.raises(ValueError, match="mla_mode must be integer 1"):
+            _run_bad_cfg({"mla_mode": bad_mla_mode})
     with pytest.raises(ValueError, match="mla_mode must be integer 1"):
         _run_bad_cfg({"enable_mla": False, "enable_mtp": True, "mla_mode": 0})
     # When both enable_mla and enable_mtp are False, mla_mode is ignored (proceeds past mla_mode validation).
-    with pytest.raises(ValueError, match="single_layer_benchmark requires eager mode"):
-        _run_bad_cfg(
-            {
-                "enable_mla": False,
-                "enable_mtp": False,
-                "mla_mode": 0,
-                "single_layer_benchmark": {
-                    "layer": 4,
-                    "rows": 32,
-                    "warmup": 1,
-                    "samples": 2,
-                    "output": str(tmp_path / "out_kda_only.json"),
-                    "event_stream_join_attested": True,
+    for ignored_mode in (0, "0"):
+        with pytest.raises(ValueError, match="single_layer_benchmark requires eager mode"):
+            _run_bad_cfg(
+                {
+                    "enable_mla": False,
+                    "enable_mtp": False,
+                    "mla_mode": ignored_mode,
+                    "single_layer_benchmark": {
+                        "layer": 4,
+                        "rows": 32,
+                        "warmup": 1,
+                        "samples": 2,
+                        "output": str(tmp_path / f"out_kda_only_{ignored_mode}.json"),
+                        "event_stream_join_attested": True,
+                    },
                 },
-            },
-            cg_name="FULL",
-            enforce_eager=False,
-        )
+                cg_name="FULL",
+                enforce_eager=False,
+            )
     with pytest.raises(ValueError, match="single_layer_benchmark requires eager mode"):
         _run_bad_cfg(
             {

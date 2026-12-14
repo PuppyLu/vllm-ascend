@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Deferred eager-Decode device-event tracing for the verified V2 scheduler.
+"""Deferred Decode device-event tracing for the verified V2 scheduler.
 
 Samples describe a single rank's event stream after input preparation through
-hidden-state return. They exclude logits, sampling and the preceding admission;
-they are not end-to-end latency or cross-device makespan. Event queries never
-synchronize. The caller must verify that output dependencies join the stream.
+hidden-state return across eager and ACLGraph modes. They exclude logits,
+sampling and the preceding admission; they are not end-to-end latency or
+cross-device makespan. Event queries never synchronize. The caller must verify
+that output dependencies join the stream.
 """
 
 from __future__ import annotations
@@ -49,6 +50,7 @@ class V2DecodeStepHook:
         sample_gate=None,
         provisional_sample_gate=None,
         provisional_confirm_register=None,
+        graph_mode_provider=None,
     ):
         if output_dependencies_joined_by_execute_return is not True:
             raise DecodeTraceError("output/communication stream join must be attested")
@@ -58,6 +60,8 @@ class V2DecodeStepHook:
             raise DecodeTraceError("provisional_sample_gate must be callable")
         if provisional_confirm_register is not None and not callable(provisional_confirm_register):
             raise DecodeTraceError("provisional_confirm_register must be callable")
+        if graph_mode_provider is not None and not callable(graph_mode_provider):
+            raise DecodeTraceError("graph_mode_provider must be callable")
         if target_requests is not None and (type(target_requests) is not int or target_requests <= 0):
             raise DecodeTraceError("target request count must be positive")
         if any(type(x) is not int or x <= 0 for x in (sample_limit, max_records)):
@@ -74,6 +78,7 @@ class V2DecodeStepHook:
         self.gate = sample_gate
         self.provisional_gate = provisional_sample_gate
         self.provisional_confirm = provisional_confirm_register
+        self.graph_mode = graph_mode_provider
         self.target = target_requests
         self.sample_limit = sample_limit
         self.max_records = max_records
@@ -169,8 +174,8 @@ class V2DecodeStepHook:
             ctx["calls"] += 1
             if ctx["calls"] != 1:
                 raise DecodeTraceError("multiple preparation calls in one step are unsupported")
-            # The scheduler gate checks CPU request order, counts, prefill,
-            # speculation, eager mode, and rank agreement before returning.
+            # The scheduler gate validates CPU request order, counts, prefill,
+            # execution mode (eager / PIECEWISE / FULL), and rank agreement.
             # Under unified DP > 1, group agreement happens post-prepare_attn
             # before forward/embedding; record a provisional start event here
             # and confirm eligibility + step key when the scheduler frame closes.
@@ -224,6 +229,8 @@ class V2DecodeStepHook:
             start, end = owner.events(runner), owner.events(runner)
             start.record(stream)
             ctx["batch"] = batch
+            raw_mode = owner.graph_mode(runner) if owner.graph_mode is not None else "eager"
+            mode_name = raw_mode if isinstance(raw_mode, str) and raw_mode else "eager"
             ticket = SimpleNamespace(
                 start=start,
                 end=end,
@@ -231,6 +238,7 @@ class V2DecodeStepHook:
                 rank=rank,
                 step=key,
                 count=n,
+                graph_mode=mode_name,
                 provisional=provisional,
                 accepted=confirmed_now,
             )
@@ -243,6 +251,10 @@ class V2DecodeStepHook:
                     resolved = owner.step(runner, sched_out, batch)
                     if not isinstance(resolved, str) or not resolved:
                         raise DecodeTraceError("rank or shared step id is invalid")
+                    if owner.graph_mode is not None:
+                        resolved_mode = owner.graph_mode(runner)
+                        if isinstance(resolved_mode, str) and resolved_mode:
+                            ticket.graph_mode = resolved_mode
                     ticket.step = resolved
                     ticket.accepted = True
 
@@ -280,7 +292,7 @@ class V2DecodeStepHook:
                     "step_id": ticket.step,
                     "rank": ticket.rank,
                     "decode_requests": ticket.count,
-                    "graph_mode": "eager",
+                    "graph_mode": ticket.graph_mode,
                     "elapsed_ms": ms,
                     "boundary": BOUNDARY,
                 }

@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""GLM5Next -> MC2 static weight mapping prototype, vLLM-Ascend ebaaeeec5.
+"""GLM5Next -> MegaKernel static weight mapping (KDA, MLA, and MTP).
 
 Only loaded weights are mapped here; per-step inputs, live states, routes,
-communication groups, MC2 invocation, graph lifetime and refit invalidation
-are the integrator's responsibility. This code has NOT been tested on A3.
-Call only after vLLM's process_weights_after_loading; expert matrices share
-the original contiguous ND [E,K,N] or BF16/INT8 NZ [E,K,N] storage directly.
-Neither form copies an expert bank.
+communication groups, kernel invocation, graph lifetime and refit invalidation
+are the integrator's responsibility.
+Call only after vLLM's process_weights_after_loading; routed expert matrices
+share the original contiguous ND [E,K,N] or BF16/INT8 FRACTAL_NZ [E,K,N]
+storage directly with zero copies.
 """
 
 from __future__ import annotations
@@ -230,17 +230,18 @@ def _known_unquantized_expert(layer):
 
 
 def map_static_weights(layer, *, ep_rank, ep_world, allow_nz=False, expert_postprocessed=False):
-    """Map one real *middle* KDA/MoE/mHC layer's immutable BF16 weights.
+    """Map one real backbone KDA/MoE/mHC layer's immutable weights (first, middle, or final).
 
     The caller must explicitly attest vLLM post-load processing is complete.
-    Accept verified BF16 or Ascend W8A8_DYNAMIC, EP-contiguous experts, no
-    EPLB/PCP/fine-grained projection/sequence parallel. W8A8 uses the
-    pinned official implementation's weight-and-scale semantics; it does not
-    claim support for other asymmetric offset semantics. This is not a
-    validation of numerical parity.
-    Set allow_nz to use torch_npu's official format conversion (not validated
-    here). Checkpoint updates invalidate every returned pointer; recreate only
-    at a safe session boundary and re-run group admission after any refit.
+    Accepts verified BF16 or Ascend W8A8_DYNAMIC INT8 projections and experts,
+    EP-contiguous experts, and no EPLB/PCP/fine-grained projection/sequence
+    parallel. W8A8 uses the official dynamic weight-and-scale semantics (no
+    asymmetric static offset).
+    When allow_nz=True, non-expert NZ tensors are cast to ND via
+    torch_npu.npu_format_cast while native FRACTAL_NZ routed-expert banks are
+    borrowed directly without copying. Checkpoint updates invalidate every
+    returned pointer; recreate only at a safe session boundary and re-run group
+    admission after any refit.
     """
     if type(ep_world) is not int or type(ep_rank) is not int or not 1 <= ep_world <= 256 or not 0 <= ep_rank < ep_world:
         raise WeightContractError("invalid EP rank/world")

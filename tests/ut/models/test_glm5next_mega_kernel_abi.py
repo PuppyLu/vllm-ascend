@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""CPU contract tests; actual device allocation still requires A3 coverage."""
+"""CPU unit tests for the MegaKernel ABI contract and alignment helpers."""
 
 import importlib.util
 import unittest

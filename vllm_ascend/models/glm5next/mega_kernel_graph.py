@@ -428,8 +428,6 @@ class MegaKernelGraphController:
                 if hasattr(backend.session, "reserve_spec_rec_pool"):
                     backend.session.reserve_spec_rec_pool(max_spec_rows, max_tokens_per_req)
 
-    _reserve_spec_pools = _reserve_capture_pools
-
     def _validate_capture_layers(self, padded_rows: int, tokens_per_req: int) -> None:
         del padded_rows
         for layer, backend in self.layer_entries:
@@ -975,7 +973,7 @@ class MegaKernelGraphController:
         return wrapped_factory
 
     def _fast_preflight_replay(self, plan: FullGraphPlan) -> tuple[bool, Any, list[tuple[Any, Any]], Exception | None]:
-        """Minimal-overhead replay preflight for verified direct-live FULL graphs (no D2H or collectives)."""
+        """Minimal-overhead replay preflight for self-contained SSM FULL graphs (direct or in-graph commit)."""
         if not self.gate.is_pure_decode():
             return (
                 False,
@@ -1123,9 +1121,9 @@ class MegaKernelGraphController:
                 raise UnsupportedDecode("missing runtime attention metadata for FULL graph replay")
             step_ctx = SimpleNamespace(attn_metadata=attn_metadata)
             step_cache = self.gate.current_step_cache()
-            target_layers = plan.group_rep_layers if (fast_path and plan.group_rep_layers) else self.layer_entries
+            target_layers = self.layer_entries
             group_refs: dict[Any, Any] = {}
-            # Pass a list so prepare_decode_inputs defers host validation (avoiding .cpu() sync on fast path).
+            # Defer host validation across layers into one batched check at the end of preflight.
             pending_host_checks: list[dict[str, Any]] | None = [] if tokens_per_req == 1 else None
             mla_positions = getattr(self.gate.current_step_batch(), "positions", None)
             if mla_positions is None:
@@ -1206,15 +1204,10 @@ class MegaKernelGraphController:
                                     "during FULL graph replay"
                                 )
                 per_layer_decoded.append((layer, decoded))
-            if not fast_path and pending_host_checks:
+            if pending_host_checks:
                 validate_batched_non_spec_host_checks(pending_host_checks)
         except Exception as exc:
             local_error = exc
-
-        if fast_path:
-            if local_error is not None or not per_layer_decoded:
-                return False, None, [], local_error
-            return True, per_layer_decoded[0][1], per_layer_decoded, None
 
         accepted = coordinate_layer_preflight(
             local_error,

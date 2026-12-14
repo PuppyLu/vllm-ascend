@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Live GLM5Next single-layer paired replay (KDA and MLA); experimental and NOT A3-verified.
+"""Live GLM5Next single-layer paired replay (KDA and MLA) in eager Decode mode.
 
 Call `measure` (KDA) or `measure_mla` (MLA) collectively from every TP/EP rank
 inside the SAME real eager, ordinary Decode forward context, before the layer's
@@ -418,7 +418,7 @@ def _assert_routes(ref, actual, rows, original_indices):
     torch.testing.assert_close(aw_aligned, rw_aligned, rtol=0.03, atol=0.005)
 
 
-def _resolve_fp32_ref_allreduce(world: int, fp32_reference_allreduce: bool | None) -> bool:
+def _resolve_fp32_ref_allreduce(tp_size: int, fp32_reference_allreduce: bool | None) -> bool:
     if fp32_reference_allreduce is not None:
         return bool(fp32_reference_allreduce)
     env = os.environ.get("VLLM_MK_BENCH_FP32_REF_ALLREDUCE")
@@ -428,7 +428,7 @@ def _resolve_fp32_ref_allreduce(world: int, fp32_reference_allreduce: bool | Non
     # (measured up to 0.03125/element at TP=8), whereas MegaKernel accumulates TP
     # in FP32 and rounds once to BF16. Use FP32 reference reduction for untimed
     # accuracy verification at TP > 2 without weakening elementwise tolerances.
-    return world > 2
+    return tp_size > 2
 
 
 @contextlib.contextmanager

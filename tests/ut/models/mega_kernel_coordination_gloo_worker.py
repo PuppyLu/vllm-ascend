@@ -9,7 +9,6 @@ import sys
 import tempfile
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from types import SimpleNamespace as NS
 from unittest.mock import patch
 
 import numpy as np
@@ -213,7 +212,7 @@ def run(rank, rendezvous, world_size):
                 compilation_config=SimpleNamespace(cudagraph_mode=SimpleNamespace(name="NONE")),
             )
 
-            def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc):
+            def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc, num_active_loras=0):
                 if self.inject_error:
                     raise RuntimeError("injected prepare error")
                 return batch
@@ -285,7 +284,7 @@ def run(rank, rendezvous, world_size):
             assert current.capture_routes is previous
         # A missing route-capture API on one rank must abort all participants
         # at preparation, before any peer can launch the fused collective.
-        cap_session = NS(capture_routes=False) if rank != 1 else NS()
+        cap_session = SimpleNamespace(capture_routes=False) if rank != 1 else SimpleNamespace()
         prior = None
         changed = False
         cap_err = None
@@ -354,8 +353,8 @@ def run(rank, rendezvous, world_size):
             n: (28 if n == "stage_limit" else i) if n in abi.INT_ATTR_NAMES else i + 0.5
             for i, n in enumerate(abi.ATTR_NAMES)
         }
-        stream = NS(npu_stream=77, synchronize=lambda: None)
-        fake_npu = NS(current_stream=lambda dev: stream)
+        stream = SimpleNamespace(npu_stream=77, synchronize=lambda: None)
+        fake_npu = SimpleNamespace(current_stream=lambda dev: stream)
         idx_conv = abi.MC2_INPUT_NAMES.index("conv_state")
         idx_rec = abi.MC2_INPUT_NAMES.index("recurrent_state")
 

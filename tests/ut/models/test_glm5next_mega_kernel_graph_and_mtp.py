@@ -1298,8 +1298,7 @@ def test_multi_rank_gloo_full_graph_consensus(tmp_path: Path, scenario: str) -> 
         assert r1 == r0
 
 
-def test_platform_splitting_ops_setup_compile_backend(tmp_path: Path) -> None:
-    del tmp_path
+def test_platform_splitting_ops_setup_compile_backend() -> None:
     platform_path = REPO_ROOT / "vllm_ascend/platform.py"
     source = platform_path.read_text(encoding="utf-8")
     tree = ast.parse(source)
@@ -2241,7 +2240,13 @@ def test_fast_replay_skips_steady_state_gloo_and_lazy_pads_slots() -> None:
             self.vllm_config = vllm_config
             self.pcp_manager = None
 
-        def prepare_inputs(self, scheduler_output: Any, batch_req_state: Any, batch_desc: Any) -> Any:
+        def prepare_inputs(
+            self,
+            scheduler_output: Any,
+            batch_req_state: Any,
+            batch_desc: Any,
+            num_active_loras: int = 0,
+        ) -> Any:
             del scheduler_output, batch_req_state, batch_desc
             return self._next_batch
 
@@ -2558,7 +2563,13 @@ def test_in_graph_ssm_commit_strided_hybrid_fast_replay_and_padding_safety() -> 
             self.vllm_config = vllm_config
             self.pcp_manager = None
 
-        def prepare_inputs(self, scheduler_output: Any, batch_req_state: Any, batch_desc: Any) -> Any:
+        def prepare_inputs(
+            self,
+            scheduler_output: Any,
+            batch_req_state: Any,
+            batch_desc: Any,
+            num_active_loras: int = 0,
+        ) -> Any:
             del scheduler_output, batch_req_state, batch_desc
             return self._next_batch
 
@@ -2905,6 +2916,45 @@ def test_strided_hybrid_direct_live_ssm_skips_triton_and_prov_pools() -> None:
             assert torch.equal(backing0[:, pad_slice0], pad0_before)
             assert torch.equal(backing2[:, pad_slice2], pad2_before)
         finally:
+            h.controller.close()
+            for sess in h.sessions:
+                sess.close()
+
+
+def test_strided_direct_live_ssm_rejects_unaligned_ptr_or_row_stride() -> None:
+    """Verify _check_local_direct_live_ssm rejects strided caches violating 32-byte base or row stride alignment."""
+    h = _build_controller_harness(mods=MODS, world=1, control_group=None, allow_prepared_capture=True)
+    h.controller.direct_live_ssm = True
+    for sess in h.sessions:
+        sess.supports_strided_live_ssm = True
+
+    try:
+        # 1) Unaligned base pointer (data_ptr() % 32 != 0) on strided conv_state.
+        _, conv_ok, rec_ok, _, _ = _make_hybrid_strided_kda_cache(num_blocks=8, heads=1)
+        raw_u8 = torch.zeros(8 * 4096 + 64, dtype=torch.uint8)
+        misalign = 2 if (raw_u8.data_ptr() % 32 == 0) else 0
+        unaligned_bf16 = raw_u8[misalign : misalign + 8 * 4096].view(torch.bfloat16)
+        conv_bad_ptr = torch.as_strided(unaligned_bf16, size=(8, 3, 384), stride=(2048, 384, 1))
+        assert conv_bad_ptr.data_ptr() % 32 != 0
+        h.layer0.self_attn.kv_cache = (conv_bad_ptr, rec_ok)
+        h.layer2.self_attn.kv_cache = (conv_ok, rec_ok)
+        ok, is_strided, reason = h.controller._check_local_direct_live_ssm()
+        assert ok is False and is_strided is False
+        assert reason is not None and "32-byte" in reason
+
+        # 2) Aligned base pointer, but unaligned row stride (stride(0) * elem_size % 32 != 0).
+        align_off = (-raw_u8.data_ptr()) % 32
+        aligned_bf16 = raw_u8[align_off : align_off + 8 * 4096].view(torch.bfloat16)
+        # Row width = 3 * 384 = 1152 bf16 elems; stride 1153 -> 2306 bytes (% 32 == 2 != 0).
+        conv_bad_stride = torch.as_strided(aligned_bf16, size=(8, 3, 384), stride=(1153, 384, 1))
+        assert conv_bad_stride.data_ptr() % 32 == 0
+        assert (conv_bad_stride.stride(0) * conv_bad_stride.element_size()) % 32 != 0
+        h.layer0.self_attn.kv_cache = (conv_bad_stride, rec_ok)
+        ok2, is_strided2, reason2 = h.controller._check_local_direct_live_ssm()
+        assert ok2 is False and is_strided2 is False
+        assert reason2 is not None and "32-byte" in reason2
+    finally:
+        with patch.object(torch.distributed, "all_reduce", side_effect=lambda *a, **k: None):
             h.controller.close()
             for sess in h.sessions:
                 sess.close()

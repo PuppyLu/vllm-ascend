@@ -902,7 +902,7 @@ def test_step_trace_accepts_dp_tp_ep_and_rejects_noncontiguous(tmp_path: Path):
         def execute_model(self, scheduler_output, intermediate_tensors=None, dummy_run=False, is_profile=False):
             return None
 
-        def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc):
+        def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc, num_active_loras=0):
             return None
 
     gate = types.SimpleNamespace(
@@ -962,7 +962,7 @@ def test_dp_execute_gate_skips_zero_token_cleanup_and_releases_lock_on_error():
             self.gate = None
             self.observed_reasons: list[str] = []
 
-        def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc):
+        def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc, num_active_loras=0):
             return types.SimpleNamespace(num_reqs=1)
 
         def execute_model(self, scheduler_output, intermediate_tensors=None, dummy_run=False, is_profile=False):
@@ -1014,7 +1014,6 @@ def test_dp_execute_gate_skips_zero_token_cleanup_and_releases_lock_on_error():
         mixed_sync_calls: list[object] = []
         gate.set_dp_execute_gate(lambda local_dummy: (True, True))
         gate.set_dp_mixed_prepare_sync(lambda err: mixed_sync_calls.append(err))
-        orig_exec = runner.execute_model
 
         def _pre_dp_boom(scheduler_output, intermediate_tensors=None, dummy_run=False, is_profile=False):
             del scheduler_output, intermediate_tensors, dummy_run, is_profile
@@ -1025,7 +1024,6 @@ def test_dp_execute_gate_skips_zero_token_cleanup_and_releases_lock_on_error():
             def execute_model(self, scheduler_output, intermediate_tensors=None, dummy_run=False, is_profile=False):
                 return _pre_dp_boom(scheduler_output, intermediate_tensors, dummy_run, is_profile)
 
-        del orig_exec
         boom_gate = scheduler.V2SchedulerEvidence(_PreDpBoomRunner, capture_guard=lambda: True)
         boom_gate.install()
         boom_gate.set_dp_execute_gate(lambda local_dummy: (True, True))
@@ -1094,7 +1092,7 @@ def test_mk03_mk06_dp_full_graph_fallback_preserves_batch_and_zero_extra_gloo():
         def model(self, **kwargs):
             return ("eager_model", kwargs.get("kind"))
 
-        def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc):
+        def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc, num_active_loras=0):
             del scheduler_output, batch_req_state, batch_desc
             return self._next_batch
 
@@ -1488,7 +1486,7 @@ def test_mk05_mk09_shared_expert_tp_layout_and_manifest_migration(tmp_path: Path
     )
 
     class _FgRunner:
-        def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc):
+        def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc, num_active_loras=0):
             return None
 
         def execute_model(self, scheduler_output, dummy_run=False, is_profile=False):
@@ -1605,7 +1603,7 @@ def test_mk05_mk09_shared_expert_tp_layout_and_manifest_migration(tmp_path: Path
     )
 
     class _Runner1:
-        def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc):
+        def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc, num_active_loras=0):
             return None
 
         def execute_model(self, scheduler_output, dummy_run=False, is_profile=False):
@@ -1923,7 +1921,7 @@ def test_dp03_dp01_unified_preflight_rejects_unsafe_slots_and_bad_metadata():
 
 
 def test_dp05_dp06_dp07_async_status_ring_sticky_stream_and_teardown():
-    """Verify DP-05/06/07: default strict MK-08 vs opt-in async status ring, sticky errors, stream wait, teardown."""
+    """Verify DP-05/06/07: sync vs async status ring (default with fast_replay), sticky errors, stream wait."""
     dev = torch.device("cpu")
     status_slab = torch.zeros(16, dtype=torch.int32)
     marked_failed = [0]
@@ -1962,7 +1960,7 @@ def test_dp05_dp06_dp07_async_status_ring_sticky_stream_and_teardown():
         def run_fullgraph(self, *a, **k):
             return None
 
-    # 1. Opt-in dp_async_status_check=True: 0 post-replay Gloo on steady state; non-zero status becomes sticky!
+    # 1. dp_async_status_check=True (default with fast_replay): 0 post-replay Gloo; nonzero status is sticky.
     ctrl = _GRAPH.MegaKernelGraphController(
         runner=types.SimpleNamespace(model_state=types.SimpleNamespace(attn_metadata={})),
         gate=types.SimpleNamespace(),
@@ -2167,7 +2165,7 @@ def test_dp09_dp10_lazy_digest_trace_keys_and_legacy_callback_compat():
         def __init__(self):
             self.model_state = types.SimpleNamespace(prepare_inputs=lambda ib, rs: {})
 
-        def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc):
+        def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc, num_active_loras=0):
             return self._batch
 
         def execute_model(self, scheduler_output, dummy_run=False, is_profile=False):
@@ -2549,7 +2547,7 @@ def test_cr01_to_cr13_hardening_regressions():
                 raise RuntimeError("model_state.prepare_inputs boom")
             return {}
 
-        def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc):
+        def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc, num_active_loras=0):
             return self._batch
 
         def execute_model(self, scheduler_output, dummy_run=False, is_profile=False):
@@ -3048,7 +3046,7 @@ def test_closure_round2_regressions():
         def dispatch_cg_and_sync_dp(self):
             return (cap_desc.cg_mode, cap_desc)
 
-        def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc):
+        def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc, num_active_loras=0):
             return None
 
         def execute_model(self, scheduler_output, dummy_run=False, is_profile=False):
@@ -3135,7 +3133,7 @@ def test_closure_round2_regressions():
             self.fail_after_dispatch = False
             self.model_state = types.SimpleNamespace(prepare_inputs=lambda ib, rs: {})
 
-        def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc):
+        def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc, num_active_loras=0):
             return None
 
         def execute_model(self, scheduler_output, dummy_run=False, is_profile=False):
@@ -3548,7 +3546,7 @@ def test_closure_round3_regressions():
         def dispatch_cg_and_sync_dp(self):
             return (types.SimpleNamespace(name="NONE"), types.SimpleNamespace(num_tokens=4))
 
-        def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc):
+        def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc, num_active_loras=0):
             return None
 
         def execute_model(self, scheduler_output, dummy_run=False, is_profile=False):

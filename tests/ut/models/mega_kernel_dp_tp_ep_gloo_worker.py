@@ -338,7 +338,7 @@ def _worker(rank: int, world_size: int, tp_size: int, store_file: str, header_pa
                 self.forward_entered = 0
                 self.model_state = NS(prepare_dummy_inputs=lambda nr, nt: {"dummy": True})
 
-            def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc):
+            def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc, num_active_loras=0):
                 if self.raise_in_prepare:
                     raise ValueError("active rank prepare_inputs boom")
                 return self._batch
@@ -457,7 +457,7 @@ def _worker(rank: int, world_size: int, tp_size: int, store_file: str, header_pa
                 parallel_config=NS(data_parallel_size=1, use_sequence_parallel_moe=False, is_moe_model=False),
             )
 
-            def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc):
+            def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc, num_active_loras=0):
                 return None
 
             def execute_model(self, scheduler_output, intermediate_tensors=None, dummy_run=False, is_profile=False):
@@ -967,7 +967,7 @@ def _worker(rank: int, world_size: int, tp_size: int, store_file: str, header_pa
                     return (NS(name="NONE"), NS(num_tokens=0))
                 return (self._desc.cg_mode, self._desc)
 
-            def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc):
+            def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc, num_active_loras=0):
                 if self.raise_in_prepare:
                     raise ValueError("active prepare_inputs boom")
                 return self._batch
@@ -1517,7 +1517,7 @@ def _dp1_cr01_worker(rank: int, store_file: str) -> None:
                 self.cudagraph_manager = _Mgr(self)
                 self.model_state = NS(attn_metadata={})
 
-            def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc):
+            def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc, num_active_loras=0):
                 return self._batch
 
             def execute_model(self, scheduler_output, dummy_run=False, is_profile=False):

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Optional vLLM V2 eager Decode event tracing for model A/B experiments."""
+"""Optional vLLM V2 Decode device-event tracing (eager and ACLGraph) for model A/B experiments."""
 
 from __future__ import annotations
 
@@ -195,6 +195,7 @@ def install_decode_step_trace(runner, gate, config, *, group_agreed):
         run_label=config.decode_step_trace_label,
         provisional_sample_gate=provisional_gate,
         provisional_confirm_register=provisional_confirm,
+        graph_mode_provider=(lambda r: gate.execution_mode()) if hasattr(gate, "execution_mode") else None,
     )
     hook.install()
     return hook

@@ -1126,10 +1126,8 @@ class StepDecodeCoordinator:
         self.first_layer_idx = self.layer_entries[0][0].layer_idx
         self.last_layer_idx = self.layer_entries[-1][0].layer_idx
         self.defer_state_commit = bool(defer_state_commit)
-        self._first_inputs_cache: dict[int, DecodeInputs] = {}
 
     def on_step_exit(self, failed: bool) -> None:
-        self._first_inputs_cache.clear()
         if self.pool is not None and self.pool.has_pending():
             self.pool.abort_step(mark_failed=True)
             if not failed:
@@ -1154,7 +1152,6 @@ class StepDecodeCoordinator:
         expected_tokens_per_req: int | None = None,
     ) -> tuple[bool, DecodeInputs | None, Exception | None]:
         """Validate all target layers and prepare geometry across ranks before entering HCCL."""
-        self._first_inputs_cache.clear()
         first_inputs = None
         local_error: Exception | None = None
         try:
@@ -1216,7 +1213,6 @@ class StepDecodeCoordinator:
             scratch=scratch,
         )
         if not accepted:
-            self._first_inputs_cache.clear()
             return False, None, local_error
         if local_error is not None or first_inputs is None:
             raise MegaKernelCollectiveError("coordinator accepted an unsupported step; abort job")
@@ -1958,6 +1954,8 @@ class MegaKernelModelBackend:
                 rows, torch.float32, hidden_states.device, aligned_empty
             )
             if layer.layer_idx == 0 and post is None:
+                # Layer 0 has no prior deferred hc_post: synthesize identity (x=expand(h,4),
+                # post_h_out=0, post_h_post=0, post_h_res=I_4) so fused hc_post_pre equals hc_pre(hc_expand(h)).
                 model_residual = hidden_states.unsqueeze(1).expand(-1, 4, -1).contiguous()
                 model_post_out = torch.zeros_like(hidden_states)
                 identity_eye = torch.eye(4, dtype=torch.float32, device=hidden_states.device)
@@ -1985,7 +1983,7 @@ class MegaKernelModelBackend:
         except Exception as exc:
             error = exc
         agree_or_abort(
-            error, self.session.config.control_device, self.session.config.control_group, "model route preparation"
+            error, self.session.config.control_device, self.session.config.control_group, "model input preparation"
         )
         if error is not None:
             raise error

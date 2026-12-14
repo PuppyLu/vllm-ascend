@@ -402,7 +402,7 @@ class DecodeMetadataTests(unittest.TestCase):
                 self.assertEqual(conv[[0, 2]].count_nonzero().item(), 0)
                 self.assertTrue(torch.all(recurrent[[0, 2]] == 7))
                 self.assertEqual(recurrent[[1, 3]].count_nonzero().item(), 0)
-                self.assertEqual(votes, ["model route preparation", "model convolution state writeback"])
+                self.assertEqual(votes, ["model input preparation", "model convolution state writeback"])
                 self.assertEqual(syncs, ["sync"] if fallback else [])
 
     def test_backend_failure_does_not_publish_staged_cache(self):
@@ -521,7 +521,7 @@ class DecodeMetadataTests(unittest.TestCase):
         self.assertIs(seen["post_h_out"], self.hidden)
         self.assertIs(seen["state_indices"], decode.state_indices)
         self.assertIs(seen["cu_seqlens"], decode.cu_seqlens)
-        self.assertEqual(votes, ["model route preparation", "model convolution state writeback"])
+        self.assertEqual(votes, ["model input preparation", "model convolution state writeback"])
         post_pad, comb_pad = seen["post_h_post"], seen["post_h_res"]
         self.assertEqual(comb_pad.data_ptr() - post_pad.data_ptr(), 2 * 128 * 4)
         torch.testing.assert_close(post_pad[:, :4], self.post.reshape(2, 4))

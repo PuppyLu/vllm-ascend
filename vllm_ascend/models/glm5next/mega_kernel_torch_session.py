@@ -730,9 +730,6 @@ class SharedStepBufferPool:
         self._agree_scratch: torch.Tensor | None = None
         self._preflight_scratch: torch.Tensor | None = None
         self._step_contract_scratch: torch.Tensor | None = None
-        self._tp_step_contract_scratch: torch.Tensor | None = None
-        self._dp_execute_scratch: torch.Tensor | None = None
-        self._dp_mixed_sync_scratch: torch.Tensor | None = None
         self._dp_unified_step_scratch: torch.Tensor | None = None
         self.shared_workspace: torch.Tensor | None = None
         self.extra_workspaces: list[torch.Tensor] = []
@@ -763,24 +760,6 @@ class SharedStepBufferPool:
             with torch.inference_mode(False):
                 self._step_contract_scratch = torch.zeros(35, dtype=torch.int32, device=self.control_device)
         return self._step_contract_scratch
-
-    def get_tp_step_contract_scratch(self) -> torch.Tensor:
-        if self._tp_step_contract_scratch is None:
-            with torch.inference_mode(False):
-                self._tp_step_contract_scratch = torch.zeros(35, dtype=torch.int32, device=self.control_device)
-        return self._tp_step_contract_scratch
-
-    def get_dp_execute_scratch(self) -> torch.Tensor:
-        if self._dp_execute_scratch is None:
-            with torch.inference_mode(False):
-                self._dp_execute_scratch = torch.zeros(2, dtype=torch.int32, device=self.control_device)
-        return self._dp_execute_scratch
-
-    def get_dp_mixed_sync_scratch(self) -> torch.Tensor:
-        if self._dp_mixed_sync_scratch is None:
-            with torch.inference_mode(False):
-                self._dp_mixed_sync_scratch = torch.zeros(1, dtype=torch.int32, device=self.control_device)
-        return self._dp_mixed_sync_scratch
 
     def get_dp_unified_step_scratch(self, numel: int) -> torch.Tensor:
         if type(numel) is not int or numel < 1:
@@ -1125,37 +1104,6 @@ class SharedStepBufferPool:
             self._mark_sessions_failed()
             raise
 
-    def verify_pending_statuses(self, control_device: Any, control_group: Any) -> None:
-        """Verify all pending entries' device status outputs across ranks without re-committing state."""
-        if not self._pending:
-            return
-        entries = self._pending
-        self._pending = []
-        ctrl_device = torch.device(control_device)
-        scratch = self.get_agree_scratch() if ctrl_device == self.control_device else None
-        try:
-            check_error: Exception | None = None
-            local_bad = 1
-            try:
-                local_bad = self._check_entries_status_bad(entries)
-            except Exception as exc:
-                check_error = exc
-                local_bad = 1
-            if control_group is not None and torch.distributed.is_initialized():
-                flag = scratch if scratch is not None else torch.empty(1, dtype=torch.int32, device=ctrl_device)
-                flag[0] = local_bad
-                torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MAX, group=control_group)
-                any_bad = bool(flag.item())
-            else:
-                any_bad = bool(local_bad)
-            if any_bad:
-                raise MegaKernelCollectiveError(
-                    "MC2 step status or execution check failed on at least one rank; abort job"
-                ) from check_error
-        except BaseException:
-            self._mark_sessions_failed()
-            raise
-
     def finalize_entries(
         self,
         entries: list[_PendingCommit],
@@ -1463,8 +1411,6 @@ class MegaKernelTorchSession:
                 prov_rec = aligned_empty((rows, self.heads_per_shard, 128, 128), torch.float32, self.device)
             bound_state_indices = bucket.shared_inputs["state_indices"]
             cache_key = (rows, stream_ptr, direct_prev_ptr) if direct_prev_ptr else (rows, stream_ptr)
-        specs = stage28_output_specs(self.heads_per_shard, rows)
-        del specs
         status_buffers, status_slab_slice, status_slab_owner = bucket.alloc_status_buffers(
             max(1, len(self.pool._sessions))
         )
@@ -1743,6 +1689,8 @@ class MegaKernelTorchSession:
         if tokens_per_req == 1:
             if binding.direct_prev_bank is None:
                 if is_first_layer:
+                    # Layer 0 has no prior deferred hc_post: synthesize identity inputs so fused
+                    # hc_post_pre reduces to hc_pre(hc_expand(hidden_states)).
                     shared["x"].copy_(hidden_states.unsqueeze(1).expand(-1, 4, -1))
                     shared["post_h_out"].zero_()
                     shared["post_h_post"][:, :4].zero_()
@@ -2306,7 +2254,7 @@ class MegaKernelMlaTorchSession:
 
     Supports both:
       - Backbone 11 MLA+MoE+mHC layers (enable_mhc=True, ping-pong _OutputBank direct_link
-        with adjacent KDA layers and shared _status_slab / shared_workspace).
+        with adjacent KDA layers and shared_workspace, with a separate compact _mla_status_slab).
       - MTP mtp_block (enable_mhc=False, returns unsummed (y, ffn_residual) to shared_head).
     """
 
@@ -2333,7 +2281,7 @@ class MegaKernelMlaTorchSession:
         self.pool = buffer_pool
         self.op = op
         self.prepare_fn = prepare_fn
-        self._bindings: dict[tuple[int, int, int, int, int, int, int, int, int], MlaGeometryBinding] = {}
+        self._bindings: dict[tuple[Any, ...], MlaGeometryBinding] = {}
         self._closed = False
         self._failed = False
         self._lock = threading.RLock()

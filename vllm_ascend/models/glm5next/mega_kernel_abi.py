@@ -711,7 +711,8 @@ def expert_bank_digest(inputs: dict[str, Any]) -> str:
 MLA_PROTOCOL = "megakernel-mhc-mla-moe-v1"
 
 MLA_INPUT_NAMES = (
-    # Core MOE_TAIL inputs (0..18)
+    # Core MoE-tail inputs (0..18). Note: mega_kernel_bootstrap requires mla_mode=1 (FULL_MLA)
+    # whenever enable_mla or enable_mtp is true; mla_mode=0 (MOE_TAIL) is rejected at startup.
     "x",
     "residual",
     "post_h_res",
@@ -731,7 +732,7 @@ MLA_INPUT_NAMES = (
     "routed_gate_up_scale",
     "routed_down_weight",
     "routed_down_scale",
-    # Optional FULL_MLA + KPool-4 Indexer inputs (19..50)
+    # FULL_MLA + KPool-4 Indexer inputs (19..50; required by bootstrap under mla_mode=1)
     "attn_hc_fn",
     "attn_hc_scale",
     "attn_hc_base",

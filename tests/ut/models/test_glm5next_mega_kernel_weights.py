@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import importlib.util
+import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -161,6 +162,54 @@ class WeightTests(unittest.TestCase):
         layer.weight = torch.ones(3, 4, dtype=torch.int8)
         with self.assertRaises(module.WeightContractError):
             module._projection_pair(layer, 4, 3, allow_nz=False)
+
+    def test_allow_nz_conversion_and_native_fractal_nz_expert_borrowing(self):
+        class _FakeNpuTensor(torch.Tensor):
+            @property
+            def device(self):
+                return SimpleNamespace(type="npu")
+
+        nz_tensor = torch.ones(4, 3, dtype=torch.bfloat16).as_subclass(_FakeNpuTensor)
+        nd_tensor = torch.ones(4, 3, dtype=torch.bfloat16).as_subclass(_FakeNpuTensor)
+        still_nz = torch.ones(4, 3, dtype=torch.bfloat16).as_subclass(_FakeNpuTensor)
+        formats = {id(nz_tensor): 29, id(nd_tensor): 2, id(still_nz): 29}
+
+        cast_calls = []
+
+        def _fake_cast(t, fmt):
+            cast_calls.append(id(t))
+            return nd_tensor if fmt == 2 else still_nz
+
+        fake_torch_npu = SimpleNamespace(
+            get_npu_format=lambda t: formats.get(id(t), 2),
+            npu_format_cast=_fake_cast,
+        )
+        with patch.dict(sys.modules, {"torch_npu": fake_torch_npu}):
+            with self.assertRaisesRegex(module.WeightContractError, "internal NPU format 29"):
+                module._nd(nz_tensor, "norm_weight", allow_nz=False)
+            converted = module._nd(nz_tensor, "norm_weight", allow_nz=True)
+            self.assertIs(converted, nd_tensor)
+            self.assertEqual(cast_calls, [id(nz_tensor)])
+
+            # Native FRACTAL_NZ routed-expert bank is borrowed zero-copy without npu_format_cast.
+            expert_nz = torch.ones(2, 4, 4, dtype=torch.int8).as_subclass(_FakeNpuTensor)
+            formats[id(expert_nz)] = 29
+            borrowed = module._native_expert_weight(
+                SimpleNamespace(w13_weight=expert_nz), "w13_weight", (2, 4, 4), torch.int8
+            )
+            self.assertEqual(borrowed.data_ptr(), expert_nz.data_ptr())
+            self.assertEqual(cast_calls, [id(nz_tensor)])
+
+        # Post-cast verification rejects a tensor that remains non-ND.
+        broken_torch_npu = SimpleNamespace(
+            get_npu_format=lambda t: 29,
+            npu_format_cast=lambda t, fmt: still_nz,
+        )
+        with (
+            patch.dict(sys.modules, {"torch_npu": broken_torch_npu}),
+            self.assertRaisesRegex(module.WeightContractError, "conversion to ND failed"),
+        ):
+            module._nd(nz_tensor, "norm_weight", allow_nz=True)
 
 
 if __name__ == "__main__":

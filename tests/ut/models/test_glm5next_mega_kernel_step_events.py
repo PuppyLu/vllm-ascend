@@ -46,7 +46,7 @@ class Runner:
         self.match_output = True
         self.duplicate_prepare = False
 
-    def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc):
+    def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc, num_active_loras=0):
         self.stream.time += 7
         return self.batch
 
@@ -90,6 +90,28 @@ class TraceTests(unittest.TestCase):
         self.assertEqual(out["samples"][0]["boundary"], _MOD.BOUNDARY)
         self.assertFalse(out["includes_logits"])
         self.assertFalse(out["global_makespan"])
+
+    def test_graph_mode_provider_records_non_eager_mode(self):
+        self.h.uninstall()
+        mode = ["full_graph"]
+        self.h = _MOD.V2DecodeStepHook(
+            Runner,
+            event_factory=lambda r: Event(),
+            stream_provider=lambda r: r.stream,
+            rank_provider=lambda r: 0,
+            step_id_provider=lambda r, s, b: s.key,
+            output_dependencies_joined_by_execute_return=True,
+            sample_gate=lambda r: True,
+            target_requests=64,
+            graph_mode_provider=lambda r: mode[0],
+        )
+        self.h.install()
+        self.assertEqual(self.r.execute_model(NS(key="step-fg")), "result")
+        mode[0] = "piecewise_graph"
+        self.assertEqual(self.r.execute_model(NS(key="step-pw")), "result")
+        self.r.stream.ready = True
+        samples = self.h.snapshot(self.r)["samples"]
+        self.assertEqual([s["graph_mode"] for s in samples], ["full_graph", "piecewise_graph"])
 
     def test_rejected_and_mixed_are_not_timed(self):
         self.h.gate = lambda _: False

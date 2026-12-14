@@ -55,7 +55,7 @@ def worker(rank, size, rendezvous, inboxes, response):
                 compilation_config=SimpleNamespace(cudagraph_mode=SimpleNamespace(name="NONE")),
             )
 
-            def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc):
+            def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc, num_active_loras=0):
                 return self.batch
 
             def execute_model(self, scheduler_output, dummy_run=False, is_profile=False):
@@ -382,7 +382,7 @@ def full_lifecycle_worker(rank, size, rendezvous, inboxes, response):
                     compilation_config=SimpleNamespace(cudagraph_mode=SimpleNamespace(name="NONE")),
                 )
 
-                def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc):
+                def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc, num_active_loras=0):
                     if failure_flags["prepare"]:
                         raise RuntimeError("injected rank-1 prepare failure")
                     return self.batch

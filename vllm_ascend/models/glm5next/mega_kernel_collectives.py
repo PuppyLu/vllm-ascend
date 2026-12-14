@@ -345,18 +345,6 @@ def agree_dp_execute_mode(local_dummy, device, group, *, scratch=None):
     return bool(vals[0]), bool(vals[1])
 
 
-def agree_dp_execute_active(local_dummy, device, group, *, scratch=None):
-    """Agree across EP ranks that no DP rank is executing a dummy step."""
-    flag = (
-        scratch[:1]
-        if (_usable_scratch(scratch) and scratch.numel() >= 1)
-        else torch.empty(1, dtype=torch.int32, device=device)
-    )
-    flag[0] = int(bool(local_dummy))
-    dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=group)
-    return not bool(flag.item())
-
-
 def sync_dp_mixed_prepare_error(local_error, device, group, *, scratch=None):
     """Propagate any active-rank prepare_inputs failure across all EP ranks on a mixed DP step."""
     flag = (

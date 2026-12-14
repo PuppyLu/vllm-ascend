@@ -426,7 +426,7 @@ class SessionAndPoolTests(unittest.TestCase):
             return orig_cpu(tensor, *args, **kwargs)
 
         with patch.object(torch, "npu", fake_npu, create=True):
-            # Sequence 64 -> 32 -> 64 -> 16: with capacity 2, (32) must be evicted and its handle closed.
+            # Sequence 6 -> 3 -> 6 -> 2: with capacity 2, (3) must be evicted and its handle closed.
             for rows in (6, 3, 6, 2):
                 sess.ensure_geometry(rows, stream)
             self.assertEqual(list(pool._buckets.keys()), [(6, 303), (2, 303)])
@@ -464,11 +464,12 @@ class SessionAndPoolTests(unittest.TestCase):
         fake_prepare = object()
         fake_op = object()
         fake_ops = SimpleNamespace(cann_ops_transformer=SimpleNamespace(megakernel_mhc_kda_moe_out=fake_op))
-        for supported, expected in ((False, None), (True, fake_prepare)):
+        for supported, strided, expected in ((False, False, None), (True, True, fake_prepare)):
             fake_mod = SimpleNamespace(
                 _builder=SimpleNamespace(load=lambda: None),
                 prepare_megakernel_mhc_kda_moe=fake_prepare,
                 supports_repeatable_executor=lambda s=supported: s,
+                supports_strided_live_ssm=lambda st=strided: st,
             )
             with (
                 patch.object(importlib, "import_module", return_value=fake_mod),
@@ -477,6 +478,30 @@ class SessionAndPoolTests(unittest.TestCase):
                 op, prep = self.module.load_torch_mc2_extension(load_module=True)
             self.assertIs(op, fake_op)
             self.assertIs(prep, expected)
+            self.assertEqual(self.module._MC2_EXTENSION_SUPPORTS_STRIDED_LIVE_SSM, strided)
+
+        # Verify fallback from ops.megakernel to ops.attention path when megakernel path is absent.
+        imported = []
+
+        def _fallback_import(name):
+            imported.append(name)
+            if ".ops.megakernel." in name:
+                raise ModuleNotFoundError(name)
+            return SimpleNamespace(
+                _builder=SimpleNamespace(load=lambda: None),
+                prepare_megakernel_mhc_kda_moe=fake_prepare,
+                supports_repeatable_executor=lambda: True,
+                supports_strided_live_ssm=lambda: True,
+            )
+
+        with (
+            patch.object(importlib, "import_module", side_effect=_fallback_import),
+            patch.object(torch, "ops", fake_ops),
+        ):
+            op, prep = self.module.load_torch_mc2_extension(load_module=True)
+        self.assertIs(op, fake_op)
+        self.assertIs(prep, fake_prepare)
+        self.assertTrue(any(".ops.attention." in name for name in imported))
 
     def test_legacy_forward_acquires_lock_and_checks_epoch(self):
         pool = self.module.SharedStepBufferPool("cpu", max_cached_geometries=2)
@@ -1291,7 +1316,6 @@ class SessionAndPoolTests(unittest.TestCase):
             b1.status_buffers[49][2, 7] = 1
             with self.assertRaises(self.module.MegaKernelCollectiveError):
                 pool.finalize_entries(entries_2, "cpu", SimpleNamespace())
-            pool._failed = False
             pool._tx_failed = False
             s0._failed = False
             s1._failed = False

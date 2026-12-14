@@ -14,7 +14,7 @@ def install(name):
     return mod
 
 
-for n in ["cross_rank_prototype", "vllm", "vllm_ascend", "vllm_ascend.models", "vllm_ascend.models.glm5next"]:
+for n in ["vllm", "vllm_ascend", "vllm_ascend.models", "vllm_ascend.models.glm5next"]:
     install(n)
 collectives = install("vllm_ascend.models.glm5next.mega_kernel_collectives")
 
@@ -163,7 +163,7 @@ assert capture_modes == [True, False, False, False]
 assert layer._megakernel_session.capture_routes is False
 assert all(torch.equal(t, x) for t, x in zip(layer.self_attn.kv_cache, before))
 assert "_select_experts" not in routed.__dict__
-print("CPU protocol smoke: passed; no A3 or model test")
+print("CPU protocol smoke: passed")
 
 
 def internal_fused(positions, hidden, residual, post, comb):

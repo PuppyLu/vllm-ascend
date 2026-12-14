@@ -36,9 +36,13 @@ import numpy as np
 
 try:
     from vllm_ascend.models.glm5next.mega_kernel_collectives import (
+        DUMMY_DP_TP_FINGERPRINT_WORDS as _DUMMY_DP_TP_FINGERPRINT_WORDS,
+    )
+    from vllm_ascend.models.glm5next.mega_kernel_collectives import (
         compute_tp_batch_fingerprint_words as _compute_tp_batch_fingerprint_words,
     )
 except ImportError:
+    _DUMMY_DP_TP_FINGERPRINT_WORDS: tuple[int, ...] = (0x10000,) * 8
 
     def _compute_tp_batch_fingerprint_words(
         actual_rows: int,
@@ -879,8 +883,6 @@ class V2SchedulerEvidence:
                 and getattr(preflight_cache[2], "is_dummy", False)
                 and getattr(preflight_cache[1], "tokens_per_req", 0) == 1
             ):
-                from vllm_ascend.models.glm5next.mega_kernel_collectives import DUMMY_DP_TP_FINGERPRINT_WORDS
-
                 dummy_full_plan = preflight_cache[1]
                 dummy_rows = int(dummy_full_plan.padded_rows)
                 local_accepted = True
@@ -888,7 +890,7 @@ class V2SchedulerEvidence:
                 vote_rows = dummy_rows
                 vote_tpr = 1
                 vote_padded = dummy_rows
-                vote_tp_words = DUMMY_DP_TP_FINGERPRINT_WORDS if self._dp_unified_tp_size > 1 else None
+                vote_tp_words = _DUMMY_DP_TP_FINGERPRINT_WORDS if self._dp_unified_tp_size > 1 else None
             else:
                 local_accepted = (
                     combined_error is None and not frame.local_dummy and frame.dp_local_pure and bool(preflight_ok)

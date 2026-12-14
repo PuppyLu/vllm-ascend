@@ -8,12 +8,13 @@ on the observed shards; it is NOT an independently trusted checkpoint
 manifest and cannot establish model authenticity or mapping correctness.
 A corrupt, wrong, or consistently incorrectly mapped model can self-consistently pass.
 
-Call on ALL ranks after vLLM post-load processing and before fusion. This
-initial version requires control/TP/EP all cover the ordered default world;
-no device count or decode batch size is fixed. CPU hashing copies actual model
-weights and can cost substantial time and memory bandwidth. Do it once at
-startup, never per step. The model must not be refitted concurrently or after
-manifest creation. Any rank/device/transport failure requires job-wide abort.
+Call on ALL ranks after vLLM post-load processing and before fusion. Supports
+contiguous DP-major DP x TP = EP topologies where control and EP cover the
+ordered default world and TP covers each local DP replica; no device count or
+decode batch size is fixed. CPU hashing copies actual model weights and can
+cost substantial time and memory bandwidth. Do it once at startup, never per
+step. The model must not be refitted concurrently or after manifest creation.
+Any rank/device/transport failure requires job-wide abort.
 """
 
 from __future__ import annotations
@@ -116,7 +117,7 @@ def model_attributes(
 
 
 def _hash_model_group(weights, selector):
-    # Preserve MODEL_FIELDS order exactly as admission.py does. Filtering None
+    # Preserve MODEL_FIELDS order exactly as startup admission expects. Filtering None
     # is part of the actual admission digest contract.
     fields = [(name, weights[name]) for name in MODEL_FIELDS if selector(name) and weights.get(name) is not None]
     if not fields:
@@ -327,7 +328,7 @@ def build_loaded_manifest(
         protocol = PADDING_PROTOCOL if tp_size == 1 else NATIVE_SHARED_PROTOCOL
         stage_limit = 25 if tp_size == 1 else 28
         if not 1 <= world <= 32:
-            raise ValueError("EP group exceeds the stage-28 reviewed 1..32 member limit")
+            raise ValueError("EP group exceeds the stage-25/28 reviewed 1..32 member limit")
         layer_list = list(layers)
         layer_ids = [_int(layer.layer_idx, "layer_idx") for layer in layer_list]
         if not layer_ids or layer_ids != sorted(set(layer_ids)):

@@ -119,6 +119,7 @@ class FullGraphPlan:
     direct_live_ssm: bool = False
     in_graph_ssm_commit: bool = False
     verified_once: bool = False
+    active_preflight_verified_once: bool = False
     replay_count: int = 0
     last_active_rows: int = 0
     group_rep_layers: list[tuple[Any, Any]] = field(default_factory=list)
@@ -1167,15 +1168,6 @@ class MegaKernelGraphController:
                     device=self.pool.device,
                     pending_host_checks=pending_host_checks,
                 )
-                if fast_path:
-                    if (
-                        decoded.conv_writeback is not None
-                        or not decoded.conv_state.is_contiguous()
-                        or not decoded.recurrent_state.is_contiguous()
-                    ):
-                        raise UnsupportedDecode("live SSM cache layout changed during fast FULL graph replay")
-                    per_layer_decoded.append((layer, decoded))
-                    continue
                 backend.validate_static_once(layer)
                 if not self._kda_live_cache_matches(plan, layer):
                     raise UnsupportedDecode(
@@ -1691,25 +1683,212 @@ class MegaKernelGraphController:
         except TypeError:
             return False
 
+    def _dummy_live_caches_match(self, plan: FullGraphPlan) -> bool:
+        """Verify live KDA & MLA cache pointers/layouts for a dummy DP rank joining FULL T=1 replay."""
+        for layer, _ in self.layer_entries:
+            if getattr(layer, "layer_kind", None) == "mla":
+                from vllm_ascend.models.glm5next.mega_kernel_adapter import _extract_mla_kv_caches
+
+                try:
+                    kv_cache, idx_k_cache, idx_tail_cache = _extract_mla_kv_caches(layer)
+                except Exception:
+                    return False
+                expected_ptrs = plan.mla_live_ptrs.get(layer.layer_idx)
+                if expected_ptrs is not None:
+                    cur_ptrs = (
+                        int(kv_cache.data_ptr()),
+                        int(idx_k_cache.data_ptr()),
+                        int(idx_tail_cache.data_ptr()),
+                    )
+                    if cur_ptrs != expected_ptrs:
+                        return False
+                layouts = getattr(plan, "mla_live_layouts", None)
+                if isinstance(layouts, dict) and layer.layer_idx in layouts:
+                    if self._mla_live_cache_layout(kv_cache, idx_k_cache, idx_tail_cache) != layouts[layer.layer_idx]:
+                        return False
+            else:
+                if not self._kda_live_cache_matches(plan, layer):
+                    return False
+        return True
+
+    class _FastPreflightInconclusive(Exception):
+        """Raised when zero-D2H DP fast preflight cannot prove group-slot identity without full checks."""
+
+    @staticmethod
+    def _slot_tensor_identity(tensor: torch.Tensor) -> tuple[Any, ...]:
+        return (int(tensor.data_ptr()), tuple(tensor.shape), tuple(tensor.stride()), tensor.dtype, tensor.device)
+
+    def _fast_local_preflight_replay_no_collective(
+        self,
+        plan: FullGraphPlan,
+        *,
+        actual_rows: int,
+        physical_rows: int,
+        tokens_per_req: int,
+        input_batch: Any = None,
+    ) -> tuple[Any, list[tuple[Any, Any]]]:
+        """Zero-D2H local preflight for verified steady-state DP > 1 direct-live FULL T=1 replay."""
+        if (
+            not plan.direct_live_ssm
+            or physical_rows != plan.padded_rows
+            or tokens_per_req != 1
+            or not 1 <= actual_rows <= plan.padded_rows
+        ):
+            raise UnsupportedDecode("step geometry differs from captured FULL graph plan")
+        if _has_kv_transfer_group():
+            raise UnsupportedDecode("MC2 adapter does not support a KV transfer connector")
+        attn_metadata = getattr(getattr(self.runner, "model_state", None), "attn_metadata", None)
+        if not isinstance(attn_metadata, dict):
+            raise UnsupportedDecode("missing runtime attention metadata for FULL graph replay")
+        dev = self.pool.device
+        rep_indices = {lyr.layer_idx for lyr, _ in plan.group_rep_layers} if plan.group_rep_layers else None
+        group_ref_ids: dict[Any, tuple[tuple[Any, ...], tuple[Any, ...]]] = {}
+        per_layer_decoded: list[tuple[Any, Any]] = []
+        for layer, _ in self.layer_entries:
+            if getattr(layer, "layer_kind", None) == "mla":
+                continue
+            attn = layer.self_attn
+            meta = attn_metadata.get(attn.prefix)
+            if (
+                meta is None
+                or getattr(meta, "pcp_context", None) is not None
+                or getattr(meta, "num_prefills", -1) != 0
+                or getattr(meta, "num_spec_decodes", -1) != 0
+                or getattr(meta, "num_decodes", -1) != actual_rows
+                or getattr(meta, "num_actual_tokens", -1) != actual_rows
+                or getattr(meta, "num_decode_tokens", -1) != actual_rows
+            ):
+                raise UnsupportedDecode("runtime KDA metadata incompatible with fast DP FULL replay")
+            if not self._kda_live_cache_matches(plan, layer):
+                raise UnsupportedDecode(
+                    "live SSM cache pointer changed, layout changed, or missing during fast DP FULL replay"
+                )
+            qsl = getattr(meta, "non_spec_query_start_loc", None)
+            if (
+                not isinstance(qsl, torch.Tensor)
+                or qsl.ndim != 1
+                or qsl.numel() < actual_rows + 1
+                or qsl.device != dev
+                or qsl.dtype not in (torch.int32, torch.int64)
+            ):
+                raise UnsupportedDecode("invalid query_start_loc during fast DP FULL replay")
+            decode = getattr(meta, "non_spec_decode_metadata", None)
+            conv_meta = getattr(decode, "causal_conv1d", None)
+            conv_slots = getattr(conv_meta, "cache_indices", None)
+            rec_slots = getattr(meta, "non_spec_state_indices_tensor", None)
+            if isinstance(conv_slots, torch.Tensor) and conv_slots.ndim == 2 and int(conv_slots.shape[1]) == 1:
+                conv_slots = conv_slots.squeeze(1)
+            if isinstance(rec_slots, torch.Tensor) and rec_slots.ndim == 2 and int(rec_slots.shape[1]) == 1:
+                rec_slots = rec_slots.squeeze(1)
+            if (
+                not isinstance(conv_slots, torch.Tensor)
+                or not isinstance(rec_slots, torch.Tensor)
+                or conv_slots.ndim != 1
+                or rec_slots.ndim != 1
+                or conv_slots.numel() < actual_rows
+                or rec_slots.numel() < actual_rows
+                or conv_slots.device != dev
+                or rec_slots.device != dev
+                or conv_slots.dtype not in (torch.int32, torch.int64)
+                or rec_slots.dtype not in (torch.int32, torch.int64)
+            ):
+                raise UnsupportedDecode("invalid state slots during fast DP FULL replay")
+            group_key = plan.layer_slot_groups.get(layer.layer_idx, ("layer", layer.layer_idx))
+            cur_ids = (self._slot_tensor_identity(conv_slots), self._slot_tensor_identity(rec_slots))
+            ref_ids = group_ref_ids.get(group_key)
+            if ref_ids is None:
+                group_ref_ids[group_key] = cur_ids
+            elif cur_ids != ref_ids:
+                # Non-representative layer does not alias the representative slot tensor; fall back to full check.
+                raise self._FastPreflightInconclusive()
+            if rep_indices is None or layer.layer_idx in rep_indices:
+                kv = attn.kv_cache
+                per_layer_decoded.append(
+                    (
+                        layer,
+                        SimpleNamespace(
+                            conv_slots_i64=conv_slots,
+                            recurrent_slots_i64=rec_slots,
+                            conv_cap=int(kv[0].shape[0]),
+                            rec_cap=int(kv[1].shape[0]),
+                            actual_rows=actual_rows,
+                            rows=plan.padded_rows,
+                        ),
+                    )
+                )
+        if plan.mla_layers:
+            from vllm_ascend.models.glm5next.mega_kernel_adapter import extract_mla_step_metadata
+
+            mla_positions = getattr(input_batch, "positions", None)
+            if mla_positions is None:
+                mla_positions = getattr(getattr(self.runner, "input_buffers", None), "positions", None)
+            for layer, _ in plan.mla_layers:
+                mla_meta = extract_mla_step_metadata(
+                    layer, attn_metadata, mla_positions, actual_rows=actual_rows, max_rows=plan.padded_rows
+                )
+                self._validate_mla_plan_metadata(plan, layer, mla_meta)
+                per_layer_decoded.append(
+                    (
+                        layer,
+                        SimpleNamespace(
+                            is_mla=True,
+                            mla_meta=mla_meta,
+                            actual_rows=actual_rows,
+                            rows=plan.padded_rows,
+                        ),
+                    )
+                )
+        if not per_layer_decoded:
+            raise UnsupportedDecode("no target layers available for fast DP FULL graph replay")
+        return per_layer_decoded[0][1], per_layer_decoded
+
     def prepare_dp_unified_preflight(
         self,
         desc: Any,
         frame: Any,
     ) -> tuple[bool, bool, Any, Exception | None]:
         """Run pre-vote local FULL-graph preflight + async status polling for DP > 1 unified consensus."""
+        is_local_dummy = bool(getattr(frame, "local_dummy", True))
         is_active_full = (
-            not getattr(frame, "local_dummy", True)
+            not is_local_dummy
             and bool(getattr(frame, "dp_local_pure", False))
             and getattr(frame, "execution_mode", "unsupported") == "full_graph"
         )
-        sticky_err = self._poll_async_status_ring(reserve_next=is_active_full)
         is_captured = self._is_captured_mk_desc(desc)
         try:
             plan = self._plans.get(desc) if desc is not None else None
         except TypeError:
             plan = None
+        is_dummy_full = (
+            is_local_dummy
+            and plan is not None
+            and plan.tokens_per_req == 1
+            and _is_self_contained_ssm(plan)
+            and not _has_kv_transfer_group()
+        )
+        sticky_err = self._poll_async_status_ring(reserve_next=(is_active_full or is_dummy_full))
         with suppress(AttributeError):
             frame.dp_has_full_plan = (plan is not None) or is_captured
+        if is_dummy_full:
+            assert plan is not None
+            try:
+                self._sync_status_stream_before_reset()
+            except Exception as exc:
+                sticky_err = self._record_sticky_async_error(
+                    MegaKernelCollectiveError(f"MC2 FULL graph async status stream dependency failed: {exc}")
+                )
+                return False, True, None, sticky_err
+            if not self._dummy_live_caches_match(plan):
+                return False, True, None, sticky_err
+            local_need_sync_status = (
+                (not plan.verified_once)
+                or (not self.fast_full_graph_replay)
+                or (not self.dp_async_status_check)
+                or (not self._has_unified_async_status_slabs(plan))
+                or (self.status_check_interval > 0 and (plan.replay_count + 1) % self.status_check_interval == 0)
+            )
+            dummy_first = SimpleNamespace(actual_rows=0, rows=plan.padded_rows, is_dummy=True)
+            return True, local_need_sync_status, (desc, plan, dummy_first, []), sticky_err
         if not is_active_full:
             if is_captured and plan is None:
                 return (
@@ -1721,7 +1900,7 @@ class MegaKernelGraphController:
                         "captured MegaKernel FULL graph descriptor lost its live plan; abort job"
                     ),
                 )
-            return True, True, None, sticky_err
+            return (not is_local_dummy), True, None, sticky_err
         if plan is None:
             if is_captured:
                 return (
@@ -1741,15 +1920,44 @@ class MegaKernelGraphController:
                 MegaKernelCollectiveError(f"MC2 FULL graph async status stream dependency failed: {exc}")
             )
             return False, True, None, sticky_err
+        periodic_sync_due = self.status_check_interval > 0 and (plan.replay_count + 1) % self.status_check_interval == 0
+        use_fast_dp_preflight = (
+            self.fast_full_graph_replay
+            and plan.direct_live_ssm
+            and plan.verified_once
+            and plan.active_preflight_verified_once
+            and plan.tokens_per_req == 1
+            and int(frame.tokens_per_req) == 1
+            and not periodic_sync_due
+        )
         try:
-            first_decoded, per_layer_decoded = self._local_preflight_replay_no_collective(
-                plan,
-                actual_rows=int(frame.actual_rows),
-                physical_rows=int(frame.rows),
-                tokens_per_req=int(frame.tokens_per_req),
-                step_cache=frame.step_metadata_cache,
-                input_batch=getattr(frame, "input_batch", None),
-            )
+            if use_fast_dp_preflight:
+                try:
+                    first_decoded, per_layer_decoded = self._fast_local_preflight_replay_no_collective(
+                        plan,
+                        actual_rows=int(frame.actual_rows),
+                        physical_rows=int(frame.rows),
+                        tokens_per_req=int(frame.tokens_per_req),
+                        input_batch=getattr(frame, "input_batch", None),
+                    )
+                except self._FastPreflightInconclusive:
+                    first_decoded, per_layer_decoded = self._local_preflight_replay_no_collective(
+                        plan,
+                        actual_rows=int(frame.actual_rows),
+                        physical_rows=int(frame.rows),
+                        tokens_per_req=int(frame.tokens_per_req),
+                        step_cache=frame.step_metadata_cache,
+                        input_batch=getattr(frame, "input_batch", None),
+                    )
+            else:
+                first_decoded, per_layer_decoded = self._local_preflight_replay_no_collective(
+                    plan,
+                    actual_rows=int(frame.actual_rows),
+                    physical_rows=int(frame.rows),
+                    tokens_per_req=int(frame.tokens_per_req),
+                    step_cache=frame.step_metadata_cache,
+                    input_batch=getattr(frame, "input_batch", None),
+                )
         except UnsupportedDecode:
             return False, True, None, sticky_err
         except Exception as exc:
@@ -1761,7 +1969,7 @@ class MegaKernelGraphController:
             or (not self.dp_async_status_check)
             or (not self._has_unified_async_status_slabs(plan))
             or (plan.tokens_per_req != 1)
-            or (self.status_check_interval > 0 and (plan.replay_count + 1) % self.status_check_interval == 0)
+            or periodic_sync_due
         )
         return True, local_need_sync_status, (desc, plan, first_decoded, per_layer_decoded), sticky_err
 
@@ -1858,12 +2066,21 @@ class MegaKernelGraphController:
         skip_stream_sync: bool = False,
     ) -> None:
         if isinstance(per_layer_decoded, list):
-            first_decoded = per_layer_decoded[0][1]
-            decoded_entries = per_layer_decoded
+            if not per_layer_decoded:
+                first_decoded = SimpleNamespace(actual_rows=0, rows=plan.padded_rows, is_dummy=True)
+                decoded_entries: list[tuple[Any, Any]] = []
+            else:
+                first_decoded = per_layer_decoded[0][1]
+                decoded_entries = per_layer_decoded
         else:
             first_decoded = per_layer_decoded
-            decoded_entries = [(layer, first_decoded) for layer, _ in self.layer_entries]
-        actual_rows = first_decoded.actual_rows or first_decoded.rows
+            decoded_entries = (
+                []
+                if getattr(first_decoded, "is_dummy", False)
+                else [(layer, first_decoded) for layer, _ in self.layer_entries]
+            )
+        raw_actual = getattr(first_decoded, "actual_rows", None)
+        actual_rows = int(first_decoded.rows) if raw_actual is None else int(raw_actual)
         if force_status_reset is not None:
             need_status_check = bool(force_status_reset)
         else:
@@ -1881,6 +2098,19 @@ class MegaKernelGraphController:
             else:
                 for mla_layer, _ in plan.mla_layers:
                     plan.layer_bindings[mla_layer.layer_idx].outputs[6].fill_(-(2**31))
+            if actual_rows == 0 and _is_self_contained_ssm(plan):
+                if plan.status_slab_view is not None:
+                    plan.status_slab_view.fill_(-(2**31))
+                else:
+                    for kda_layer, _ in self.layer_entries:
+                        if getattr(kda_layer, "layer_kind", None) == "mla":
+                            continue
+                        binding = plan.layer_bindings[kda_layer.layer_idx]
+                        for status_tensor in binding.status_buffers.values():
+                            status_tensor.fill_(-(2**31))
+        if actual_rows == 0:
+            plan.set_inactive_capture_rows()
+            return
         # Stage all MLA layers' pinned metadata buffers (padding-safe: row_valid=0, slot=-1 for padding rows).
         for layer, decoded in decoded_entries:
             if not getattr(decoded, "is_mla", False):
@@ -1927,11 +2157,28 @@ class MegaKernelGraphController:
                 rec_src = decoded.recurrent_slots_i64[:actual_rows]
                 if plan.direct_live_ssm:
                     assert slot_bufs.state_indices_i32 is not None
-                    if (
+                    conv_cap = getattr(decoded, "conv_cap", None)
+                    rec_cap = getattr(decoded, "rec_cap", None)
+                    same_src = (
                         conv_src.data_ptr() == rec_src.data_ptr()
                         and conv_src.dtype == rec_src.dtype
                         and tuple(conv_src.stride()) == tuple(rec_src.stride())
-                    ):
+                    )
+                    if conv_cap is not None and rec_cap is not None:
+                        if same_src and conv_cap == rec_cap:
+                            in_range = (conv_src >= 0) & (conv_src < conv_cap)
+                            safe_src = torch.where(in_range, conv_src, conv_src.new_full((), -1))
+                            slot_bufs.state_indices_i32[:actual_rows].copy_(safe_src.unsqueeze(1))
+                        else:
+                            safe_c = torch.where(
+                                (conv_src >= 0) & (conv_src < conv_cap), conv_src, conv_src.new_full((), -1)
+                            )
+                            safe_r = torch.where(
+                                (rec_src >= 0) & (rec_src < rec_cap), rec_src, rec_src.new_full((), -1)
+                            )
+                            slot_bufs.state_indices_i32[:actual_rows, 0].copy_(safe_c)
+                            slot_bufs.state_indices_i32[:actual_rows, 1].copy_(safe_r)
+                    elif same_src:
                         slot_bufs.state_indices_i32[:actual_rows].copy_(conv_src.unsqueeze(1))
                     else:
                         slot_bufs.state_indices_i32[:actual_rows, 0].copy_(conv_src)
@@ -2047,6 +2294,8 @@ class MegaKernelGraphController:
                     )
             elif self.dp_size > 1 and self.dp_async_status_check and plan.tokens_per_req == 1:
                 self._enqueue_async_status_check(plan)
+            if bool(per_layer_decoded) and not plan.active_preflight_verified_once:
+                plan.active_preflight_verified_once = True
             if self._can_use_uncoordinated_fast_replay(plan):
                 with suppress(TypeError):
                     self._verified_fast_descs[plan.desc] = plan.replay_count
@@ -2491,11 +2740,11 @@ class MegaKernelGraphController:
                         raise MegaKernelCollectiveError(
                             "unified DP FULL graph replay missing agreed preflight cache or plan; abort job"
                         )
-                    _, _, _, per_layer_decoded = cached
+                    _, _, first_decoded, per_layer_decoded = cached
                     sync_req = bool(getattr(controller.gate, "current_dp_sync_status_required", lambda: True)())
                     controller._stage_replay_buffers(
                         plan,
-                        per_layer_decoded,
+                        per_layer_decoded if per_layer_decoded else first_decoded,
                         force_status_reset=(sync_req or controller.dp_async_status_check),
                         skip_stream_sync=True,
                     )

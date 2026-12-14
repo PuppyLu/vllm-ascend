@@ -861,17 +861,52 @@ class V2SchedulerEvidence:
                 preflight_ok = False
                 hook_err = exc
         combined_error = local_error or frame.dp_local_error or hook_err
-        local_accepted = combined_error is None and not frame.local_dummy and frame.dp_local_pure and bool(preflight_ok)
+        dummy_full_plan = None
+        local_accepted = False
+        vote_mode = frame.execution_mode
+        vote_rows = frame.rows
+        vote_tpr = frame.tokens_per_req
+        vote_padded = frame.padded_tokens
+        vote_tp_words = frame.tp_fingerprint_words
+        try:
+            if (
+                frame.local_dummy
+                and not bool(pre_embeds)
+                and combined_error is None
+                and bool(preflight_ok)
+                and isinstance(preflight_cache, tuple)
+                and len(preflight_cache) == 4
+                and getattr(preflight_cache[2], "is_dummy", False)
+                and getattr(preflight_cache[1], "tokens_per_req", 0) == 1
+            ):
+                from vllm_ascend.models.glm5next.mega_kernel_collectives import DUMMY_DP_TP_FINGERPRINT_WORDS
+
+                dummy_full_plan = preflight_cache[1]
+                dummy_rows = int(dummy_full_plan.padded_rows)
+                local_accepted = True
+                vote_mode = "full_graph"
+                vote_rows = dummy_rows
+                vote_tpr = 1
+                vote_padded = dummy_rows
+                vote_tp_words = DUMMY_DP_TP_FINGERPRINT_WORDS if self._dp_unified_tp_size > 1 else None
+            else:
+                local_accepted = (
+                    combined_error is None and not frame.local_dummy and frame.dp_local_pure and bool(preflight_ok)
+                )
+        except Exception as exc:
+            combined_error = combined_error or exc
+            dummy_full_plan = None
+            local_accepted = False
         need_post_vote_prep = bool(frame.dp_has_full_plan) or bool(pre_embeds)
         agree_kwargs: dict[str, Any] = {
             "is_dummy": frame.local_dummy,
             "accepted": local_accepted,
-            "execution_mode": frame.execution_mode,
-            "rows": frame.rows,
-            "tokens_per_req": frame.tokens_per_req,
-            "padded_tokens": frame.padded_tokens,
+            "execution_mode": vote_mode,
+            "rows": vote_rows,
+            "tokens_per_req": vote_tpr,
+            "padded_tokens": vote_padded,
             "need_sync_status": bool(need_sync_status),
-            "tp_fingerprint_words": frame.tp_fingerprint_words,
+            "tp_fingerprint_words": vote_tp_words,
             "local_error": combined_error,
         }
         if self._dp_unified_accepts_full_plan:
@@ -896,6 +931,14 @@ class V2SchedulerEvidence:
         accepted_step = bool(decision.accepted and local_accepted)
         if accepted_step:
             frame.pure = True
+            if dummy_full_plan is not None:
+                dummy_rows = int(dummy_full_plan.padded_rows)
+                frame.execution_mode = "full_graph"
+                frame.rows = dummy_rows
+                frame.actual_rows = 0
+                frame.tokens_per_req = 1
+                frame.padded_tokens = dummy_rows
+                frame.reason = "dp_dummy_full_graph_replay"
             frame.dp_preflight_cache = preflight_cache
         else:
             frame.pure = False

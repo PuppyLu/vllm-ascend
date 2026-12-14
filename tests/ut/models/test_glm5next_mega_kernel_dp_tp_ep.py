@@ -3781,6 +3781,7 @@ def test_dp2_unified_full_graph_mla_preflight_and_async_status_ring():
         num_decodes=actual_rows,
         num_actual_tokens=actual_rows,
         num_decode_tokens=actual_rows,
+        non_spec_query_start_loc=torch.arange(actual_rows + 1, dtype=torch.int32),
         non_spec_state_indices_tensor=rec_slots,
         non_spec_decode_metadata=types.SimpleNamespace(
             causal_conv1d=types.SimpleNamespace(cache_indices=conv_slots),
@@ -4604,3 +4605,760 @@ def test_reg02_single_layer_benchmark_rejects_piecewise_cudagraph(tmp_path: Path
             enforce_eager=False,
             bench_layer=3,
         )
+
+
+def _make_hybrid_strided_kda_caches(num_pages: int = 8, local_heads: int = 2):
+    """Build interleaved non-contiguous hybrid shared-page KDA conv + recurrent views."""
+    conv_row_bytes = 3 * local_heads * 384 * 2
+    rec_row_bytes = local_heads * 128 * 128 * 4
+    gap_bytes = 512
+    page_bytes = conv_row_bytes + gap_bytes + rec_row_bytes + gap_bytes
+    backing = torch.zeros((num_pages, page_bytes), dtype=torch.uint8)
+    conv = torch.as_strided(
+        backing.view(torch.bfloat16).view(-1),
+        size=(num_pages, 3, local_heads * 384),
+        stride=(page_bytes // 2, local_heads * 384, 1),
+        storage_offset=0,
+    )
+    rec = torch.as_strided(
+        backing.view(torch.float32).view(-1),
+        size=(num_pages, local_heads, 128, 128),
+        stride=(page_bytes // 4, 128 * 128, 128, 1),
+        storage_offset=(conv_row_bytes + gap_bytes) // 4,
+    )
+    assert not conv.is_contiguous() and not rec.is_contiguous()
+    return backing, conv, rec
+
+
+def test_p0_1_strided_live_ssm_fast_and_dp_preflight():
+    """P0 #1: non-contiguous hybrid shared-page live SSM caches pass fast_path & DP preflight; drift is rejected."""
+    dev = torch.device("cpu")
+    _backing, conv_s, rec_s = _make_hybrid_strided_kda_caches(num_pages=8, local_heads=2)
+    layer0 = types.SimpleNamespace(
+        layer_idx=0,
+        num_hidden_layers=60,
+        layer_kind="kda",
+        _mlp_is_moe=True,
+        mhc=True,
+        is_mtp_layer=False,
+        is_sequence_parallel=False,
+        mlp=types.SimpleNamespace(enable_eplb=False),
+        self_attn=types.SimpleNamespace(
+            prefix="l0",
+            pcp_size=1,
+            kv_cache=(conv_s, rec_s),
+            num_heads=4,
+            local_num_heads=2,
+            head_dim=128,
+        ),
+    )
+
+    class _HashDesc:
+        def __init__(self, num_reqs: int, num_tokens: int):
+            self.cg_mode = types.SimpleNamespace(name="FULL")
+            self.num_reqs = num_reqs
+            self.num_tokens = num_tokens
+
+    desc = _HashDesc(4, 4)
+    layout0 = (
+        tuple(conv_s.shape),
+        tuple(conv_s.stride()),
+        conv_s.dtype,
+        conv_s.device,
+        tuple(rec_s.shape),
+        tuple(rec_s.stride()),
+        rec_s.dtype,
+        rec_s.device,
+        False,
+    )
+    plan = _GRAPH.FullGraphPlan(
+        desc=desc,
+        padded_rows=4,
+        tokens_per_req=1,
+        padded_tokens=4,
+        stream_ptr=0,
+        bucket_key=(4, 1),
+        bucket=types.SimpleNamespace(set_active_rows=lambda n: None),
+        layer_bindings={},
+        conv_slots_i64=torch.zeros(4, dtype=torch.int64),
+        rec_init_slots_i64=torch.zeros(4, dtype=torch.int64),
+        conv_offsets_i64=None,
+        spec_rec_slots_i64=None,
+        layer_slot_groups={0: "g0"},
+        status_slab_view=torch.zeros(8, dtype=torch.int32),
+        direct_live_ssm=True,
+        verified_once=True,
+        active_preflight_verified_once=True,
+        replay_count=1,
+        group_rep_layers=[(layer0, None)],
+        rep_live_ptrs={0: (int(conv_s.data_ptr()), int(rec_s.data_ptr()))},
+        rep_live_layouts={0: layout0},
+    )
+    slots = torch.tensor([1, 5], dtype=torch.int64)
+    qsl = torch.tensor([0, 1, 2], dtype=torch.int32)
+    meta = types.SimpleNamespace(
+        pcp_context=None,
+        num_prefills=0,
+        num_spec_decodes=0,
+        num_decodes=2,
+        num_actual_tokens=2,
+        num_decode_tokens=2,
+        non_spec_query_start_loc=qsl,
+        non_spec_decode_metadata=types.SimpleNamespace(causal_conv1d=types.SimpleNamespace(cache_indices=slots)),
+        non_spec_state_indices_tensor=slots,
+    )
+    runner = types.SimpleNamespace(model_state=types.SimpleNamespace(attn_metadata={"l0": meta}))
+    ctrl = _GRAPH.MegaKernelGraphController(
+        runner=runner,
+        gate=types.SimpleNamespace(
+            execution_mode=lambda: "full_graph",
+            current_step_actual_rows=lambda: 2,
+            current_step_rows=lambda: 4,
+            current_step_tokens_per_req=lambda: 1,
+            current_step_reason=lambda: "ok",
+            current_step_cache=lambda: {},
+            current_step_batch=lambda: None,
+            is_pure_decode=lambda: True,
+        ),
+        coordinator=None,
+        pool=types.SimpleNamespace(
+            device=dev,
+            get_preflight_scratch=lambda: torch.zeros(1, dtype=torch.int32),
+            _mark_sessions_failed=lambda: None,
+        ),
+        layer_entries=[(layer0, types.SimpleNamespace(validate_static_once=lambda lyr: None))],
+        abi=types.SimpleNamespace(max_rows_per_source=16, max_total_rows=64),
+        world=1,
+        control_device=dev,
+        control_group="ctrl",
+        dp_size=1,
+        manager_cls=type("_MgrS", (), {"capture": lambda *a: None, "run_fullgraph": lambda *a: None}),
+        direct_live_ssm=True,
+        fast_full_graph_replay=True,
+        dp_async_status_check=True,
+    )
+    ctrl._plans[desc] = plan
+
+    # 1. All 3 preflight paths (_fast_preflight_replay, _local_preflight_replay_no_collective,
+    #    _fast_local_preflight_replay_no_collective) ACCEPT strided live SSM cache!
+    ok_fp, first_fp, decoded_fp, err_fp = ctrl._preflight_replay(plan)
+    assert ok_fp is True and first_fp is not None and len(decoded_fp) == 1 and err_fp is None
+    first_full, decoded_full = ctrl._local_preflight_replay_no_collective(
+        plan, actual_rows=2, physical_rows=4, tokens_per_req=1, step_cache={}
+    )
+    assert first_full.actual_rows == 2 and len(decoded_full) == 1
+    first_fast, decoded_fast = ctrl._fast_local_preflight_replay_no_collective(
+        plan, actual_rows=2, physical_rows=4, tokens_per_req=1
+    )
+    assert first_fast.actual_rows == 2 and len(decoded_fast) == 1
+
+    # 2. Drifted stride(0) on same base pointer MUST be rejected cleanly on all 3 paths!
+    bad_stride_conv = torch.as_strided(
+        conv_s,
+        size=conv_s.shape,
+        stride=(conv_s.stride(0) + 128, conv_s.stride(1), 1),
+        storage_offset=0,
+    )
+    layer0.self_attn.kv_cache = (bad_stride_conv, rec_s)
+    ok_bad, _, _, _ = ctrl._preflight_replay(plan)
+    assert ok_bad is False
+    with pytest.raises(_GRAPH.UnsupportedDecode):
+        ctrl._local_preflight_replay_no_collective(
+            plan, actual_rows=2, physical_rows=4, tokens_per_req=1, step_cache={}
+        )
+    with pytest.raises(_GRAPH.UnsupportedDecode):
+        ctrl._fast_local_preflight_replay_no_collective(plan, actual_rows=2, physical_rows=4, tokens_per_req=1)
+
+
+def test_p0_2_dummy_dp_full_graph_replay_and_verified_lifecycle():
+    """P0 #2: mixed active+dummy FULL T=1 replays graph with actual_rows=0; all-dummy/non-FULL/T>1 still rejected."""
+
+    # 1. Unified agreement matrix on CPU mock all_reduce
+    def _run_two_dp(r0_kw: dict[str, Any], r1_kw: dict[str, Any]):
+        p0, _ = _COLLECTIVES._pack_dp_unified_payload(
+            **r0_kw,
+            max_rows_per_source=64,
+            max_total_rows=128,
+            world=2,
+            dp_size=2,
+            tp_size=1,
+            dp_rank=0,
+            need_sync_status=False,
+            has_full_plan=True,
+            tp_fingerprint_words=None,
+            local_error=None,
+        )
+        p1, _ = _COLLECTIVES._pack_dp_unified_payload(
+            **r1_kw,
+            max_rows_per_source=64,
+            max_total_rows=128,
+            world=2,
+            dp_size=2,
+            tp_size=1,
+            dp_rank=1,
+            need_sync_status=False,
+            has_full_plan=True,
+            tp_fingerprint_words=None,
+            local_error=None,
+        )
+        reduced = torch.tensor([max(a, b) for a, b in zip(p0, p1)], dtype=torch.int32)
+
+        def _fake_ar(tensor, op=None, group=None):
+            tensor.copy_(reduced)
+
+        with patch.object(_COLLECTIVES.dist, "all_reduce", side_effect=_fake_ar):
+            return _COLLECTIVES.agree_dp_step_unified(
+                **r1_kw,
+                max_rows_per_source=64,
+                max_total_rows=128,
+                world=2,
+                dp_size=2,
+                tp_size=1,
+                dp_rank=1,
+                device="cpu",
+                ep_group="ep",
+            )
+
+    active_full = dict(
+        is_dummy=False, accepted=True, execution_mode="full_graph", rows=16, tokens_per_req=1, padded_tokens=16
+    )
+    dummy_full = dict(
+        is_dummy=True, accepted=True, execution_mode="full_graph", rows=16, tokens_per_req=1, padded_tokens=16
+    )
+    dec_ok = _run_two_dp(active_full, dummy_full)
+    assert dec_ok.accepted is True and dec_ok.rows == 16 and dec_ok.any_dummy is True and dec_ok.any_active is True
+
+    # All-dummy MUST reject
+    assert _run_two_dp(dummy_full, dummy_full).accepted is False
+    # Non-FULL (eager / piecewise) MUST reject
+    assert (
+        _run_two_dp({**active_full, "execution_mode": "eager"}, {**dummy_full, "execution_mode": "eager"}).accepted
+        is False
+    )
+    assert (
+        _run_two_dp(
+            {**active_full, "execution_mode": "piecewise"}, {**dummy_full, "execution_mode": "piecewise"}
+        ).accepted
+        is False
+    )
+    # T > 1 MUST reject
+    assert (
+        _run_two_dp(
+            {**active_full, "tokens_per_req": 2, "padded_tokens": 32},
+            {**dummy_full, "tokens_per_req": 2, "padded_tokens": 32},
+        ).accepted
+        is False
+    )
+    # Active rejected or row mismatch MUST reject
+    assert _run_two_dp({**active_full, "accepted": False}, dummy_full).accepted is False
+    assert _run_two_dp({**active_full, "rows": 32, "padded_tokens": 32}, dummy_full).accepted is False
+
+    # 2. Dummy rank lifecycle: verified_once flips on step 1 -> 0 sync barriers on step 2,
+    #    while active_preflight_verified_once stays False until first active step commits!
+    dev = torch.device("cpu")
+    _backing, conv_s, rec_s = _make_hybrid_strided_kda_caches(num_pages=4, local_heads=2)
+    layer0 = types.SimpleNamespace(
+        layer_idx=0,
+        num_hidden_layers=60,
+        layer_kind="kda",
+        _mlp_is_moe=True,
+        mhc=True,
+        is_mtp_layer=False,
+        is_sequence_parallel=False,
+        mlp=types.SimpleNamespace(enable_eplb=False),
+        self_attn=types.SimpleNamespace(
+            prefix="l0", pcp_size=1, kv_cache=(conv_s, rec_s), num_heads=4, local_num_heads=2, head_dim=128
+        ),
+    )
+
+    class _HashDesc:
+        def __init__(self):
+            self.cg_mode = types.SimpleNamespace(name="FULL")
+            self.num_reqs = 4
+            self.num_tokens = 4
+
+    desc = _HashDesc()
+    active_rows_seen: list[int] = []
+    state_idx_buf = torch.zeros((4, 2), dtype=torch.int32)
+    status_slab = torch.zeros(8, dtype=torch.int32)
+    plan = _GRAPH.FullGraphPlan(
+        desc=desc,
+        padded_rows=4,
+        tokens_per_req=1,
+        padded_tokens=4,
+        stream_ptr=0,
+        bucket_key=(4, 1),
+        bucket=types.SimpleNamespace(set_active_rows=lambda n: active_rows_seen.append(n)),
+        layer_bindings={},
+        conv_slots_i64=torch.zeros(4, dtype=torch.int64),
+        rec_init_slots_i64=torch.zeros(4, dtype=torch.int64),
+        conv_offsets_i64=None,
+        spec_rec_slots_i64=None,
+        layer_slot_groups={0: "g0"},
+        slot_groups={
+            "g0": _GRAPH.SlotGroupBuffers(
+                conv_slots_i64=torch.zeros(4, dtype=torch.int64),
+                rec_init_slots_i64=torch.zeros(4, dtype=torch.int64),
+                conv_offsets_i64=None,
+                spec_rec_slots_i64=None,
+                state_indices_i32=state_idx_buf,
+            )
+        },
+        status_slab_view=status_slab,
+        direct_live_ssm=True,
+        verified_once=False,
+        active_preflight_verified_once=False,
+        replay_count=0,
+        group_rep_layers=[(layer0, None)],
+        rep_live_ptrs={0: (int(conv_s.data_ptr()), int(rec_s.data_ptr()))},
+    )
+    runner = types.SimpleNamespace(model_state=types.SimpleNamespace(attn_metadata={}))
+    ctrl = _GRAPH.MegaKernelGraphController(
+        runner=runner,
+        gate=types.SimpleNamespace(),
+        coordinator=None,
+        pool=types.SimpleNamespace(
+            device=dev,
+            get_agree_scratch=lambda: torch.zeros(1, dtype=torch.int32),
+            _mark_sessions_failed=lambda: None,
+        ),
+        layer_entries=[(layer0, types.SimpleNamespace(validate_static_once=lambda lyr: None))],
+        abi=types.SimpleNamespace(max_rows_per_source=16, max_total_rows=64),
+        world=2,
+        control_device=dev,
+        control_group="ctrl",
+        dp_size=2,
+        manager_cls=type("_MgrD", (), {"capture": lambda *a: None, "run_fullgraph": lambda *a: None}),
+        direct_live_ssm=True,
+        fast_full_graph_replay=True,
+        dp_async_status_check=True,
+    )
+    ctrl._plans[desc] = plan
+    dummy_frame = types.SimpleNamespace(local_dummy=True, dp_local_pure=False, execution_mode="unsupported")
+
+    # Step 1 (dummy, unverified): ok=True, need_sync=True, stages actual_rows=0 -> all (-1,-1) + resets status slab!
+    ok1, sync1, cache1, err1 = ctrl.prepare_dp_unified_preflight(desc, dummy_frame)
+    assert ok1 is True and sync1 is True and err1 is None and cache1 is not None
+    _, _, dummy_first, per_layer = cache1
+    assert dummy_first.actual_rows == 0 and per_layer == []
+    ctrl._stage_replay_buffers(plan, dummy_first, force_status_reset=True, skip_stream_sync=True)
+    assert active_rows_seen[-1] == 0
+    assert bool(torch.all(state_idx_buf == -1).item())
+    assert bool(torch.all(status_slab == -(2**31)).item())
+    status_slab.zero_()
+    with patch.object(_GRAPH.dist, "all_reduce", lambda t, op=None, group=None: None):
+        ctrl._commit_replay(plan, per_layer, force_sync_status=True)
+    assert plan.verified_once is True and plan.active_preflight_verified_once is False
+
+    # Step 2 (dummy, verified): need_sync=False -> ZERO sync status barrier on steps 2..N of c=1!
+    ok2, sync2, _, err2 = ctrl.prepare_dp_unified_preflight(desc, dummy_frame)
+    assert ok2 is True and sync2 is False and err2 is None
+
+    # Step 3 (first active step on previously-dummy rank): active_preflight_verified_once is still False,
+    # so full preflight MUST run and reject duplicate slots [0, 0]!
+    dup_s = torch.tensor([0, 0], dtype=torch.int64)
+    qsl = torch.tensor([0, 1, 2], dtype=torch.int32)
+    runner.model_state.attn_metadata = {
+        "l0": types.SimpleNamespace(
+            pcp_context=None,
+            num_prefills=0,
+            num_spec_decodes=0,
+            num_decodes=2,
+            num_actual_tokens=2,
+            num_decode_tokens=2,
+            non_spec_query_start_loc=qsl,
+            non_spec_decode_metadata=types.SimpleNamespace(causal_conv1d=types.SimpleNamespace(cache_indices=dup_s)),
+            non_spec_state_indices_tensor=dup_s,
+        )
+    }
+    active_frame = types.SimpleNamespace(
+        local_dummy=False,
+        dp_local_pure=True,
+        execution_mode="full_graph",
+        actual_rows=2,
+        rows=4,
+        tokens_per_req=1,
+        step_metadata_cache={},
+    )
+    ok3, _, _, err3 = ctrl.prepare_dp_unified_preflight(desc, active_frame)
+    assert ok3 is False and err3 is None
+
+    # Step 4 (dummy with drifted live cache ptr): MUST reject!
+    layer0.self_attn.kv_cache = (torch.zeros_like(conv_s), rec_s)
+    ok4, _, _, _ = ctrl.prepare_dp_unified_preflight(desc, dummy_frame)
+    assert ok4 is False
+
+
+def test_p1_steady_state_dp_fast_preflight_zero_d2h():
+    """P1: steady-state DP > 1 T=1 preflight performs ZERO .cpu()/.tolist()/.item() D2H syncs."""
+    dev = torch.device("cpu")
+    _backing, conv_s, rec_s = _make_hybrid_strided_kda_caches(num_pages=6, local_heads=2)
+    layer0 = types.SimpleNamespace(
+        layer_idx=0,
+        num_hidden_layers=60,
+        layer_kind="kda",
+        _mlp_is_moe=True,
+        mhc=True,
+        is_mtp_layer=False,
+        is_sequence_parallel=False,
+        mlp=types.SimpleNamespace(enable_eplb=False),
+        self_attn=types.SimpleNamespace(
+            prefix="l0", pcp_size=1, kv_cache=(conv_s, rec_s), num_heads=4, local_num_heads=2, head_dim=128
+        ),
+    )
+
+    class _HashDesc:
+        def __init__(self):
+            self.cg_mode = types.SimpleNamespace(name="FULL")
+            self.num_reqs = 4
+            self.num_tokens = 4
+
+    desc = _HashDesc()
+    plan = _GRAPH.FullGraphPlan(
+        desc=desc,
+        padded_rows=4,
+        tokens_per_req=1,
+        padded_tokens=4,
+        stream_ptr=0,
+        bucket_key=(4, 1),
+        bucket=types.SimpleNamespace(set_active_rows=lambda n: None),
+        layer_bindings={},
+        conv_slots_i64=torch.zeros(4, dtype=torch.int64),
+        rec_init_slots_i64=torch.zeros(4, dtype=torch.int64),
+        conv_offsets_i64=None,
+        spec_rec_slots_i64=None,
+        layer_slot_groups={0: "g0"},
+        status_slab_view=torch.zeros(8, dtype=torch.int32),
+        direct_live_ssm=True,
+        verified_once=True,
+        active_preflight_verified_once=True,
+        replay_count=2,
+        group_rep_layers=[(layer0, None)],
+        rep_live_ptrs={0: (int(conv_s.data_ptr()), int(rec_s.data_ptr()))},
+    )
+    good_s = torch.tensor([1, 3], dtype=torch.int64)
+    qsl = torch.tensor([0, 1, 2], dtype=torch.int32)
+
+    def _meta(**overrides):
+        base = dict(
+            pcp_context=None,
+            num_prefills=0,
+            num_spec_decodes=0,
+            num_decodes=2,
+            num_actual_tokens=2,
+            num_decode_tokens=2,
+            non_spec_query_start_loc=qsl,
+            non_spec_decode_metadata=types.SimpleNamespace(causal_conv1d=types.SimpleNamespace(cache_indices=good_s)),
+            non_spec_state_indices_tensor=good_s,
+        )
+        base.update(overrides)
+        return types.SimpleNamespace(**base)
+
+    runner = types.SimpleNamespace(model_state=types.SimpleNamespace(attn_metadata={"l0": _meta()}))
+    ctrl = _GRAPH.MegaKernelGraphController(
+        runner=runner,
+        gate=types.SimpleNamespace(),
+        coordinator=None,
+        pool=types.SimpleNamespace(
+            device=dev,
+            get_agree_scratch=lambda: torch.zeros(1, dtype=torch.int32),
+            _mark_sessions_failed=lambda: None,
+        ),
+        layer_entries=[(layer0, types.SimpleNamespace(validate_static_once=lambda lyr: None))],
+        abi=types.SimpleNamespace(max_rows_per_source=16, max_total_rows=64),
+        world=4,
+        control_device=dev,
+        control_group="ctrl",
+        dp_size=2,
+        manager_cls=type("_MgrP1", (), {"capture": lambda *a: None, "run_fullgraph": lambda *a: None}),
+        direct_live_ssm=True,
+        fast_full_graph_replay=True,
+        dp_async_status_check=True,
+    )
+    ctrl._plans[desc] = plan
+    frame = types.SimpleNamespace(
+        local_dummy=False,
+        dp_local_pure=True,
+        execution_mode="full_graph",
+        actual_rows=2,
+        rows=4,
+        tokens_per_req=1,
+        step_metadata_cache={},
+    )
+
+    def _forbid_d2h(*args, **kwargs):
+        raise AssertionError("unexpected D2H sync in steady-state DP fast preflight")
+
+    # Both 1D (N,) and singleton-2D (N, 1) slots must pass with ZERO .cpu()/.tolist()/.item() calls!
+    with (
+        patch.object(torch.Tensor, "cpu", _forbid_d2h),
+        patch.object(torch.Tensor, "tolist", _forbid_d2h),
+        patch.object(torch.Tensor, "item", _forbid_d2h),
+    ):
+        for s_c in (good_s, good_s.unsqueeze(1)):
+            runner.model_state.attn_metadata = {
+                "l0": _meta(
+                    non_spec_decode_metadata=types.SimpleNamespace(
+                        causal_conv1d=types.SimpleNamespace(cache_indices=s_c)
+                    )
+                )
+            }
+            ok, need_sync, cache, err = ctrl.prepare_dp_unified_preflight(desc, frame)
+            assert ok is True and need_sync is False and cache is not None and err is None
+
+        # Metadata violations are still rejected immediately without D2H!
+        for bad_meta in (
+            _meta(num_prefills=1),
+            _meta(num_spec_decodes=1),
+            _meta(pcp_context=object()),
+            _meta(num_decodes=3),
+        ):
+            runner.model_state.attn_metadata = {"l0": bad_meta}
+            ok, _, cache, err = ctrl.prepare_dp_unified_preflight(desc, frame)
+            assert ok is False and cache is None and err is None
+
+        # Missing layer metadata rejected
+        runner.model_state.attn_metadata = {}
+        ok, _, cache, err = ctrl.prepare_dp_unified_preflight(desc, frame)
+        assert ok is False and cache is None and err is None
+
+
+def test_cr14_cr15_cr16_hardening():
+    """CR-14/15/16: intra-DP TP dummy/active split aborts; non-rep group drift rejected; int64 OOB clamped to -1."""
+    # CR-16: Intra-DP TP dummy/active split inside DP replica 0 MUST raise MegaKernelCollectiveError!
+    fp_active = (1, 2, 3, 4, 5, 6, 7, 8)
+    for active_acc in (True, False):
+        p_act, _ = _COLLECTIVES._pack_dp_unified_payload(
+            is_dummy=False,
+            accepted=active_acc,
+            execution_mode="full_graph",
+            rows=16,
+            tokens_per_req=1,
+            padded_tokens=16,
+            max_rows_per_source=64,
+            max_total_rows=128,
+            world=4,
+            dp_size=2,
+            tp_size=2,
+            dp_rank=0,
+            need_sync_status=False,
+            has_full_plan=True,
+            tp_fingerprint_words=fp_active,
+            local_error=None,
+        )
+        p_dummy, _ = _COLLECTIVES._pack_dp_unified_payload(
+            is_dummy=True,
+            accepted=True,
+            execution_mode="full_graph",
+            rows=16,
+            tokens_per_req=1,
+            padded_tokens=16,
+            max_rows_per_source=64,
+            max_total_rows=128,
+            world=4,
+            dp_size=2,
+            tp_size=2,
+            dp_rank=0,
+            need_sync_status=False,
+            has_full_plan=True,
+            tp_fingerprint_words=_COLLECTIVES.DUMMY_DP_TP_FINGERPRINT_WORDS,
+            local_error=None,
+        )
+        p_dp1, _ = _COLLECTIVES._pack_dp_unified_payload(
+            is_dummy=False,
+            accepted=True,
+            execution_mode="full_graph",
+            rows=16,
+            tokens_per_req=1,
+            padded_tokens=16,
+            max_rows_per_source=64,
+            max_total_rows=128,
+            world=4,
+            dp_size=2,
+            tp_size=2,
+            dp_rank=1,
+            need_sync_status=False,
+            has_full_plan=True,
+            tp_fingerprint_words=fp_active,
+            local_error=None,
+        )
+        reduced = torch.tensor([max(a, b, c) for a, b, c in zip(p_act, p_dummy, p_dp1)], dtype=torch.int32)
+        with (
+            patch.object(
+                _COLLECTIVES.dist,
+                "all_reduce",
+                side_effect=lambda t, op=None, group=None, _r=reduced: t.copy_(_r),
+            ),
+            pytest.raises(_COLLECTIVES.MegaKernelCollectiveError, match="disagreed on dummy_run role"),
+        ):
+            _COLLECTIVES.agree_dp_step_unified(
+                is_dummy=False,
+                accepted=active_acc,
+                execution_mode="full_graph",
+                rows=16,
+                tokens_per_req=1,
+                padded_tokens=16,
+                max_rows_per_source=64,
+                max_total_rows=128,
+                world=4,
+                dp_size=2,
+                tp_size=2,
+                dp_rank=0,
+                device="cpu",
+                ep_group="ep",
+                tp_fingerprint_words=fp_active,
+            )
+
+    # CR-15 & CR-14: Non-rep divergent tensor rejected; equal distinct tensor accepted; int64 OOB clamped to -1!
+    dev = torch.device("cpu")
+    _b0, c0, r0 = _make_hybrid_strided_kda_caches(num_pages=4, local_heads=2)
+    _b2, c2, r2 = _make_hybrid_strided_kda_caches(num_pages=4, local_heads=2)
+    l0 = types.SimpleNamespace(
+        layer_idx=0,
+        num_hidden_layers=60,
+        layer_kind="kda",
+        _mlp_is_moe=True,
+        mhc=True,
+        is_mtp_layer=False,
+        is_sequence_parallel=False,
+        mlp=types.SimpleNamespace(enable_eplb=False),
+        self_attn=types.SimpleNamespace(
+            prefix="l0", pcp_size=1, kv_cache=(c0, r0), num_heads=4, local_num_heads=2, head_dim=128
+        ),
+    )
+    l2 = types.SimpleNamespace(
+        layer_idx=2,
+        num_hidden_layers=60,
+        layer_kind="kda",
+        _mlp_is_moe=True,
+        mhc=True,
+        is_mtp_layer=False,
+        is_sequence_parallel=False,
+        mlp=types.SimpleNamespace(enable_eplb=False),
+        self_attn=types.SimpleNamespace(
+            prefix="l2", pcp_size=1, kv_cache=(c2, r2), num_heads=4, local_num_heads=2, head_dim=128
+        ),
+    )
+
+    class _D:
+        cg_mode = types.SimpleNamespace(name="FULL")
+        num_reqs = 4
+        num_tokens = 4
+
+    desc = _D()
+    state_idx_buf = torch.full((4, 2), -1, dtype=torch.int32)
+    plan = _GRAPH.FullGraphPlan(
+        desc=desc,
+        padded_rows=4,
+        tokens_per_req=1,
+        padded_tokens=4,
+        stream_ptr=0,
+        bucket_key=(4, 1),
+        bucket=types.SimpleNamespace(set_active_rows=lambda n: None),
+        layer_bindings={},
+        conv_slots_i64=torch.zeros(4, dtype=torch.int64),
+        rec_init_slots_i64=torch.zeros(4, dtype=torch.int64),
+        conv_offsets_i64=None,
+        spec_rec_slots_i64=None,
+        layer_slot_groups={0: "g0", 2: "g0"},
+        slot_groups={
+            "g0": _GRAPH.SlotGroupBuffers(
+                conv_slots_i64=torch.zeros(4, dtype=torch.int64),
+                rec_init_slots_i64=torch.zeros(4, dtype=torch.int64),
+                conv_offsets_i64=None,
+                spec_rec_slots_i64=None,
+                state_indices_i32=state_idx_buf,
+            )
+        },
+        status_slab_view=torch.zeros(8, dtype=torch.int32),
+        direct_live_ssm=True,
+        verified_once=True,
+        active_preflight_verified_once=True,
+        replay_count=2,
+        group_rep_layers=[(l0, None)],
+        rep_live_ptrs={0: (int(c0.data_ptr()), int(r0.data_ptr())), 2: (int(c2.data_ptr()), int(r2.data_ptr()))},
+    )
+    runner = types.SimpleNamespace(model_state=types.SimpleNamespace(attn_metadata={}))
+    ctrl = _GRAPH.MegaKernelGraphController(
+        runner=runner,
+        gate=types.SimpleNamespace(),
+        coordinator=None,
+        pool=types.SimpleNamespace(device=dev, _mark_sessions_failed=lambda: None),
+        layer_entries=[
+            (l0, types.SimpleNamespace(validate_static_once=lambda lyr: None)),
+            (l2, types.SimpleNamespace(validate_static_once=lambda lyr: None)),
+        ],
+        abi=types.SimpleNamespace(max_rows_per_source=16, max_total_rows=64),
+        world=4,
+        control_device=dev,
+        control_group="ctrl",
+        dp_size=2,
+        manager_cls=type("_MgrC", (), {"capture": lambda *a: None, "run_fullgraph": lambda *a: None}),
+        direct_live_ssm=True,
+        fast_full_graph_replay=True,
+        dp_async_status_check=True,
+    )
+    ctrl._plans[desc] = plan
+    frame = types.SimpleNamespace(
+        local_dummy=False,
+        dp_local_pure=True,
+        execution_mode="full_graph",
+        actual_rows=2,
+        rows=4,
+        tokens_per_req=1,
+        step_metadata_cache={},
+    )
+    qsl = torch.tensor([0, 1, 2], dtype=torch.int32)
+
+    def _mk_meta(s):
+        return types.SimpleNamespace(
+            pcp_context=None,
+            num_prefills=0,
+            num_spec_decodes=0,
+            num_decodes=2,
+            num_actual_tokens=2,
+            num_decode_tokens=2,
+            non_spec_query_start_loc=qsl,
+            non_spec_decode_metadata=types.SimpleNamespace(causal_conv1d=types.SimpleNamespace(cache_indices=s)),
+            non_spec_state_indices_tensor=s,
+        )
+
+    # CR-15a: Divergent non-rep slot tensor [1, 0] vs [0, 1] -> REJECTED even when active_preflight_verified_once=True!
+    runner.model_state.attn_metadata = {
+        "l0": _mk_meta(torch.tensor([0, 1], dtype=torch.int64)),
+        "l2": _mk_meta(torch.tensor([1, 0], dtype=torch.int64)),
+    }
+    ok_div, _, _, _ = ctrl.prepare_dp_unified_preflight(desc, frame)
+    assert ok_div is False
+
+    # CR-15b: Non-rep layer missing metadata -> REJECTED!
+    runner.model_state.attn_metadata = {"l0": _mk_meta(torch.tensor([0, 1], dtype=torch.int64))}
+    ok_miss, _, _, _ = ctrl.prepare_dp_unified_preflight(desc, frame)
+    assert ok_miss is False
+
+    # CR-15c: Distinct equal-valued tensors -> seamlessly falls back to full check and ACCEPTS!
+    frame.step_metadata_cache.clear()
+    runner.model_state.attn_metadata = {
+        "l0": _mk_meta(torch.tensor([0, 2], dtype=torch.int64)),
+        "l2": _mk_meta(torch.tensor([0, 2], dtype=torch.int64)),
+    }
+    ok_eq, _, _, _ = ctrl.prepare_dp_unified_preflight(desc, frame)
+    assert ok_eq is True
+
+    # CR-14a: int64 wraparound slot 4294967297 in direct_live_ssm staging clamped to -1 (NOT 1!)
+    oob_s = torch.tensor([0, 4294967297], dtype=torch.int64)
+    decoded_oob = types.SimpleNamespace(
+        conv_slots_i64=oob_s, recurrent_slots_i64=oob_s, conv_cap=4, rec_cap=4, actual_rows=2, rows=4
+    )
+    ctrl._stage_replay_buffers(plan, [(l0, decoded_oob)], force_status_reset=False, skip_stream_sync=True)
+    assert state_idx_buf[0].tolist() == [0, 0]
+    assert state_idx_buf[1].tolist() == [-1, -1]
+
+    # CR-14b: in_graph_ssm_commit (direct_live_ssm=False) NEVER uses fast DP preflight -> rejects OOB [0, 4]!
+    plan.direct_live_ssm = False
+    plan.in_graph_ssm_commit = True
+    frame.step_metadata_cache.clear()
+    bad_s = torch.tensor([0, 4], dtype=torch.int64)
+    runner.model_state.attn_metadata = {"l0": _mk_meta(bad_s), "l2": _mk_meta(bad_s)}
+    ok_ig, _, _, _ = ctrl.prepare_dp_unified_preflight(desc, frame)
+    assert ok_ig is False

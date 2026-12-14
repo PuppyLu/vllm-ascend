@@ -324,7 +324,12 @@ def _worker(rank: int, world_size: int, tp_size: int, store_file: str, header_pa
         class _Runner:
             vllm_config = NS(
                 model_config=NS(enforce_eager=False),
-                compilation_config=NS(cudagraph_mode=NS(name="FULL_DECODE_ONLY")),
+                compilation_config=NS(
+                    cudagraph_mode=NS(name="FULL_DECODE_ONLY"),
+                    fast_moe_cold_start=False,
+                    static_forward_context={},
+                ),
+                parallel_config=NS(data_parallel_size=1, use_sequence_parallel_moe=False, is_moe_model=False),
             )
 
             def __init__(self):
@@ -444,7 +449,12 @@ def _worker(rank: int, world_size: int, tp_size: int, store_file: str, header_pa
             device = torch.device("cpu")
             vllm_config = NS(
                 model_config=NS(enforce_eager=True),
-                compilation_config=NS(cudagraph_mode=NS(name="NONE")),
+                compilation_config=NS(
+                    cudagraph_mode=NS(name="NONE"),
+                    fast_moe_cold_start=False,
+                    static_forward_context={},
+                ),
+                parallel_config=NS(data_parallel_size=1, use_sequence_parallel_moe=False, is_moe_model=False),
             )
 
             def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc):
@@ -904,7 +914,12 @@ def _worker(rank: int, world_size: int, tp_size: int, store_file: str, header_pa
             is_first_pp_rank = True
             vllm_config = NS(
                 model_config=NS(enforce_eager=False),
-                compilation_config=NS(cudagraph_mode=NS(name="FULL_DECODE_ONLY")),
+                compilation_config=NS(
+                    cudagraph_mode=NS(name="FULL_DECODE_ONLY"),
+                    fast_moe_cold_start=False,
+                    static_forward_context={},
+                ),
+                parallel_config=NS(data_parallel_size=1, use_sequence_parallel_moe=False, is_moe_model=False),
             )
 
             def __init__(self):
@@ -1250,19 +1265,36 @@ def _worker(rank: int, world_size: int, tp_size: int, store_file: str, header_pa
                 u_runner.model_state.prepare_dummy_inputs(8, 8)
                 assert ep_gloo_counts[0] == 0
 
-                # Mixed active + dummy FULL step -> 2 EP Gloo (unified vote + CR-11 fallback prep barrier)!
+                # Mixed active + dummy FULL T=1 step -> FULL ACLGraph replay on ALL ranks in 1 EP Gloo!
+                # Dummy DP1 stages actual_rows=0 (all (-1,-1) padding rows, zero KV/SSM mutation).
                 ep_gloo_counts[0] = 0
                 res_mix = u_runner.execute_model(s_out, dummy_run=(dp_rank == 1), is_profile=False)
-                assert res_mix[1] is False and res_mix[2] == "full_graph_eager_fallback" and ep_gloo_counts[0] == 2, (
+                assert res_mix[0] == "ok" and res_mix[1] is True and ep_gloo_counts[0] == 1, (
                     rank,
                     res_mix,
                     ep_gloo_counts[0],
                 )
+                assert u_plan.replay_count == 4
+                if dp_rank == 1:
+                    assert bool(torch.all(u_plan.slot_groups["g0"].state_indices_i32 == -1).item())
+                else:
+                    assert bool(torch.all(u_plan.slot_groups["g0"].state_indices_i32[:actual_n] >= 0).item())
+                    assert bool(torch.all(u_plan.slot_groups["g0"].state_indices_i32[actual_n:] == -1).item())
 
-                # CR-11 (mixed active + dummy FULL): active rank 0 raises in fallback model_state.prepare_inputs ->
-                # ALL ranks (incl. dummy DP1!) abort with 0 model forward calls!
+                # All-dummy FULL step (no active DP rank) -> STILL rejected to eager fallback (2 EP Gloo)!
+                ep_gloo_counts[0] = 0
+                res_all_dummy = u_runner.execute_model(s_out, dummy_run=True, is_profile=False)
+                assert (
+                    res_all_dummy[1] is False
+                    and res_all_dummy[2] == "full_graph_eager_fallback"
+                    and ep_gloo_counts[0] == 2
+                ), (rank, res_all_dummy, ep_gloo_counts[0])
+
+                # CR-11 (rejected mixed active + dummy FULL, e.g. bad active metadata): active rank 0 raises
+                # in fallback model_state.prepare_inputs -> ALL ranks (incl. dummy DP1!) abort with 0 forwards!
                 ep_gloo_counts[0] = 0
                 eager_before_mix = u_runner.eager_fallback_entered
+                u_runner.next_attn_metadata = {} if dp_rank == 0 else _make_valid_meta(actual_n)
                 u_runner.raise_in_ms_prepare = rank == 0
                 caught_cr11_mix = False
                 try:
@@ -1272,10 +1304,11 @@ def _worker(rank: int, world_size: int, tp_size: int, store_file: str, header_pa
                 assert caught_cr11_mix and ep_gloo_counts[0] == 2
                 assert u_runner.eager_fallback_entered == eager_before_mix
                 u_runner.raise_in_ms_prepare = False
+                u_runner.next_attn_metadata = _make_valid_meta(actual_n)
 
-                # CR-11 + CR-12 (uses_inputs_embeds=True, mixed active/dummy FULL):
-                # (a) Healthy mixed FULL with stale buffer (1.0) vs fresh active (4.0) & dummy (2.0):
-                #     active gets 4.0, dummy gets 2.0 + 3D positions with 1 embed & 1 prepare call!
+                # CR-11 + CR-12 + CR-17 (uses_inputs_embeds=True, mixed active/dummy FULL):
+                # Multimodal uses_inputs_embeds=True stays on proven eager fallback path;
+                # active gets 4.0, dummy gets 2.0 + 3D positions with 1 embed & 1 prepare call!
                 u_runner.uses_inputs_embeds = True
                 u_runner.model_state.inputs_embeds = torch.ones(64, 16, dtype=torch.bfloat16)
                 de_before = u_runner.dummy_embeds_calls
@@ -1472,7 +1505,12 @@ def _dp1_cr01_worker(rank: int, store_file: str) -> None:
         class _Runner:
             vllm_config = NS(
                 model_config=NS(enforce_eager=False),
-                compilation_config=NS(cudagraph_mode=NS(name="FULL_DECODE_ONLY")),
+                compilation_config=NS(
+                    cudagraph_mode=NS(name="FULL_DECODE_ONLY"),
+                    fast_moe_cold_start=False,
+                    static_forward_context={},
+                ),
+                parallel_config=NS(data_parallel_size=1, use_sequence_parallel_moe=False, is_moe_model=False),
             )
 
             def __init__(self):

@@ -491,6 +491,12 @@ def agree_dp_tp_ep_step_contract(
     return True, int(max_rows)
 
 
+# Disjoint bit-16 role sentinel for dummy DP replicas participating in FULL T=1 graph replay.
+# Strictly disjoint from all valid 16-bit active TP fingerprint words (0..0xFFFF).
+_DUMMY_TP_ROLE_WORD: int = 0x10000
+DUMMY_DP_TP_FINGERPRINT_WORDS: tuple[int, ...] = (_DUMMY_TP_ROLE_WORD,) * _DP_TP_DIGEST_WORDS
+
+
 def _valid_int32_pos(val: Any) -> bool:
     return not isinstance(val, bool) and isinstance(val, int) and 1 <= val <= _INT32_MAX
 
@@ -527,7 +533,16 @@ def _pack_dp_unified_payload(
     if err is not None:
         payload[0] = 2
         return payload, err
-    if is_dummy or accepted is not True:
+    if tp_size > 1:
+        base = _DP_UNIFIED_HEADER_WORDS + 2 * _DP_TP_DIGEST_WORDS * dp_rank
+        if is_dummy:
+            for idx in range(_DP_TP_DIGEST_WORDS):
+                payload[base + idx] = _DUMMY_TP_ROLE_WORD
+                payload[base + _DP_TP_DIGEST_WORDS + idx] = -_DUMMY_TP_ROLE_WORD
+        else:
+            payload[base] = 0
+            payload[base + _DP_TP_DIGEST_WORDS] = 0
+    if accepted is not True or (is_dummy and (execution_mode != "full_graph" or tokens_per_req != 1)):
         payload[0] = 1
         return payload, None
     try:
@@ -550,7 +565,10 @@ def _pack_dp_unified_payload(
                 return payload, None
             words_checked = []
             for w in tp_fingerprint_words:
-                if type(w) is not int or not 0 <= w <= 0xFFFF:
+                if is_dummy:
+                    if type(w) is not int or w != _DUMMY_TP_ROLE_WORD:
+                        raise ValueError(f"invalid dummy TP role word: {w!r}")
+                elif type(w) is not int or not 0 <= w <= 0xFFFF:
                     raise ValueError(f"invalid TP fingerprint word: {w!r}")
                 words_checked.append(w)
         assert mode_code is not None
@@ -649,11 +667,20 @@ def agree_dp_step_unified(
         raise MegaKernelCollectiveError(
             "unified DP step coordination failed on at least one rank; abort job"
         ) from pack_error
+    if tp_size > 1:
+        for d in range(dp_size):
+            base = _DP_UNIFIED_HEADER_WORDS + 2 * _DP_TP_DIGEST_WORDS * d
+            hi0 = reduced[base]
+            neg_lo0 = reduced[base + _DP_TP_DIGEST_WORDS]
+            if hi0 == _DUMMY_TP_ROLE_WORD and neg_lo0 != -_DUMMY_TP_ROLE_WORD:
+                raise MegaKernelCollectiveError(
+                    f"TP ranks within DP replica {d} disagreed on dummy_run role; abort job"
+                )
     any_dummy = bool(reduced[1])
     any_active = bool(reduced[2])
     global_need_sync = bool(reduced[3])
     any_full_plan = bool(reduced[12])
-    if reduced[0] != 0 or any_dummy or not any_active:
+    if reduced[0] != 0 or not any_active:
         return DpUnifiedStepDecision(False, 0, any_dummy, any_active, global_need_sync, any_full_plan)
     mode_hi, mode_neg_lo = reduced[4], reduced[5]
     rows_hi, rows_neg_lo = reduced[6], reduced[7]
@@ -662,6 +689,7 @@ def agree_dp_step_unified(
     geom_ok = (
         mode_hi == -mode_neg_lo
         and mode_hi in (1, 2, 3)
+        and (not any_dummy or (mode_hi == _EXEC_MODE_TO_CODE["full_graph"] and tpr_hi == 1))
         and rows_hi == -rows_neg_lo
         and 1 <= rows_hi <= max_rows_per_source
         and rows_hi * world <= max_total_rows
@@ -678,7 +706,7 @@ def agree_dp_step_unified(
             for k in range(_DP_TP_DIGEST_WORDS):
                 hi = reduced[base + k]
                 neg_lo = reduced[base + _DP_TP_DIGEST_WORDS + k]
-                if not (0 <= hi <= 0xFFFF and hi == -neg_lo):
+                if not ((0 <= hi <= 0xFFFF or hi == _DUMMY_TP_ROLE_WORD) and hi == -neg_lo):
                     return DpUnifiedStepDecision(False, 0, any_dummy, any_active, global_need_sync, any_full_plan)
     return DpUnifiedStepDecision(True, int(rows_hi), any_dummy, any_active, global_need_sync, any_full_plan)
 

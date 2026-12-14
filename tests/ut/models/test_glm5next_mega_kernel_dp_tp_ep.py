@@ -730,7 +730,6 @@ def test_bootstrap_dp2_tp8_ep16_with_mla_and_mtp_takeover(tmp_path: Path):
     assert ctrl.dp_async_status_check is True
     assert gate._steady_state_predicate is None
     assert gate._skip_non_decode_predicate is None
-    assert gate._dp_execute_gate is None
     assert gate._dp_unified_agreement is not None
     assert gate._dp_preflight_hook is not None
     assert ctrl.is_verified_fast_replay(types.SimpleNamespace(cg_mode=types.SimpleNamespace(name="FULL"))) is False
@@ -818,7 +817,6 @@ def test_bootstrap_dp2_tp1_ep2_uses_stage25_padding_protocol(tmp_path: Path):
     assert mla_sess.config.reduce_attn_tp is False
     assert mla_sess._int_attrs()[2] == 0
     assert mla_sess._int_attrs()[-2:] == [2, 1]
-    assert gate._dp_execute_gate is None
     assert gate._dp_unified_agreement is not None
     # tp_size == 1 does not allocate redundant per-TP Gloo groups
     assert created_groups == [
@@ -907,7 +905,7 @@ def test_step_trace_accepts_dp_tp_ep_and_rejects_noncontiguous(tmp_path: Path):
 
     gate = types.SimpleNamespace(
         set_step_agreement=lambda fn: None,
-        set_dp_execute_gate=lambda fn: None,
+        set_dp_unified_agreement=lambda fn, **kw: None,
         step_id=lambda *a: "0" * 64,
         is_pure_decode=lambda: False,
     )
@@ -952,91 +950,6 @@ def test_step_trace_accepts_dp_tp_ep_and_rejects_noncontiguous(tmp_path: Path):
         ranks_map["tp"] = [1, 3, 5, 7, 9, 11, 13, 15]
         with pytest.raises(ValueError, match="DPxTP=EP"):
             _TRACE.install_decode_step_trace(_DummyRunner(), gate, cfg, group_agreed=True)
-
-
-def test_dp_execute_gate_skips_zero_token_cleanup_and_releases_lock_on_error():
-    scheduler = _MODS["mega_kernel_scheduler"]
-
-    class _Runner:
-        def __init__(self):
-            self.gate = None
-            self.observed_reasons: list[str] = []
-
-        def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc, num_active_loras=0):
-            return types.SimpleNamespace(num_reqs=1)
-
-        def execute_model(self, scheduler_output, intermediate_tensors=None, dummy_run=False, is_profile=False):
-            if not dummy_run and getattr(scheduler_output, "total_num_scheduled_tokens", 1) > 0:
-                self.prepare_inputs(scheduler_output, None, None)
-            assert self.gate is not None
-            self.observed_reasons.append(self.gate.current_step_reason())
-            return self.gate.is_pure_decode()
-
-    gate = scheduler.V2SchedulerEvidence(_Runner, capture_guard=lambda: True)
-    gate.install()
-    runner = _Runner()
-    runner.gate = gate
-    calls: list[bool] = []
-    mode = {"behavior": "all_active"}
-
-    def dp_gate(local_dummy: bool) -> bool:
-        calls.append(local_dummy)
-        if mode["behavior"] == "boom":
-            raise RuntimeError("gloo transport error")
-        if mode["behavior"] == "other_dummy":
-            return False
-        return not local_dummy
-
-    gate.set_dp_execute_gate(dp_gate)
-    try:
-        # 1. Zero-token CPU cleanup step (dummy_run=False, total_num_scheduled_tokens=0) must NOT invoke dp_gate.
-        empty_sched = types.SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={})
-        assert runner.execute_model(empty_sched, dummy_run=False, is_profile=False) is False
-        assert calls == []
-        assert runner.observed_reasons[-1] == "no_scheduled_tokens"
-
-        # 2. If dp_gate raises, _execute_lock must be released so subsequent calls and uninstall() succeed.
-        mode["behavior"] = "boom"
-        active_sched = types.SimpleNamespace(total_num_scheduled_tokens=2, num_scheduled_tokens={"r0": 1, "r1": 1})
-        with pytest.raises(RuntimeError, match="gloo transport error"):
-            runner.execute_model(active_sched, dummy_run=False, is_profile=False)
-        assert calls == [False]
-
-        # 3. Active rank when another DP rank is dummy preserves reason="dp_rank_dummy_run" across prepare_inputs.
-        mode["behavior"] = "other_dummy"
-        assert runner.execute_model(active_sched, dummy_run=False, is_profile=False) is False
-        assert calls == [False, False]
-        assert runner.observed_reasons[-1] == "dp_rank_dummy_run"
-
-        # 4. MK-01 pre-DP-sync exception: if execute_model raises BEFORE entering prepare_inputs /
-        # native dispatch_cg_and_sync_dp, finally MUST NOT invoke mixed EP sync (no cyclic deadlock)
-        # and MUST propagate the original exception immediately while releasing _execute_lock!
-        mixed_sync_calls: list[object] = []
-        gate.set_dp_execute_gate(lambda local_dummy: (True, True))
-        gate.set_dp_mixed_prepare_sync(lambda err: mixed_sync_calls.append(err))
-
-        def _pre_dp_boom(scheduler_output, intermediate_tensors=None, dummy_run=False, is_profile=False):
-            del scheduler_output, intermediate_tensors, dummy_run, is_profile
-            raise ValueError("pre_dp_sync_debugger_failure")
-
-        # Call through the installed class wrapper on a subclass/instance whose body fails before prepare_inputs
-        class _PreDpBoomRunner(_Runner):
-            def execute_model(self, scheduler_output, intermediate_tensors=None, dummy_run=False, is_profile=False):
-                return _pre_dp_boom(scheduler_output, intermediate_tensors, dummy_run, is_profile)
-
-        boom_gate = scheduler.V2SchedulerEvidence(_PreDpBoomRunner, capture_guard=lambda: True)
-        boom_gate.install()
-        boom_gate.set_dp_execute_gate(lambda local_dummy: (True, True))
-        boom_gate.set_dp_mixed_prepare_sync(lambda err: mixed_sync_calls.append(err))
-        try:
-            boom_runner = _PreDpBoomRunner()
-            with pytest.raises(ValueError, match="pre_dp_sync_debugger_failure"):
-                boom_runner.execute_model(active_sched, dummy_run=False, is_profile=False)
-            assert mixed_sync_calls == [], f"pre-DP-sync failure must not enter mixed EP sync: {mixed_sync_calls}"
-        finally:
-            boom_gate.uninstall()
-    finally:
-        gate.uninstall()
 
 
 def test_mk03_mk06_dp_full_graph_fallback_preserves_batch_and_zero_extra_gloo():
@@ -1104,7 +1017,17 @@ def test_mk03_mk06_dp_full_graph_fallback_preserves_batch_and_zero_extra_gloo():
 
     gate = scheduler.V2SchedulerEvidence(_FakeRunner, capture_guard=lambda: True)
     gate.install()
-    gate.set_dp_execute_gate(lambda local_dummy: (True, True))  # Mixed active + dummy step
+    gate.set_dp_unified_agreement(
+        lambda **kw: _COLLECTIVES.DpUnifiedStepDecision(
+            accepted=False,
+            rows=kw["rows"],
+            any_dummy=True,
+            any_active=True,
+            need_sync_status=True,
+            any_full_plan=False,
+        ),
+        tp_size=2,
+    )
     runner = _FakeRunner()
     pool = _SESSION.SharedStepBufferPool(torch.device("cpu"), control_device=torch.device("cpu"))
     ctrl = _GRAPH.MegaKernelGraphController(
@@ -1189,11 +1112,13 @@ def test_mk03_mk06_dp_full_graph_fallback_preserves_batch_and_zero_extra_gloo():
             assert out == ("orig_graph", desc_without_plan)
             assert preflight_calls == []
 
-            # 4. Globally ACCEPTED pure-decode step hitting plan-absent desc -> emits 1 symmetric preflight(ok=False)
-            with patch.object(gate, "is_pure_decode", return_value=True):
-                out = runner.cudagraph_manager.run_fullgraph(desc_without_plan)
-                assert out == ("orig_graph", desc_without_plan)
-                assert preflight_calls == [False]
+            # 4. Globally ACCEPTED unified DP FULL step hitting plan-absent desc -> aborts cleanly with 0 extra Gloo!
+            with (
+                patch.object(gate, "is_pure_decode", return_value=True),
+                pytest.raises(_COLLECTIVES.MegaKernelCollectiveError, match="missing agreed preflight cache or plan"),
+            ):
+                runner.cudagraph_manager.run_fullgraph(desc_without_plan)
+            assert preflight_calls == []
     finally:
         ctrl.close()
         gate.uninstall()
@@ -2188,8 +2113,6 @@ def test_dp09_dp10_lazy_digest_trace_keys_and_legacy_callback_compat():
         # DP-10: mixing unified and legacy callbacks rejected!
         with pytest.raises(RuntimeError, match="single group-wide step agreement"):
             gate.set_step_agreement(lambda *a: True)
-        with pytest.raises(RuntimeError, match="cannot mix legacy dp_execute_gate"):
-            gate.set_dp_execute_gate(lambda d: (False, True))
 
         r = _Runner()
         gate.attach_dp_step_hooks(r)

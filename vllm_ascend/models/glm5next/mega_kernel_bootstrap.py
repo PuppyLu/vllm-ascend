@@ -993,7 +993,6 @@ def bootstrap(runner: Any, config_path: str):
                         ep_world=world,
                         allow_nz=cfg.get("allow_nz") is True,
                         expert_postprocessed=True,
-                        full_mla=(mla_mode_cfg == 1),
                     )
                     m_weights = _reuse_or_align_weights(m_weights, device, check_abi_tensor, aligned_copy)
                     mla_shared_width = int(m_weights["shared_down_weight"].shape[1])
@@ -1144,7 +1143,6 @@ def bootstrap(runner: Any, config_path: str):
                         ep_world=world,
                         allow_nz=cfg.get("allow_nz") is True,
                         expert_postprocessed=True,
-                        full_mla=(mla_mode_cfg == 1),
                     )
                     mtp_weights = _reuse_or_align_weights(mtp_weights, device, check_abi_tensor, aligned_copy)
                     mtp_shared_width = int(mtp_weights["shared_down_weight"].shape[1])

@@ -263,7 +263,7 @@ def test_mla_tp_world_size_attr_and_reduce_attn_tp_contract():
 
 def test_map_mla_static_weights_zero_copy_backbone_and_mtp():
     backbone = _make_fake_mla_layer(layer_idx=7, is_mtp=False)
-    w_mhc = map_mla_static_weights(backbone, ep_rank=0, ep_world=2, expert_postprocessed=True, full_mla=True)
+    w_mhc = map_mla_static_weights(backbone, ep_rank=0, ep_world=2, expert_postprocessed=True)
     # Zero extra expert bank copy: routed weights must share exact data_ptr!
     assert w_mhc["routed_gate_up_weight"].data_ptr() == backbone.mlp.experts.routed_experts.w13_weight.data_ptr()
     assert w_mhc["routed_down_weight"].data_ptr() == backbone.mlp.experts.routed_experts.w2_weight.data_ptr()
@@ -271,7 +271,7 @@ def test_map_mla_static_weights_zero_copy_backbone_and_mtp():
     assert len(expert_bank_digest(w_mhc)) == 64
 
     mtp_block = _make_fake_mla_layer(layer_idx=45, is_mtp=True)
-    w_mtp = map_mla_static_weights(mtp_block, ep_rank=0, ep_world=2, expert_postprocessed=True, full_mla=True)
+    w_mtp = map_mla_static_weights(mtp_block, ep_rank=0, ep_world=2, expert_postprocessed=True)
     assert w_mtp["routed_gate_up_weight"].data_ptr() == mtp_block.mlp.experts.routed_experts.w13_weight.data_ptr()
     assert w_mtp["routed_down_weight"].data_ptr() == mtp_block.mlp.experts.routed_experts.w2_weight.data_ptr()
     assert w_mtp["attn_hc_fn"] is None and w_mtp["ffn_hc_fn"] is None
@@ -683,7 +683,7 @@ def test_real_vllm_postload_mla_layout_and_contiguity_guards():
     layer.self_attn.indexer.k_cache.kv_cache = [torch.tensor([])]
     layer.self_attn.indexer.tail_cache.kv_cache = [torch.tensor([])]
 
-    w = map_mla_static_weights(layer, ep_rank=0, ep_world=2, expert_postprocessed=True, full_mla=True)
+    w = map_mla_static_weights(layer, ep_rank=0, ep_world=2, expert_postprocessed=True)
     assert torch.equal(w["w_uk"], impl.W_UK_T)
     assert torch.equal(w["w_uv"], impl.W_UV)
 
@@ -700,7 +700,7 @@ def test_real_vllm_postload_mla_layout_and_contiguity_guards():
     bad_map_layer = _make_fake_mla_layer(layer_idx=7, is_mtp=False, ep_world=2)
     bad_map_layer.mlp.experts.routed_experts.ascend_expert_map = None
     with pytest.raises(WeightContractError, match="global-to-local expert map"):
-        map_mla_static_weights(bad_map_layer, ep_rank=0, ep_world=2, expert_postprocessed=True, full_mla=True)
+        map_mla_static_weights(bad_map_layer, ep_rank=0, ep_world=2, expert_postprocessed=True)
 
     # 2. Metadata resolution via mla_inner.layer_name + strict contiguity/spec/PCP/skip_topk guards
     layer.self_attn.mla_attn.mla_attn.kv_cache = [torch.zeros((4, 128, 512), dtype=torch.bfloat16)]

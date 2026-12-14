@@ -2701,9 +2701,6 @@ class MegaKernelGraphController:
             resolve_dp = getattr(controller.gate, "resolve_dp_step_if_needed", None)
             if callable(resolve_dp):
                 resolve_dp(desc=desc)
-            sync_mixed = getattr(controller.gate, "sync_mixed_step_if_needed", None)
-            if callable(sync_mixed):
-                sync_mixed(None)
             plan = controller._plans.get(desc)
             if controller.dp_size > 1:
                 if not controller.gate.is_pure_decode():

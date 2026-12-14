@@ -326,40 +326,6 @@ def agree_dp_tp_ep_topology(
     return topo
 
 
-def agree_dp_execute_mode(local_dummy, device, group, *, scratch=None):
-    """Agree across EP ranks whether any rank is dummy and whether any rank is active.
-
-    Returns ``(any_dummy, any_active)`` using one 2-int32 CPU Gloo MAX all_reduce:
-    - ``(False, True)``: all ranks active (normal MegaKernel step agreement follows).
-    - ``(True, False)``: all ranks dummy (e.g. lockstep graph capture; no mixed sync).
-    - ``(True, True)``: mixed active + dummy DP step (requires pre-forward error sync).
-    """
-    if _usable_scratch(scratch) and scratch.numel() >= 2:
-        flags = scratch[:2]
-    else:
-        flags = torch.empty(2, dtype=torch.int32, device=device)
-    flags[0] = 1 if bool(local_dummy) else 0
-    flags[1] = 0 if bool(local_dummy) else 1
-    dist.all_reduce(flags, op=dist.ReduceOp.MAX, group=group)
-    vals = _to_int_list(flags)
-    return bool(vals[0]), bool(vals[1])
-
-
-def sync_dp_mixed_prepare_error(local_error, device, group, *, scratch=None):
-    """Propagate any active-rank prepare_inputs failure across all EP ranks on a mixed DP step."""
-    flag = (
-        scratch[:1]
-        if (_usable_scratch(scratch) and scratch.numel() >= 1)
-        else torch.empty(1, dtype=torch.int32, device=device)
-    )
-    flag[0] = 1 if local_error is not None else 0
-    dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=group)
-    if bool(flag.item()):
-        raise MegaKernelCollectiveError(
-            "mixed DP active/dummy step preparation failed on at least one rank; abort job"
-        ) from local_error
-
-
 def _is_sha256_hex(digest):
     return (
         isinstance(digest, str) and len(digest) == 64 and all(character in "0123456789abcdef" for character in digest)

@@ -2270,6 +2270,8 @@ class MegaKernelMlaTorchSession:
         prepare_fn: Any,
     ) -> None:
         self.config = config
+        if int(config.mla_mode) != 1:
+            raise ValueError(f"MegaKernelMlaTorchSession requires mla_mode=1 (FULL_MLA), got {config.mla_mode!r}")
         if type(config.tp_world) is not int or config.tp_world < 0:
             raise ValueError(f"invalid MLA tp_world={config.tp_world!r}")
         if config.tp_world > 0 and (config.tp_world > config.ep_world or config.ep_world % config.tp_world != 0):
@@ -2458,17 +2460,14 @@ class MegaKernelMlaTorchSession:
             row_valid_buf.zero_()
 
             # Static FULL_MLA metadata pointers (padding-safe defaults: slot=-1, seq_len=0)
-            block_table_buf = slot_mapping_buf = seq_lens_buf = positions_buf = None
-            idx_block_table_buf = idx_slot_mapping_buf = idx_tail_slot_mapping_buf = idx_tail_block_table_buf = None
-            if c.mla_mode == 1:
-                block_table_buf = aligned_empty((int(rows), eff_kv_blocks), torch.int32, dev).zero_()
-                slot_mapping_buf = aligned_empty((int(rows),), torch.int64, dev).fill_(-1)
-                seq_lens_buf = aligned_empty((int(rows),), torch.int32, dev).zero_()
-                positions_buf = aligned_empty((int(rows),), torch.int32, dev).zero_()
-                idx_block_table_buf = aligned_empty((int(rows), eff_idx_blocks), torch.int32, dev).zero_()
-                idx_slot_mapping_buf = aligned_empty((int(rows),), torch.int64, dev).fill_(-1)
-                idx_tail_slot_mapping_buf = aligned_empty((int(rows),), torch.int64, dev).fill_(-1)
-                idx_tail_block_table_buf = aligned_empty((int(rows), eff_tail_cols), torch.int32, dev).zero_()
+            block_table_buf = aligned_empty((int(rows), eff_kv_blocks), torch.int32, dev).zero_()
+            slot_mapping_buf = aligned_empty((int(rows),), torch.int64, dev).fill_(-1)
+            seq_lens_buf = aligned_empty((int(rows),), torch.int32, dev).zero_()
+            positions_buf = aligned_empty((int(rows),), torch.int32, dev).zero_()
+            idx_block_table_buf = aligned_empty((int(rows), eff_idx_blocks), torch.int32, dev).zero_()
+            idx_slot_mapping_buf = aligned_empty((int(rows),), torch.int64, dev).fill_(-1)
+            idx_tail_slot_mapping_buf = aligned_empty((int(rows),), torch.int64, dev).fill_(-1)
+            idx_tail_block_table_buf = aligned_empty((int(rows), eff_tail_cols), torch.int32, dev).zero_()
 
             dynamic_inputs: dict[str, torch.Tensor | None] = {
                 "x": x_buf,

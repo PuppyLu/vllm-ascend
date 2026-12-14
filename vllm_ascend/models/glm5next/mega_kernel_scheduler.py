@@ -134,9 +134,6 @@ class _Frame:
     thread_id: int
     permitted_execute: bool
     local_dummy: bool = False
-    needs_mixed_prepare_sync: bool = False
-    mixed_prepare_synced: bool = False
-    post_dp_sync_entered: bool = False
     dp_unified_mode: bool = False
     dp_dispatch_completed: bool = False
     dp_zero_token_exit: bool = False
@@ -426,8 +423,6 @@ class V2SchedulerEvidence:
         self._step_agreement = None
         self._step_agreement_arity = 0
         self._step_agreement_third_is_error = False
-        self._dp_execute_gate: Callable[[bool], bool | tuple[bool, bool]] | None = None
-        self._dp_mixed_prepare_sync: Callable[[Exception | None], None] | None = None
         self._dp_unified_agreement: Callable[..., Any] | None = None
         self._dp_unified_tp_size: int = 1
         self._dp_unified_accepts_full_plan: bool = False
@@ -440,18 +435,6 @@ class V2SchedulerEvidence:
         self._max_rows_per_source: int | None = None
         self._execute_lock = threading.Lock()
 
-    def set_dp_execute_gate(self, gate_fn: Callable[[bool], bool | tuple[bool, bool]] | None) -> None:
-        if gate_fn is not None and not callable(gate_fn):
-            raise TypeError("dp_execute_gate must be callable or None")
-        if gate_fn is not None and self._dp_unified_agreement is not None:
-            raise RuntimeError("cannot mix legacy dp_execute_gate with unified DP step agreement")
-        self._dp_execute_gate = gate_fn
-
-    def set_dp_mixed_prepare_sync(self, sync_fn: Callable[[Exception | None], None] | None) -> None:
-        if sync_fn is not None and not callable(sync_fn):
-            raise TypeError("dp_mixed_prepare_sync must be callable or None")
-        self._dp_mixed_prepare_sync = sync_fn
-
     def set_dp_unified_agreement(
         self,
         agreement: Callable[..., Any] | None,
@@ -463,8 +446,8 @@ class V2SchedulerEvidence:
             raise TypeError("dp_unified_agreement must be callable or None")
         if type(tp_size) is not int or tp_size < 1:
             raise ValueError("tp_size must be a positive integer")
-        if agreement is not None and (self._step_agreement is not None or self._dp_execute_gate is not None):
-            raise RuntimeError("cannot mix unified DP agreement with legacy step_agreement or dp_execute_gate")
+        if agreement is not None and self._step_agreement is not None:
+            raise RuntimeError("cannot mix unified DP agreement with legacy step_agreement")
         self._dp_unified_agreement = agreement
         self._dp_unified_tp_size = tp_size
         if agreement is None:
@@ -984,50 +967,6 @@ class V2SchedulerEvidence:
                 raise fb_err
             frame.dp_fallback_prepared_inputs = fb_cached
 
-    def attach_mixed_dummy_hooks(self, runner: Any) -> None:
-        """Attach idempotent post-DP-sync pre-forward hooks on a runner's dummy paths.
-
-        Covers dummy DP ranks when ``skip_attn_for_dummy_run=True`` (skipping
-        ``prepare_dummy_attn``) or in trace-only FULL graph mode (without
-        ``MegaKernelGraphController``), always AFTER native ``dispatch_cg_and_sync_dp``
-        and BEFORE ``VocabParallelEmbedding`` / model forward / graph replay.
-        """
-        gate = self
-        targets: list[tuple[Any, str]] = []
-        model_state = getattr(runner, "model_state", None)
-        if model_state is not None and callable(getattr(model_state, "prepare_dummy_inputs", None)):
-            targets.append((model_state, "prepare_dummy_inputs"))
-        cg_mgr = getattr(runner, "cudagraph_manager", None)
-        if cg_mgr is not None and callable(getattr(cg_mgr, "run_fullgraph", None)):
-            targets.append((cg_mgr, "run_fullgraph"))
-        for target, attr in targets:
-            if any(t is target and a == attr for t, a, _, _, _ in self._instance_hooks):
-                continue
-            had_own = hasattr(target, "__dict__") and attr in target.__dict__
-            orig_own = target.__dict__.get(attr) if had_own else None
-            orig_callable = getattr(target, attr)
-
-            @functools.wraps(orig_callable)
-            def _wrapped(*args: Any, _orig: Any = orig_callable, **kwargs: Any):
-                gate.sync_mixed_step_if_needed(None)
-                return _orig(*args, **kwargs)
-
-            setattr(target, attr, _wrapped)
-            self._instance_hooks.append((target, attr, had_own, orig_own, _wrapped))
-
-    def sync_mixed_step_if_needed(self, local_error: Exception | None = None) -> None:
-        frame = self._active_frame()
-        if (
-            frame is None
-            or not frame.needs_mixed_prepare_sync
-            or frame.mixed_prepare_synced
-            or self._dp_mixed_prepare_sync is None
-        ):
-            return
-        frame.post_dp_sync_entered = True
-        frame.mixed_prepare_synced = True
-        self._dp_mixed_prepare_sync(local_error)
-
     def set_steady_state_predicate(self, predicate: Callable[[Any], bool] | None) -> None:
         if predicate is not None and not callable(predicate):
             raise TypeError("steady_state_predicate must be callable or None")
@@ -1224,29 +1163,9 @@ class V2SchedulerEvidence:
                     if (not is_profile and not local_dummy and not local_has_tokens)
                     else "unprepared"
                 )
-                needs_mixed_sync = False
                 dp_unified_mode = not is_profile and will_run_forward and gate._dp_unified_agreement is not None
                 if dp_unified_mode:
                     gate._refresh_dp_dispatch_hooks(runner)
-                if not is_profile and will_run_forward and not dp_unified_mode and gate._dp_execute_gate is not None:
-                    gate_res = gate._dp_execute_gate(local_dummy)
-                    if (
-                        isinstance(gate_res, tuple)
-                        and len(gate_res) == 2
-                        and type(gate_res[0]) is bool
-                        and type(gate_res[1]) is bool
-                    ):
-                        any_dummy, any_active = gate_res
-                        all_active = (not any_dummy) and any_active
-                        needs_mixed_sync = any_dummy and any_active
-                    elif type(gate_res) is bool:
-                        all_active = gate_res
-                        needs_mixed_sync = not all_active
-                    else:
-                        raise RuntimeError("DP execute gate did not return a boolean or (any_dummy, any_active) pair")
-                    if not all_active:
-                        permitted_execute = False
-                        pre_reason = "dp_rank_dummy_run"
                 frame = _Frame(
                     gate,
                     runner,
@@ -1254,7 +1173,6 @@ class V2SchedulerEvidence:
                     threading.get_ident(),
                     permitted_execute,
                     local_dummy=local_dummy,
-                    needs_mixed_prepare_sync=needs_mixed_sync,
                     dp_unified_mode=dp_unified_mode,
                     reason=pre_reason,
                 )
@@ -1276,18 +1194,6 @@ class V2SchedulerEvidence:
                 ):
                     try:
                         gate.resolve_dp_step_if_needed(local_error=exec_error)
-                    except Exception as exc:
-                        mixed_sync_error = exc
-                elif (
-                    frame is not None
-                    and frame.needs_mixed_prepare_sync
-                    and not frame.mixed_prepare_synced
-                    and gate._dp_mixed_prepare_sync is not None
-                    and (exec_error is None or frame.post_dp_sync_entered)
-                ):
-                    frame.mixed_prepare_synced = True
-                    try:
-                        gate._dp_mixed_prepare_sync(exec_error)
                     except Exception as exc:
                         mixed_sync_error = exc
                 cleanup_error = None
@@ -1347,29 +1253,6 @@ class V2SchedulerEvidence:
             if not frame.permitted_execute:
                 if frame.reason == "unprepared":
                     frame.reason = "dummy or profile"
-                if not frame.local_dummy and not frame.dp_unified_mode:
-                    # Preserve real batch_desc / input_batch on active DP ranks when
-                    # another DP rank is dummy so FULL graph eager fallback still runs
-                    # real model_state.prepare_inputs and retains is_padding masks.
-                    # Also synchronize mixed-step prepare completion/failure BEFORE
-                    # returning from prepare_inputs (ahead of VocabParallelEmbedding
-                    # and all native model collectives across eager/graph/trace-only).
-                    frame.post_dp_sync_entered = True
-                    prep_err: Exception | None = None
-                    batch_real = None
-                    try:
-                        bound_real = prepare_sig.bind(runner, *args, **kwargs)
-                        bound_real.apply_defaults()
-                        frame.batch_desc = bound_real.arguments["batch_desc"]
-                        batch_real = prepare(runner, *args, **kwargs)
-                        frame.input_batch = batch_real
-                    except Exception as exc:
-                        prep_err = exc
-                    if frame.needs_mixed_prepare_sync:
-                        gate.sync_mixed_step_if_needed(prep_err)
-                    if prep_err is not None:
-                        raise prep_err
-                    return batch_real
                 return prepare(runner, *args, **kwargs)
             local_error: Exception | None = None
             batch = None
@@ -1508,8 +1391,6 @@ class V2SchedulerEvidence:
                         frame.dp_dummy_input_batch = args[0]
                     elif "input_batch" in kwargs:
                         frame.dp_dummy_input_batch = kwargs["input_batch"]
-                else:
-                    gate.sync_mixed_step_if_needed(None)
                 return orig_dummy_attn(runner, *args, **kwargs)
 
             self._originals["prepare_dummy_attn"] = orig_dummy_attn

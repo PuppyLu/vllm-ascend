@@ -424,7 +424,6 @@ def map_mla_static_weights(
     ep_world: int,
     allow_nz: bool = False,
     expert_postprocessed: bool = False,
-    full_mla: bool = True,
 ):
     """Map one GLM-5.3-Flash NoPE Sparse MLA + MoE layer (backbone mHC OR MTP mtp_block).
 
@@ -522,81 +521,72 @@ def map_mla_static_weights(
         "routed_down_scale": routed_down_scale,
     }
 
-    if full_mla:
-        idx = getattr(attn, "indexer", None)
-        if idx is None:
-            raise WeightContractError("FULL_MLA requires GLM-5.3-Flash KPool-4 Indexer module")
-        idx_h = int(idx.n_head)
-        idx_d = int(idx.head_dim)
-        idx_kpool = int(idx.index_kpool)
+    idx = getattr(attn, "indexer", None)
+    if idx is None:
+        raise WeightContractError("FULL_MLA requires GLM-5.3-Flash KPool-4 Indexer module")
+    idx_h = int(idx.n_head)
+    idx_d = int(idx.head_dim)
+    idx_kpool = int(idx.index_kpool)
 
-        qkv_a_w, qkv_a_s = _projection_pair(
-            attn.fused_qkv_a_proj,
-            q_rank + kv_rank,
-            4096,
-            allow_nz=allow_nz,
-            projection=True,
-            allow_fp32_projection=True,
-        )
-        q_b_w, q_b_s = _projection_pair(
-            attn.q_b_proj,
-            lh * qk_nope,
-            q_rank,
-            allow_nz=allow_nz,
-            projection=True,
-            allow_fp32_projection=True,
-        )
-        o_w, o_s = _projection_pair(
-            attn.o_proj,
-            4096,
-            lh * v_dim,
-            allow_nz=allow_nz,
-            projection=True,
-            allow_fp32_projection=True,
-        )
-        idx_wq_b_w, idx_wq_b_s = _projection_pair(
-            idx.wq_b,
-            idx_h * idx_d,
-            q_rank,
-            allow_nz=allow_nz,
-            projection=True,
-            allow_fp32_projection=True,
-        )
-        w_uk, w_uv = _extract_absorbed_w_uk_uv(attn, allow_nz=allow_nz)
+    qkv_a_w, qkv_a_s = _projection_pair(
+        attn.fused_qkv_a_proj,
+        q_rank + kv_rank,
+        4096,
+        allow_nz=allow_nz,
+        projection=True,
+        allow_fp32_projection=True,
+    )
+    q_b_w, q_b_s = _projection_pair(
+        attn.q_b_proj,
+        lh * qk_nope,
+        q_rank,
+        allow_nz=allow_nz,
+        projection=True,
+        allow_fp32_projection=True,
+    )
+    o_w, o_s = _projection_pair(
+        attn.o_proj,
+        4096,
+        lh * v_dim,
+        allow_nz=allow_nz,
+        projection=True,
+        allow_fp32_projection=True,
+    )
+    idx_wq_b_w, idx_wq_b_s = _projection_pair(
+        idx.wq_b,
+        idx_h * idx_d,
+        q_rank,
+        allow_nz=allow_nz,
+        projection=True,
+        allow_fp32_projection=True,
+    )
+    w_uk, w_uv = _extract_absorbed_w_uk_uv(attn, allow_nz=allow_nz)
 
-        values.update(
-            attn_hc_fn=(
-                _weight(layer, "hc_attn_fn", (24, 16384), torch.float32, allow_nz=allow_nz) if enable_mhc else None
-            ),
-            attn_hc_scale=(
-                _weight(layer, "hc_attn_scale", (3,), torch.float32, allow_nz=allow_nz) if enable_mhc else None
-            ),
-            attn_hc_base=(
-                _weight(layer, "hc_attn_base", (24,), torch.float32, allow_nz=allow_nz) if enable_mhc else None
-            ),
-            input_norm_weight=_weight(layer.input_layernorm, "weight", (4096,), torch.bfloat16, allow_nz=allow_nz),
-            qkv_a_weight=qkv_a_w,
-            qkv_a_scale=qkv_a_s,
-            q_a_norm_weight=_weight(attn.q_a_layernorm, "weight", (q_rank,), torch.bfloat16, allow_nz=allow_nz),
-            kv_a_norm_weight=_weight(attn.kv_a_layernorm, "weight", (kv_rank,), torch.bfloat16, allow_nz=allow_nz),
-            q_b_weight=q_b_w,
-            q_b_scale=q_b_s,
-            w_uk=w_uk,
-            w_uv=w_uv,
-            o_weight=o_w,
-            o_scale=o_s,
-            idx_wq_b_weight=idx_wq_b_w,
-            idx_wq_b_scale=idx_wq_b_s,
-            idx_wk_weights_proj=_projection(idx.wk_weights_proj, idx_d + idx_h, 4096, allow_nz=allow_nz),
-            idx_k_norm_weight=_weight(idx.k_norm, "weight", (idx_d,), torch.float32, allow_nz=allow_nz),
-            idx_k_norm_bias=_weight(idx.k_norm, "bias", (idx_d,), torch.float32, allow_nz=allow_nz),
-            idx_compress_gate=_weight(
-                idx, "index_kpool_compress_gate", (idx_d, 4096), torch.bfloat16, allow_nz=allow_nz
-            ),
-            idx_compress_ape=_weight(
-                idx, "index_kpool_compress_ape", (idx_kpool, idx_d), torch.float32, allow_nz=allow_nz
-            ),
-        )
+    values.update(
+        attn_hc_fn=(
+            _weight(layer, "hc_attn_fn", (24, 16384), torch.float32, allow_nz=allow_nz) if enable_mhc else None
+        ),
+        attn_hc_scale=(_weight(layer, "hc_attn_scale", (3,), torch.float32, allow_nz=allow_nz) if enable_mhc else None),
+        attn_hc_base=(_weight(layer, "hc_attn_base", (24,), torch.float32, allow_nz=allow_nz) if enable_mhc else None),
+        input_norm_weight=_weight(layer.input_layernorm, "weight", (4096,), torch.bfloat16, allow_nz=allow_nz),
+        qkv_a_weight=qkv_a_w,
+        qkv_a_scale=qkv_a_s,
+        q_a_norm_weight=_weight(attn.q_a_layernorm, "weight", (q_rank,), torch.bfloat16, allow_nz=allow_nz),
+        kv_a_norm_weight=_weight(attn.kv_a_layernorm, "weight", (kv_rank,), torch.bfloat16, allow_nz=allow_nz),
+        q_b_weight=q_b_w,
+        q_b_scale=q_b_s,
+        w_uk=w_uk,
+        w_uv=w_uv,
+        o_weight=o_w,
+        o_scale=o_s,
+        idx_wq_b_weight=idx_wq_b_w,
+        idx_wq_b_scale=idx_wq_b_s,
+        idx_wk_weights_proj=_projection(idx.wk_weights_proj, idx_d + idx_h, 4096, allow_nz=allow_nz),
+        idx_k_norm_weight=_weight(idx.k_norm, "weight", (idx_d,), torch.float32, allow_nz=allow_nz),
+        idx_k_norm_bias=_weight(idx.k_norm, "bias", (idx_d,), torch.float32, allow_nz=allow_nz),
+        idx_compress_gate=_weight(idx, "index_kpool_compress_gate", (idx_d, 4096), torch.bfloat16, allow_nz=allow_nz),
+        idx_compress_ape=_weight(idx, "index_kpool_compress_ape", (idx_kpool, idx_d), torch.float32, allow_nz=allow_nz),
+    )
 
     devices = {v.device for v in values.values() if isinstance(v, torch.Tensor)}
     if len(devices) != 1:

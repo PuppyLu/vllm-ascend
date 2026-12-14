@@ -9,13 +9,10 @@ import torch.distributed as dist
 
 from vllm_ascend.models.glm5next.mega_kernel_collectives import (
     agree_decode_step,
-    agree_dp_execute_mode,
     agree_dp_step_unified,
-    agree_dp_tp_ep_step_contract,
     agree_dp_tp_ep_topology,
     agree_or_abort,
     dp_unified_step_scratch_numel,
-    sync_dp_mixed_prepare_error,
     validate_dp_tp_ep_topology,
 )
 
@@ -83,7 +80,7 @@ def install_decode_step_trace(runner, gate, config, *, group_agreed):
 
             gate.set_step_agreement(agree_step)
 
-        elif hasattr(gate, "set_dp_unified_agreement"):
+        else:
             trace_scratch = torch.zeros(
                 dp_unified_step_scratch_numel(dp_size, tp_size), dtype=torch.int32, device=control_device
             )
@@ -136,38 +133,6 @@ def install_decode_step_trace(runner, gate, config, *, group_agreed):
                 )
             if hasattr(gate, "attach_dp_step_hooks"):
                 gate.attach_dp_step_hooks(runner)
-
-        else:
-            tp_control = None
-            if tp_size > 1:
-                tp_control_groups = [dist.new_group(ranks=g, backend="gloo") for g in tp_partition]
-                tp_control = tp_control_groups[dp_rank]
-            gate.set_dp_execute_gate(lambda local_dummy: agree_dp_execute_mode(local_dummy, control_device, control))
-            if hasattr(gate, "set_dp_mixed_prepare_sync"):
-                gate.set_dp_mixed_prepare_sync(
-                    lambda local_error: sync_dp_mixed_prepare_error(local_error, control_device, control)
-                )
-            if hasattr(gate, "attach_mixed_dummy_hooks"):
-                gate.attach_mixed_dummy_hooks(runner)
-
-            def agree_step(eligible, tp_digest, ep_digest, rows, local_error=None):
-                same, _ = agree_dp_tp_ep_step_contract(
-                    eligible,
-                    rows,
-                    tp_digest,
-                    ep_digest,
-                    2**30,
-                    2**30,
-                    world,
-                    control_device,
-                    control,
-                    tp_group=tp_control,
-                    tp_size=tp_size,
-                    local_error=local_error,
-                )
-                return same
-
-            gate.set_step_agreement(agree_step)
     else:
         if local_error is not None:
             raise local_error

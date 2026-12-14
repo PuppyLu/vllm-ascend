@@ -2358,16 +2358,15 @@ class MegaKernelMlaBackend:
         if int(getattr(attn, "qk_rope_head_dim", 0)) != 0:
             raise UnsupportedDecode("MegaKernelMlaBackend requires pure NoPE MLA (qk_rope_head_dim == 0)")
         indexer = getattr(attn, "indexer", None)
-        if getattr(self.session.config, "mla_mode", 1) == 1:
-            if indexer is None:
-                raise UnsupportedDecode("FULL_MLA requires GLM-5.3-Flash KPool-4 indexer")
-            if int(getattr(indexer, "index_kpool", 0)) != 4 or int(getattr(indexer, "topk_tokens", 0)) != 2048:
-                raise UnsupportedDecode("FULL_MLA requires index_kpool=4 and index_topk=2048")
-            kv_cache, idx_k_cache, idx_tail_cache = _extract_mla_kv_caches(layer)
-            # Bootstrap runs inside load_model() before initialize_kv_cache(), when caches are
-            # unbound 0-element placeholders ([torch.tensor([])]). Allow unbound caches here;
-            # runtime extract_mla_step_metadata and graph _validate_capture_layers enforce bound layouts.
-            _validate_mla_cache_layouts(layer, kv_cache, idx_k_cache, idx_tail_cache, allow_unbound=True)
+        if indexer is None:
+            raise UnsupportedDecode("FULL_MLA requires GLM-5.3-Flash KPool-4 indexer")
+        if int(getattr(indexer, "index_kpool", 0)) != 4 or int(getattr(indexer, "topk_tokens", 0)) != 2048:
+            raise UnsupportedDecode("FULL_MLA requires index_kpool=4 and index_topk=2048")
+        kv_cache, idx_k_cache, idx_tail_cache = _extract_mla_kv_caches(layer)
+        # Bootstrap runs inside load_model() before initialize_kv_cache(), when caches are
+        # unbound 0-element placeholders ([torch.tensor([])]). Allow unbound caches here;
+        # runtime extract_mla_step_metadata and graph _validate_capture_layers enforce bound layouts.
+        _validate_mla_cache_layouts(layer, kv_cache, idx_k_cache, idx_tail_cache, allow_unbound=True)
         moe = layer.mlp
         if getattr(moe, "enable_eplb", False):
             raise UnsupportedDecode("MegaKernelMlaBackend does not support dynamic EPLB")

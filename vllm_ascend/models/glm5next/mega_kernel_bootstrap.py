@@ -428,10 +428,13 @@ def bootstrap(runner: Any, config_path: str):
             manifest = None
         enable_mla = _opt_bool(cfg, "enable_mla", False)
         enable_mtp = _opt_bool(cfg, "enable_mtp", False)
-        mla_mode_raw = cfg.get("mla_mode", 1)
-        if type(mla_mode_raw) is not int or mla_mode_raw != 1:
-            raise ValueError(f"mla_mode must be integer 1 (FULL_MLA), got {mla_mode_raw!r}")
-        mla_mode_cfg = mla_mode_raw
+        if enable_mla or enable_mtp:
+            mla_mode_raw = cfg.get("mla_mode", 1)
+            if type(mla_mode_raw) is not int or mla_mode_raw != 1:
+                raise ValueError(f"mla_mode must be integer 1 (FULL_MLA), got {mla_mode_raw!r}")
+            mla_mode_cfg = mla_mode_raw
+        else:
+            mla_mode_cfg = 1
         layers = _layer_list(runner.model)
         ids = [layer.layer_idx for layer in layers]
         mla_layers = _mla_layer_list(runner.model) if enable_mla else []

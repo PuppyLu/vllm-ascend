@@ -1028,6 +1028,27 @@ def test_mla_graph_controller_spec_rejection_and_commit_ordering(tmp_path):
 
     with pytest.raises(ValueError, match="mla_mode must be integer 1"):
         _run_bad_cfg({"mla_mode": 0})
+    with pytest.raises(ValueError, match="mla_mode must be integer 1"):
+        _run_bad_cfg({"enable_mla": False, "enable_mtp": True, "mla_mode": 0})
+    # When both enable_mla and enable_mtp are False, mla_mode is ignored (proceeds past mla_mode validation).
+    with pytest.raises(ValueError, match="single_layer_benchmark requires eager mode"):
+        _run_bad_cfg(
+            {
+                "enable_mla": False,
+                "enable_mtp": False,
+                "mla_mode": 0,
+                "single_layer_benchmark": {
+                    "layer": 4,
+                    "rows": 32,
+                    "warmup": 1,
+                    "samples": 2,
+                    "output": str(tmp_path / "out_kda_only.json"),
+                    "event_stream_join_attested": True,
+                },
+            },
+            cg_name="FULL",
+            enforce_eager=False,
+        )
     with pytest.raises(ValueError, match="single_layer_benchmark requires eager mode"):
         _run_bad_cfg(
             {

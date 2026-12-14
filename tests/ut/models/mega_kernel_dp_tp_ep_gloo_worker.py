@@ -1179,11 +1179,32 @@ def _worker(rank: int, world_size: int, tp_size: int, store_file: str, header_pa
                 u_runner.raise_in_ms_prepare = False
                 u_runner.next_attn_metadata = _make_valid_meta(actual_n)
 
-                # CR-11 + CR-12 + CR-17 (uses_inputs_embeds=True, mixed active/dummy FULL):
-                # Multimodal uses_inputs_embeds=True stays on proven eager fallback path;
-                # active gets 4.0, dummy gets 2.0 + 3D positions with 1 embed & 1 prepare call!
+                # H3 (uses_inputs_embeds=True, mixed active/dummy FULL T=1):
+                # Multimodal GLM-5.3-Flash (uses_inputs_embeds=True) replays FULL ACLGraph on ALL ranks
+                # (including dummy DP1 with actual_rows=0) in 1 EP Gloo with 1 dummy_inputs_embeds call!
                 u_runner.uses_inputs_embeds = True
                 u_runner.model_state.inputs_embeds = torch.ones(64, 16, dtype=torch.bfloat16)
+                ep_gloo_counts[0] = 0
+                de_before_ok = u_runner.dummy_embeds_calls
+                eager_before_ok = u_runner.eager_fallback_entered
+                res_mm_ok = u_runner.execute_model(s_out, dummy_run=(dp_rank == 1), is_profile=False)
+                assert res_mm_ok[0] == "ok" and res_mm_ok[1] is True and ep_gloo_counts[0] == 1, (
+                    rank,
+                    res_mm_ok,
+                    ep_gloo_counts[0],
+                )
+                assert u_runner.eager_fallback_entered == eager_before_ok
+                if dp_rank == 1:
+                    assert u_runner.dummy_embeds_calls == de_before_ok + 1
+                    assert bool(torch.all(u_plan.slot_groups["g0"].state_indices_i32 == -1).item())
+                else:
+                    assert bool(torch.all(u_plan.slot_groups["g0"].state_indices_i32[:actual_n] >= 0).item())
+                    assert bool(torch.all(u_plan.slot_groups["g0"].state_indices_i32[actual_n:] == -1).item())
+
+                # CR-11 + CR-12 (uses_inputs_embeds=True, REJECTED mixed active/dummy FULL):
+                # Active rejects via missing metadata -> active gets 4.0, dummy gets 2.0 + 3D positions
+                # with 1 embed & 1 prepare call!
+                u_runner.next_attn_metadata = {} if dp_rank == 0 else _make_valid_meta(actual_n)
                 de_before = u_runner.dummy_embeds_calls
                 pdi_before = u_runner.ms_prepare_dummy_calls
                 res_mm_mix = u_runner.execute_model(s_out, dummy_run=(dp_rank == 1), is_profile=False)
@@ -1195,6 +1216,7 @@ def _worker(rank: int, world_size: int, tp_size: int, store_file: str, header_pa
                     assert u_runner.ms_prepare_dummy_calls == pdi_before + 1
                     assert u_runner.last_model_inputs["positions"].shape == (3, 8)
                     assert float(u_runner.last_model_inputs["inputs_embeds"][0, 0]) == 2.0
+                u_runner.next_attn_metadata = _make_valid_meta(actual_n)
 
                 # (a2) CR-12: Non-FULL (NONE) dummy returning stale inputs_embeds key (1.0) without calling helper ->
                 #      cached override replaces stale key with fresh 2.0 from dummy_inputs_embeds!
@@ -1225,8 +1247,9 @@ def _worker(rank: int, world_size: int, tp_size: int, store_file: str, header_pa
                 u_runner.raise_in_ms_prepare = False
                 u_runner._req_state, u_runner._desc, u_runner._batch = r_st, full_desc, b_in
 
-                # (b) Dummy-only prepare_dummy_inputs exception with uses_inputs_embeds=True on FULL ->
+                # (b) Dummy-only prepare_dummy_inputs exception with uses_inputs_embeds=True on rejected FULL ->
                 #     ALL ranks abort BEFORE embeddings or forward!
+                u_runner.next_attn_metadata = {} if dp_rank == 0 else _make_valid_meta(actual_n)
                 eager_before_d = u_runner.eager_fallback_entered
                 de_before_d = u_runner.dummy_embeds_calls
                 ae_before_d = u_runner.active_embeds_calls
@@ -1241,6 +1264,7 @@ def _worker(rank: int, world_size: int, tp_size: int, store_file: str, header_pa
                 assert u_runner.dummy_embeds_calls == de_before_d
                 assert u_runner.active_embeds_calls == ae_before_d
                 u_runner.raise_in_ms_prepare_dummy = False
+                u_runner.next_attn_metadata = _make_valid_meta(actual_n)
 
                 # (c) Dummy-only prepare_dummy_inputs exception on non-FULL (NONE) with uses_inputs_embeds=True ->
                 #     ALL ranks abort BEFORE embeddings or forward!

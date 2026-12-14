@@ -136,6 +136,7 @@ class _Frame:
     local_dummy: bool = False
     dp_unified_mode: bool = False
     dp_dispatch_completed: bool = False
+    dp_dispatch_cg_mode: str | None = None
     dp_zero_token_exit: bool = False
     dp_vote_attempted: bool = False
     dp_vote_completed: bool = False
@@ -673,10 +674,15 @@ class V2SchedulerEvidence:
         if frame is None or not frame.dp_unified_mode or (runner is not None and frame.runner is not runner):
             return
         desc = None
+        outer_cg_mode: str | None = None
         if isinstance(dispatch_result, tuple):
             for item in dispatch_result:
                 if hasattr(item, "num_tokens"):
                     desc = item
+                    break
+            for item in dispatch_result:
+                if item is not desc and isinstance(getattr(item, "name", None), str):
+                    outer_cg_mode = item.name
                     break
         elif hasattr(dispatch_result, "num_tokens"):
             desc = dispatch_result
@@ -686,6 +692,8 @@ class V2SchedulerEvidence:
             return
         if desc is not None and frame.batch_desc is None:
             frame.batch_desc = desc
+        if outer_cg_mode is not None:
+            frame.dp_dispatch_cg_mode = outer_cg_mode
         frame.dp_dispatch_completed = True
 
     def _refresh_dp_dispatch_hooks(self, runner: Any) -> None:
@@ -829,6 +837,7 @@ class V2SchedulerEvidence:
             or self._dp_unified_agreement is None
         ):
             return
+        was_dispatched = frame.dp_dispatch_completed
         frame.dp_dispatch_completed = True
         frame.dp_vote_attempted = True
         effective_desc = desc if desc is not None else frame.batch_desc
@@ -858,13 +867,21 @@ class V2SchedulerEvidence:
         try:
             if (
                 frame.local_dummy
-                and not bool(pre_embeds)
+                and (not bool(pre_embeds) or was_dispatched)
+                and effective_desc is not None
+                and getattr(getattr(effective_desc, "cg_mode", None), "name", None) == "FULL"
+                and frame.dp_dispatch_cg_mode in (None, "FULL")
                 and combined_error is None
                 and bool(preflight_ok)
                 and isinstance(preflight_cache, tuple)
                 and len(preflight_cache) == 4
+                and preflight_cache[0] == effective_desc
                 and getattr(preflight_cache[2], "is_dummy", False)
                 and getattr(preflight_cache[1], "tokens_per_req", 0) == 1
+                and (
+                    frame.dp_dummy_num_tokens is None
+                    or int(frame.dp_dummy_num_tokens) == int(preflight_cache[1].padded_rows)
+                )
             ):
                 dummy_full_plan = preflight_cache[1]
                 dummy_rows = int(dummy_full_plan.padded_rows)
@@ -1214,6 +1231,7 @@ class V2SchedulerEvidence:
                     frame.dp_in_fallback_prep = False
                     frame.dp_dummy_input_batch = None
                     frame.dp_dummy_num_tokens = None
+                    frame.dp_dispatch_cg_mode = None
                     frame.dp_dummy_embeds_prepared = False
                     frame.dp_dummy_embeds_result = None
                     frame.dp_active_embeds_result = None
@@ -1245,6 +1263,7 @@ class V2SchedulerEvidence:
             frame.tokens_per_req = 0
             frame.padded_tokens = 0
             frame.batch_desc = None
+            frame.dp_dispatch_cg_mode = None
             frame.input_batch = None
             frame.tp_fingerprint_words = None
             frame.req_snapshot = None

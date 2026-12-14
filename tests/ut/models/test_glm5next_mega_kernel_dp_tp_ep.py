@@ -5283,3 +5283,265 @@ def test_cr14_cr15_cr16_hardening():
     runner.model_state.attn_metadata = {"l0": _mk_meta(bad_s), "l2": _mk_meta(bad_s)}
     ok_ig, _, _, _ = ctrl.prepare_dp_unified_preflight(desc, frame)
     assert ok_ig is False
+
+
+def test_p0_2b_dummy_dp_full_graph_replay_with_uses_inputs_embeds():
+    """Verify multimodal uses_inputs_embeds=True dummy DP rank replays FULL graph instead of falling back to eager."""
+    dev = torch.device("cpu")
+    _backing, conv_s, rec_s = _make_hybrid_strided_kda_caches(num_pages=4, local_heads=2)
+    layer0 = types.SimpleNamespace(
+        layer_idx=0,
+        num_hidden_layers=60,
+        layer_kind="kda",
+        _mlp_is_moe=True,
+        mhc=True,
+        is_mtp_layer=False,
+        is_sequence_parallel=False,
+        mlp=types.SimpleNamespace(enable_eplb=False),
+        self_attn=types.SimpleNamespace(
+            prefix="l0", pcp_size=1, kv_cache=(conv_s, rec_s), num_heads=4, local_num_heads=2, head_dim=128
+        ),
+    )
+
+    class _Desc:
+        def __init__(self, cg_name: str, num_tokens: int):
+            self.cg_mode = types.SimpleNamespace(name=cg_name)
+            self.num_reqs = num_tokens
+            self.num_tokens = num_tokens
+
+    full_desc = _Desc("FULL", 4)
+    piece_desc = _Desc("PIECEWISE", 4)
+    active_rows_seen: list[int] = []
+    votes_seen: list[dict[str, Any]] = []
+    state_idx_buf = torch.zeros((4, 2), dtype=torch.int32)
+    status_slab = torch.zeros(8, dtype=torch.int32)
+    plan = _GRAPH.FullGraphPlan(
+        desc=full_desc,
+        padded_rows=4,
+        tokens_per_req=1,
+        padded_tokens=4,
+        stream_ptr=0,
+        bucket_key=(4, 1),
+        bucket=types.SimpleNamespace(set_active_rows=lambda n: active_rows_seen.append(n)),
+        layer_bindings={},
+        conv_slots_i64=torch.zeros(4, dtype=torch.int64),
+        rec_init_slots_i64=torch.zeros(4, dtype=torch.int64),
+        conv_offsets_i64=None,
+        spec_rec_slots_i64=None,
+        layer_slot_groups={0: "g0"},
+        slot_groups={
+            "g0": _GRAPH.SlotGroupBuffers(
+                conv_slots_i64=torch.zeros(4, dtype=torch.int64),
+                rec_init_slots_i64=torch.zeros(4, dtype=torch.int64),
+                conv_offsets_i64=None,
+                spec_rec_slots_i64=None,
+                state_indices_i32=state_idx_buf,
+            )
+        },
+        status_slab_view=status_slab,
+        direct_live_ssm=True,
+        verified_once=True,
+        active_preflight_verified_once=True,
+        replay_count=1,
+        group_rep_layers=[(layer0, None)],
+        rep_live_ptrs={0: (int(conv_s.data_ptr()), int(rec_s.data_ptr()))},
+    )
+
+    class _Mgr:
+        def __init__(self, runner):
+            self.model_runner = runner
+            self.orig_runs = 0
+
+        def capture(self, *a, **k):
+            return None
+
+        def run_fullgraph(self, desc):
+            self.orig_runs += 1
+            return ("full_graph_ok", desc)
+
+    class _MmRunner:
+        dp_size = 2
+        uses_inputs_embeds = True
+        is_first_pp_rank = True
+        vllm_config = types.SimpleNamespace(
+            model_config=types.SimpleNamespace(enforce_eager=False),
+            compilation_config=types.SimpleNamespace(cudagraph_mode=types.SimpleNamespace(name="FULL_DECODE_ONLY")),
+        )
+
+        def __init__(self):
+            self.cudagraph_manager = _Mgr(self)
+            self.req_states = object()
+            self.input_buffers = types.SimpleNamespace(
+                input_ids=torch.zeros(4, dtype=torch.int64),
+                positions=torch.zeros(4, dtype=torch.int64),
+            )
+            self.embeds_calls = 0
+            self.eager_calls = 0
+            self.next_desc = full_desc
+            self.outer_cg_override: Any = None
+            self.call_dispatch = True
+            self.dummy_nt_override: int | None = None
+            self.model_state = types.SimpleNamespace(
+                attn_metadata={},
+                device_metadata=None,
+                supports_mm_inputs=True,
+                dummy_inputs_embeds=self._dummy_embeds,
+                prepare_inputs=lambda batch, rs: {},
+                prepare_dummy_inputs=lambda nr, nt: {"inputs_embeds": self.model_state.dummy_inputs_embeds(nt)},
+            )
+
+        def _dummy_embeds(self, nt: int, input_ids=None):
+            del input_ids
+            self.embeds_calls += 1
+            return torch.zeros((nt, 16), dtype=torch.bfloat16)
+
+        def dispatch_cg_and_sync_dp(self):
+            outer = self.outer_cg_override if self.outer_cg_override is not None else self.next_desc.cg_mode
+            return (outer, self.next_desc)
+
+        def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc, num_active_loras=0):
+            del scheduler_output, batch_req_state, batch_desc, num_active_loras
+            return None
+
+        def model(self, **kwargs):
+            self.eager_calls += 1
+            return ("eager_fallback", kwargs)
+
+        def execute_model(self, scheduler_output, intermediate_tensors=None, dummy_run=False, is_profile=False):
+            del scheduler_output, intermediate_tensors, is_profile
+            if self.call_dispatch:
+                _, d = self.dispatch_cg_and_sync_dp()
+            else:
+                d = self.next_desc
+            nt = self.dummy_nt_override if self.dummy_nt_override is not None else d.num_tokens
+            if dummy_run:
+                self.model_state.dummy_inputs_embeds(nt)
+                self.model_state.prepare_inputs(None, self.req_states)
+            if d.cg_mode.name == "FULL":
+                return self.cudagraph_manager.run_fullgraph(d)
+            return self.model()
+
+    gate = _SCHED.V2SchedulerEvidence(_MmRunner, capture_guard=lambda: True)
+    gate.install()
+    runner = _MmRunner()
+    ctrl = _GRAPH.MegaKernelGraphController(
+        runner=runner,
+        gate=gate,
+        coordinator=None,
+        pool=types.SimpleNamespace(
+            device=dev,
+            get_agree_scratch=lambda: torch.zeros(1, dtype=torch.int32),
+            _mark_sessions_failed=lambda: None,
+            unpin_all_geometries=lambda: None,
+        ),
+        layer_entries=[(layer0, types.SimpleNamespace(validate_static_once=lambda lyr: None))],
+        abi=types.SimpleNamespace(max_rows_per_source=16, max_total_rows=64),
+        world=8,
+        control_device=dev,
+        control_group="ctrl",
+        dp_size=2,
+        manager_cls=_Mgr,
+        direct_live_ssm=True,
+        fast_full_graph_replay=True,
+        dp_async_status_check=True,
+    )
+    ctrl.install()
+    ctrl._plans[full_desc] = plan
+    ctrl._captured_mk_descs.add(full_desc)
+    peer_accept = {"val": True}
+    fallback_sync_calls: list[object] = []
+
+    def _vote(**kw):
+        votes_seen.append(dict(kw))
+        ok = bool(kw["accepted"]) and peer_accept["val"]
+        return _COLLECTIVES.DpUnifiedStepDecision(
+            accepted=ok,
+            rows=kw["rows"] if ok else 0,
+            any_dummy=True,
+            any_active=True,
+            need_sync_status=False,
+            any_full_plan=bool(kw.get("has_full_plan", False)),
+        )
+
+    gate.set_dp_unified_agreement(_vote, tp_size=4)
+    gate.set_dp_preflight_hook(ctrl.prepare_dp_unified_preflight)
+    gate.set_dp_fallback_hooks(None, lambda err: fallback_sync_calls.append(err))
+    gate.attach_dp_step_hooks(runner, wrap_run_fullgraph=False)
+    so = types.SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={})
+
+    fake_cfg = types.ModuleType("vllm.config")
+    fake_cfg.set_current_vllm_config = lambda cfg: contextlib.nullcontext()  # type: ignore[attr-defined]
+    fake_comp = types.ModuleType("vllm.config.compilation")
+    fake_comp.CUDAGraphMode = types.SimpleNamespace(NONE="NONE")  # type: ignore[attr-defined]
+    fake_fc = types.ModuleType("vllm.forward_context")
+    fake_fc.BatchDescriptor = lambda **kw: types.SimpleNamespace(**kw)  # type: ignore[attr-defined]
+    fake_fc.set_forward_context = lambda *a, **kw: contextlib.nullcontext()  # type: ignore[attr-defined]
+    fake_iface = types.ModuleType("vllm.model_executor.models.interfaces")
+    fake_iface.requires_raw_input_tokens = lambda m: False  # type: ignore[attr-defined]
+    stubs = {
+        "vllm": types.ModuleType("vllm"),
+        "vllm.config": fake_cfg,
+        "vllm.config.compilation": fake_comp,
+        "vllm.forward_context": fake_fc,
+        "vllm.model_executor": types.ModuleType("vllm.model_executor"),
+        "vllm.model_executor.models": types.ModuleType("vllm.model_executor.models"),
+        "vllm.model_executor.models.interfaces": fake_iface,
+    }
+    try:
+        with (
+            patch.dict(sys.modules, stubs),
+            patch.object(ctrl, "_sync_status_stream_before_reset", return_value=None),
+            patch.object(ctrl, "_enqueue_async_status_check", return_value=None),
+        ):
+            # 1. Mixed active+dummy FULL T=1 with uses_inputs_embeds=True -> dummy REPLAYS FULL graph!
+            out = runner.execute_model(so, dummy_run=True, is_profile=False)
+            assert out == ("full_graph_ok", full_desc)
+            assert runner.cudagraph_manager.orig_runs == 1
+            assert runner.embeds_calls == 1
+            assert runner.eager_calls == 0
+            assert active_rows_seen == [0]
+            assert fallback_sync_calls == []
+            assert votes_seen[-1]["accepted"] is True
+            assert votes_seen[-1]["execution_mode"] == "full_graph"
+            assert votes_seen[-1]["rows"] == 4
+            assert votes_seen[-1]["tp_fingerprint_words"] == _COLLECTIVES.DUMMY_DP_TP_FINGERPRINT_WORDS
+
+            # 2. Active peer rejects -> clean eager fallback, dummy_inputs_embeds STILL called only ONCE!
+            peer_accept["val"] = False
+            embeds_before = runner.embeds_calls
+            out_fb = runner.execute_model(so, dummy_run=True, is_profile=False)
+            assert out_fb[0] == "eager_fallback"
+            assert runner.embeds_calls == embeds_before + 1
+            assert runner.eager_calls == 1
+            assert len(fallback_sync_calls) == 1
+
+            # 3. Non-FULL (PIECEWISE) dummy step -> fail-closed (accepted=False), no graph replay!
+            peer_accept["val"] = True
+            runner.next_desc = piece_desc
+            out_pw = runner.execute_model(so, dummy_run=True, is_profile=False)
+            assert out_pw[0] == "eager_fallback"
+            assert votes_seen[-1]["accepted"] is False
+
+            # 4. Mismatched dummy_inputs_embeds num_tokens vs plan.padded_rows -> fail-closed!
+            runner.next_desc = full_desc
+            runner.dummy_nt_override = 2
+            out_mm = runner.execute_model(so, dummy_run=True, is_profile=False)
+            assert out_mm[0] == "eager_fallback"
+            assert votes_seen[-1]["accepted"] is False
+
+            # 5. Unhooked dispatch (was_dispatched=False) -> fail-closed!
+            runner.dummy_nt_override = None
+            runner.call_dispatch = False
+            out_ud = runner.execute_model(so, dummy_run=True, is_profile=False)
+            assert out_ud[0] == "eager_fallback"
+            assert votes_seen[-1]["accepted"] is False
+
+            # 6. Outer dispatch cg_mode != FULL (NONE) -> fail-closed!
+            runner.call_dispatch = True
+            runner.outer_cg_override = types.SimpleNamespace(name="NONE")
+            out_ocg = runner.execute_model(so, dummy_run=True, is_profile=False)
+            assert out_ocg[0] == "eager_fallback"
+            assert votes_seen[-1]["accepted"] is False
+    finally:
+        ctrl.close()
+        gate.uninstall()

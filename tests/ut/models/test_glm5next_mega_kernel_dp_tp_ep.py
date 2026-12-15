@@ -6499,3 +6499,117 @@ def test_m7_h4_dp1_mla_zero_d2h_preflight_and_h6_ring4_event_reuse():
         assert body_calls[0] == 1 and not gate_h7._execute_lock.locked()
     finally:
         gate_h7.uninstall()
+
+
+def test_m8_p3_all_dp_ranks_dummy_cleanup_logs_debug_without_suppressing_real_warning():
+    """Verify all-DP-dummy cleanup tags all_dp_ranks_dummy, logs at DEBUG, and preserves WARNING for real fallbacks."""
+
+    # 1. Scheduler tags all_dp_ranks_dummy when any_dummy=True & any_active=False,
+    #    and preserves dp_rank_dummy_run when any_dummy=True & any_active=True!
+    class _DummyVoteRunner:
+        def __init__(self, decision_box: list[Any]):
+            self.decision_box = decision_box
+            self.observed_reasons: list[str] = []
+            self.vllm_config = types.SimpleNamespace(
+                model_config=types.SimpleNamespace(enforce_eager=False),
+                compilation_config=types.SimpleNamespace(cudagraph_mode=types.SimpleNamespace(name="FULL_DECODE_ONLY")),
+                speculative_config=None,
+            )
+
+        def execute_model(self, scheduler_output, dummy_run=False, is_profile=False):
+            del scheduler_output, dummy_run, is_profile
+            desc = types.SimpleNamespace(
+                cg_mode=types.SimpleNamespace(name="FULL"),
+                num_reqs=4,
+                num_tokens=4,
+                uniform_token_count=1,
+            )
+            self.dispatch_cg_and_sync_dp(desc)
+            self._gate.resolve_dp_step_if_needed(desc=desc)
+            self.observed_reasons.append(self._gate.current_step_reason())
+            return None
+
+        def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc):
+            return None
+
+        def dispatch_cg_and_sync_dp(self, desc):
+            return desc
+
+    dec_box: list[Any] = []
+    runner_v = _DummyVoteRunner(dec_box)
+    gate_v = _SCHED.V2SchedulerEvidence(_DummyVoteRunner, capture_guard=lambda: True)
+    runner_v._gate = gate_v
+    gate_v.install()
+    gate_v.set_dp_unified_agreement(lambda **kw: dec_box[0], tp_size=8)
+    gate_v.attach_dp_step_hooks(runner_v)
+    try:
+        so_empty = types.SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={})
+        dec_box[:] = [_COLLECTIVES.DpUnifiedStepDecision(False, 0, True, False, False, True)]
+        runner_v.execute_model(so_empty, dummy_run=True)
+        dec_box[:] = [_COLLECTIVES.DpUnifiedStepDecision(False, 0, True, True, False, True)]
+        runner_v.execute_model(so_empty, dummy_run=True)
+        assert runner_v.observed_reasons == ["all_dp_ranks_dummy", "dp_rank_dummy_run"]
+    finally:
+        gate_v.uninstall()
+
+    # 2. _run_eager_fallback logs DEBUG (0 WARNING logs) on all_dp_ranks_dummy without consuming group_fallback,
+    #    so a later genuine fallback (dp_rank_dummy_run) STILL emits WARNING once!
+    dev = torch.device("cpu")
+    layer0 = types.SimpleNamespace(layer_idx=0, _megakernel_stats={"hits": 0, "nondecode": 0, "group_fallback": 0})
+    step_reason_box = ["all_dp_ranks_dummy"]
+    gate_g = types.SimpleNamespace(
+        current_step_reason=lambda: step_reason_box[0],
+        force_step_fallback=lambda _r: None,
+        current_step_batch=lambda: None,
+        is_local_dummy=lambda: True,
+        current_dummy_batch=lambda: types.SimpleNamespace(is_padding=None),
+        consume_dp_fallback_prepared_inputs=lambda _d, _is_d: None,
+    )
+    runner_g = types.SimpleNamespace(
+        vllm_config=types.SimpleNamespace(),
+        dp_size=2,
+        max_num_reqs=4,
+        uses_inputs_embeds=False,
+        is_first_pp_rank=True,
+        model=lambda **kw: torch.zeros((4, 16), dtype=torch.bfloat16),
+        model_state=types.SimpleNamespace(
+            attn_metadata={},
+            device_metadata=None,
+            prepare_dummy_inputs=lambda n_reqs, n_toks: {},
+        ),
+        input_buffers=types.SimpleNamespace(
+            input_ids=torch.zeros(4, dtype=torch.int32),
+            positions=torch.zeros(4, dtype=torch.int32),
+        ),
+    )
+    ctrl_g = _GRAPH.MegaKernelGraphController(
+        runner=runner_g,
+        gate=gate_g,
+        coordinator=None,
+        pool=types.SimpleNamespace(device=dev),
+        layer_entries=[(layer0, types.SimpleNamespace())],
+        abi=types.SimpleNamespace(max_rows_per_source=16, max_total_rows=64),
+        world=16,
+        control_device=dev,
+        control_group="ctrl",
+        dp_size=2,
+        manager_cls=type("_MgrP3", (), {"capture": lambda *a: None, "run_fullgraph": lambda *a: None}),
+    )
+    mgr_g = types.SimpleNamespace(use_aux_hidden_state_outputs=False)
+    desc_g = types.SimpleNamespace(num_tokens=4, num_reqs=4, num_active_loras=0)
+    warn_msgs: list[str] = []
+    debug_msgs: list[str] = []
+    with (
+        patch.object(_GRAPH.logger, "warning", side_effect=lambda msg, *a: warn_msgs.append(msg % a)),
+        patch.object(_GRAPH.logger, "debug", side_effect=lambda msg, *a: debug_msgs.append(msg % a)),
+    ):
+        ctrl_g._run_eager_fallback(mgr_g, desc_g, local_reason=None)
+        ctrl_g._run_eager_fallback(mgr_g, desc_g, local_reason=None)
+        assert len(warn_msgs) == 0 and len(debug_msgs) == 1
+        assert layer0._megakernel_stats["all_dp_dummy_cleanup"] == 2
+        assert layer0._megakernel_stats["group_fallback"] == 0
+        # Subsequent genuine mid-decode fallback MUST still emit WARNING!
+        step_reason_box[0] = "dp_rank_dummy_run"
+        ctrl_g._run_eager_fallback(mgr_g, desc_g, local_reason=None)
+        assert len(warn_msgs) == 1 and "step_reason=dp_rank_dummy_run" in warn_msgs[0]
+        assert layer0._megakernel_stats["group_fallback"] == 1

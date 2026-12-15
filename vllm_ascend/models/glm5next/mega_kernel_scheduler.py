@@ -955,7 +955,7 @@ class V2SchedulerEvidence:
             frame.padded_tokens = 0
             frame.dp_preflight_cache = None
             if decision.any_dummy:
-                frame.reason = "dp_rank_dummy_run"
+                frame.reason = "dp_rank_dummy_run" if decision.any_active else "all_dp_ranks_dummy"
             elif frame.reason in ("unprepared", "") or frame.reason.startswith(("pure_decode:", "uniform_mtp_verify:")):
                 frame.reason = "group_decode_contract_not_met"
         run_post_vote_prep = bool(getattr(decision, "any_full_plan", False)) and (

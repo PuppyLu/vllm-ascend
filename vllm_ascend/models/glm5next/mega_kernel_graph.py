@@ -2746,17 +2746,30 @@ class MegaKernelGraphController:
     def _run_eager_fallback(self, manager: Any, desc: Any, *, local_reason: Exception | None = None) -> Any:
         step_reason = self.gate.current_step_reason()
         self.gate.force_step_fallback("full_graph_eager_fallback")
+        is_all_dp_dummy = step_reason == "all_dp_ranks_dummy"
         for layer, _ in self.layer_entries:
             stats = getattr(layer, "_megakernel_stats", None)
             if isinstance(stats, dict):
-                stats["group_fallback"] = stats.get("group_fallback", 0) + 1
-                if stats["group_fallback"] == 1:
-                    logger.warning(
-                        "MegaKernel FULL graph fell back to eager path at layer %s (step_reason=%s, local_error=%s)",
-                        layer.layer_idx,
-                        step_reason,
-                        local_reason,
-                    )
+                if is_all_dp_dummy:
+                    stats["all_dp_dummy_cleanup"] = stats.get("all_dp_dummy_cleanup", 0) + 1
+                    if stats["all_dp_dummy_cleanup"] == 1:
+                        logger.debug(
+                            "MegaKernel FULL graph skipped on all-DP-dummy cleanup step at layer %s "
+                            "(step_reason=%s, local_error=%s)",
+                            layer.layer_idx,
+                            step_reason,
+                            local_reason,
+                        )
+                else:
+                    stats["group_fallback"] = stats.get("group_fallback", 0) + 1
+                    if stats["group_fallback"] == 1:
+                        logger.warning(
+                            "MegaKernel FULL graph fell back to eager path at layer %s "
+                            "(step_reason=%s, local_error=%s)",
+                            layer.layer_idx,
+                            step_reason,
+                            local_reason,
+                        )
 
         num_tokens = int(desc.num_tokens)
         num_reqs = getattr(desc, "num_reqs", None) or min(num_tokens, getattr(self.runner, "max_num_reqs", num_tokens))

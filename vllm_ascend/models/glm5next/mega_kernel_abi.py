@@ -805,6 +805,167 @@ MLA_FLOAT_ATTR_NAMES = (
     "softmax_scale",
 )
 
+MLA_TP_SHARDED_FIELDS = (
+    "q_b_weight",
+    "q_b_scale",
+    "w_uk",
+    "w_uv",
+    "o_weight",
+    "o_scale",
+    "shared_gate_up_weight",
+    "shared_gate_up_scale",
+    "shared_down_weight",
+    "shared_down_scale",
+)
+
+# Exact 22 registered MegakernelMhcMlaMoe dtype/format variants from gen_megakernel_mhc_mla_moe_def.py:
+# (expert_dtype, down_scale_dtype, routed_fmt, qkv_qb_o_dtype, idx_wq_b_dtype, proj_scale_dtype)
+MLA_REGISTERED_VARIANTS: frozenset[tuple[torch.dtype, torch.dtype, str, torch.dtype, torch.dtype, torch.dtype]] = (
+    frozenset(
+        (
+            # 8 uniform INT8 MLA projections (BF16 or FP32 proj scales)
+            (torch.int8, torch.bfloat16, "dense", torch.int8, torch.int8, torch.bfloat16),
+            (torch.int8, torch.float32, "dense", torch.int8, torch.int8, torch.bfloat16),
+            (torch.int8, torch.bfloat16, "fractal_nz", torch.int8, torch.int8, torch.bfloat16),
+            (torch.int8, torch.float32, "fractal_nz", torch.int8, torch.int8, torch.bfloat16),
+            (torch.int8, torch.bfloat16, "dense", torch.int8, torch.int8, torch.float32),
+            (torch.int8, torch.float32, "dense", torch.int8, torch.int8, torch.float32),
+            (torch.int8, torch.bfloat16, "fractal_nz", torch.int8, torch.int8, torch.float32),
+            (torch.int8, torch.float32, "fractal_nz", torch.int8, torch.int8, torch.float32),
+            # 8 mixed INT8 MLA (qkv_a/q_b/o_proj) + BF16 idx_wq_b
+            (torch.int8, torch.bfloat16, "dense", torch.int8, torch.bfloat16, torch.bfloat16),
+            (torch.int8, torch.float32, "dense", torch.int8, torch.bfloat16, torch.bfloat16),
+            (torch.int8, torch.bfloat16, "fractal_nz", torch.int8, torch.bfloat16, torch.bfloat16),
+            (torch.int8, torch.float32, "fractal_nz", torch.int8, torch.bfloat16, torch.bfloat16),
+            (torch.int8, torch.bfloat16, "dense", torch.int8, torch.bfloat16, torch.float32),
+            (torch.int8, torch.float32, "dense", torch.int8, torch.bfloat16, torch.float32),
+            (torch.int8, torch.bfloat16, "fractal_nz", torch.int8, torch.bfloat16, torch.float32),
+            (torch.int8, torch.float32, "fractal_nz", torch.int8, torch.bfloat16, torch.float32),
+            # 2 pure BF16 (experts + MLA)
+            (torch.bfloat16, torch.bfloat16, "dense", torch.bfloat16, torch.bfloat16, torch.bfloat16),
+            (torch.bfloat16, torch.bfloat16, "fractal_nz", torch.bfloat16, torch.bfloat16, torch.bfloat16),
+            # 4 INT8 experts + BF16 MLA
+            (torch.int8, torch.bfloat16, "dense", torch.bfloat16, torch.bfloat16, torch.bfloat16),
+            (torch.int8, torch.float32, "dense", torch.bfloat16, torch.bfloat16, torch.bfloat16),
+            (torch.int8, torch.bfloat16, "fractal_nz", torch.bfloat16, torch.bfloat16, torch.bfloat16),
+            (torch.int8, torch.float32, "fractal_nz", torch.bfloat16, torch.bfloat16, torch.bfloat16),
+        )
+    )
+)
+
+
+def check_eps_close(actual: Any, expected: Any, *, label: str, tol: float = 1e-12) -> None:
+    """Validate two epsilon values are finite floats within ``tol`` (rejects NaN, +/-inf, and bools)."""
+    if isinstance(actual, bool) or isinstance(expected, bool):
+        raise ValueError(f"{label} epsilon must be a finite float, got {actual!r} vs {expected!r}")
+    a, b = float(actual), float(expected)
+    if not (math.isfinite(a) and math.isfinite(b)) or abs(a - b) > tol:
+        raise ValueError(f"{label} epsilon ({a!r}) must be finite and match rms_norm_eps ({b!r})")
+
+
+def validate_mla_dtype_variant(
+    weights: dict[str, Any],
+) -> tuple[torch.dtype, torch.dtype, str, torch.dtype, torch.dtype, torch.dtype]:
+    """Validate mapped MLA static weights against the 22 registered MegakernelMhcMlaMoe op-def tuples."""
+    exp_weights = (
+        "shared_gate_up_weight",
+        "shared_down_weight",
+        "routed_gate_up_weight",
+        "routed_down_weight",
+    )
+    first_exp = weights.get(exp_weights[0])
+    if not isinstance(first_exp, torch.Tensor) or first_exp.dtype not in (torch.int8, torch.bfloat16):
+        raise ValueError("MLA expert weights must be INT8 or BF16")
+    expert_dtype = first_exp.dtype
+    for name in exp_weights:
+        tensor = weights.get(name)
+        if not isinstance(tensor, torch.Tensor) or tensor.dtype != expert_dtype:
+            raise ValueError(f"MLA expert weight dtype mismatch on {name}")
+
+    routed_up = weights["routed_gate_up_weight"]
+    routed_down = weights["routed_down_weight"]
+    nz_up, nz_down = _is_nz(routed_up), _is_nz(routed_down)
+    if nz_up != nz_down:
+        raise ValueError("MLA routed_gate_up_weight and routed_down_weight must agree on ND vs FRACTAL_NZ")
+    routed_fmt = "fractal_nz" if nz_up else "dense"
+
+    if expert_dtype == torch.bfloat16:
+        for s_name in ("shared_gate_up_scale", "shared_down_scale", "routed_gate_up_scale", "routed_down_scale"):
+            if weights.get(s_name) is not None:
+                raise ValueError(f"BF16 MLA experts must not supply {s_name}")
+        down_scale_dtype = torch.bfloat16
+    else:
+        for s_name in ("shared_gate_up_scale", "routed_gate_up_scale"):
+            scale = weights.get(s_name)
+            if not isinstance(scale, torch.Tensor) or scale.dtype != torch.float32:
+                raise ValueError(f"INT8 MLA experts require FP32 {s_name}")
+        s_down = weights.get("shared_down_scale")
+        r_down = weights.get("routed_down_scale")
+        if (
+            not isinstance(s_down, torch.Tensor)
+            or not isinstance(r_down, torch.Tensor)
+            or s_down.dtype not in (torch.bfloat16, torch.float32)
+            or r_down.dtype != s_down.dtype
+        ):
+            raise ValueError("INT8 MLA shared_down_scale and routed_down_scale must share BF16 or FP32 dtype")
+        down_scale_dtype = s_down.dtype
+
+    proj_pairs = (
+        ("qkv_a_weight", "qkv_a_scale"),
+        ("q_b_weight", "q_b_scale"),
+        ("o_weight", "o_scale"),
+    )
+    proj_dtypes: list[torch.dtype] = []
+    present_scale_dtypes: list[tuple[str, torch.dtype]] = []
+    for w_name, s_name in proj_pairs:
+        w = weights.get(w_name)
+        s = weights.get(s_name)
+        if not isinstance(w, torch.Tensor) or w.dtype not in (torch.int8, torch.bfloat16):
+            raise ValueError(f"MLA projection {w_name} must be INT8 or BF16")
+        proj_dtypes.append(w.dtype)
+        if w.dtype == torch.bfloat16:
+            if s is not None:
+                raise ValueError(f"BF16 MLA projection {w_name} must not supply {s_name}")
+        else:
+            if not isinstance(s, torch.Tensor) or s.dtype not in (torch.bfloat16, torch.float32):
+                raise ValueError(f"INT8 MLA projection {w_name} requires BF16 or FP32 {s_name}")
+            present_scale_dtypes.append((s_name, s.dtype))
+    if len(set(proj_dtypes)) != 1:
+        raise ValueError(
+            f"MLA qkv_a_weight, q_b_weight, and o_weight must share one dtype (got {[str(d) for d in proj_dtypes]})"
+        )
+    qkv_qb_o_dtype = proj_dtypes[0]
+
+    idx_w = weights.get("idx_wq_b_weight")
+    idx_s = weights.get("idx_wq_b_scale")
+    if not isinstance(idx_w, torch.Tensor) or idx_w.dtype not in (torch.int8, torch.bfloat16):
+        raise ValueError("MLA idx_wq_b_weight must be INT8 or BF16")
+    idx_wq_b_dtype = idx_w.dtype
+    if idx_wq_b_dtype == torch.bfloat16:
+        if idx_s is not None:
+            raise ValueError("BF16 MLA idx_wq_b_weight must not supply idx_wq_b_scale")
+    else:
+        if not isinstance(idx_s, torch.Tensor) or idx_s.dtype not in (torch.bfloat16, torch.float32):
+            raise ValueError("INT8 MLA idx_wq_b_weight requires BF16 or FP32 idx_wq_b_scale")
+        present_scale_dtypes.append(("idx_wq_b_scale", idx_s.dtype))
+
+    if present_scale_dtypes:
+        unique_scale_dtypes = {dtype for _, dtype in present_scale_dtypes}
+        if len(unique_scale_dtypes) != 1:
+            detail = ", ".join(f"{name}={dtype}" for name, dtype in present_scale_dtypes)
+            raise ValueError(f"MLA INT8 projection scales must share one BF16 or FP32 dtype (got {detail})")
+        proj_scale_dtype = next(iter(unique_scale_dtypes))
+    else:
+        proj_scale_dtype = torch.bfloat16
+
+    variant = (expert_dtype, down_scale_dtype, routed_fmt, qkv_qb_o_dtype, idx_wq_b_dtype, proj_scale_dtype)
+    if variant not in MLA_REGISTERED_VARIANTS:
+        raise ValueError(
+            f"unsupported MLA dtype/layout combination {variant!r}: not among the "
+            f"{len(MLA_REGISTERED_VARIANTS)} registered MegakernelMhcMlaMoe variants"
+        )
+    return variant
+
 
 def mla_output_specs(rows: int, *, enable_mhc: bool) -> tuple[tuple[tuple[int, ...], torch.dtype], ...]:
     """Return output (shape, dtype) specs for MegakernelMhcMlaMoe (7 compact outputs)."""

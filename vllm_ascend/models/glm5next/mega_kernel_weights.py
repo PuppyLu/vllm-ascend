@@ -424,6 +424,7 @@ def map_mla_static_weights(
     ep_world: int,
     allow_nz: bool = False,
     expert_postprocessed: bool = False,
+    validate_variant: bool = True,
 ):
     """Map one GLM-5.3-Flash NoPE Sparse MLA + MoE layer (backbone mHC OR MTP mtp_block).
 
@@ -521,12 +522,23 @@ def map_mla_static_weights(
         "routed_down_scale": routed_down_scale,
     }
 
+    from vllm_ascend.models.glm5next.mega_kernel_abi import check_eps_close, validate_mla_dtype_variant
+
     idx = getattr(attn, "indexer", None)
     if idx is None:
         raise WeightContractError("FULL_MLA requires GLM-5.3-Flash KPool-4 Indexer module")
     idx_h = int(idx.n_head)
     idx_d = int(idx.head_dim)
     idx_kpool = int(idx.index_kpool)
+    if idx_kpool != 4:
+        raise WeightContractError(f"FULL_MLA requires index_kpool == 4, got {idx_kpool}")
+    rms_norm_eps = getattr(layer, "rms_norm_eps", 1e-6)
+    k_norm = getattr(idx, "k_norm", None)
+    idx_k_norm_eps = getattr(k_norm, "eps", getattr(k_norm, "variance_epsilon", 1e-6)) if k_norm is not None else 1e-6
+    try:
+        check_eps_close(idx_k_norm_eps, rms_norm_eps, label="FULL_MLA indexer.k_norm.eps")
+    except ValueError as exc:
+        raise WeightContractError(str(exc)) from exc
 
     qkv_a_w, qkv_a_s = _projection_pair(
         attn.fused_qkv_a_proj,
@@ -591,4 +603,9 @@ def map_mla_static_weights(
     devices = {v.device for v in values.values() if isinstance(v, torch.Tensor)}
     if len(devices) != 1:
         raise WeightContractError("mapped MLA tensors span devices")
+    if validate_variant:
+        try:
+            validate_mla_dtype_variant(values)
+        except ValueError as exc:
+            raise WeightContractError(str(exc)) from exc
     return values

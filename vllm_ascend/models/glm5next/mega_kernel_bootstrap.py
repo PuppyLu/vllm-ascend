@@ -8,6 +8,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
+import os
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +19,9 @@ import torch.distributed as dist
 from vllm_ascend.models.glm5next.mega_kernel_abi import (
     ATTR_NAMES,
     HEAD_FIELDS,
+    MLA_INT_ATTR_NAMES,
+    MLA_PROTOCOL,
+    MLA_TP_SHARDED_FIELDS,
     MODEL_FIELDS,
     NATIVE_SHARED_PROTOCOL,
     PADDING_PROTOCOL,
@@ -26,9 +31,11 @@ from vllm_ascend.models.glm5next.mega_kernel_abi import (
     _is_nz,
     aligned_copy,
     check_abi_tensor,
+    check_eps_close,
     expert_bank_digest,
     tensor_sha256,
     validate_expert_bank,
+    validate_mla_dtype_variant,
     validate_projection_shapes,
 )
 from vllm_ascend.models.glm5next.mega_kernel_adapter import (
@@ -63,6 +70,8 @@ from vllm_ascend.models.glm5next.mega_kernel_torch_session import (
     create_torch_session,
     load_torch_mc2_extension,
     load_torch_mla_extension,
+    mla_extension_capability_declared,
+    mla_extension_supports_tp_world_size,
 )
 from vllm_ascend.models.glm5next.mega_kernel_weights import (
     _reuse_or_align_weights,
@@ -73,6 +82,155 @@ from vllm_ascend.models.glm5next.mega_kernel_weights import (
 logger = logging.getLogger(__name__)
 
 _gate = None
+
+_HCCL_FLAG_BASE_BYTES = 65536
+_HCCL_FLAG_SLOT_BYTES = 512
+_MLA_HIDDEN_BF16_BYTES = 4096 * 2
+_MLA_MOE_TOPK = 8
+_MLA_MOE_RESULT_BYTES = 8192
+_MLA_MOE_INT8_TOKEN_RECORD_BYTES = 5120
+_MLA_MOE_BF16_TOKEN_RECORD_BYTES = 512 + 4096 * 2
+_MLA_ROUTED_EXPERTS = 288
+_MLA_DP_FAST_PATH_MAX_ROWS = 64
+_DEFAULT_HCCL_BUFFSIZE_MIB = 200
+
+
+def _hccl_num_banks(world: int) -> int:
+    return 4 if world <= 4 else 2
+
+
+def _hccl_peer_slot_bytes(win_size_bytes: int, world: int) -> int:
+    num_banks = _hccl_num_banks(world)
+    bank_bytes = (win_size_bytes // num_banks) & ~511
+    return (bank_bytes // world) & ~511
+
+
+def _hccl_min_exp_bytes(world: int) -> int:
+    return _HCCL_FLAG_BASE_BYTES + _hccl_num_banks(world) * world * _HCCL_FLAG_SLOT_BYTES
+
+
+def resolve_hccl_buffsize_bytes() -> int:
+    """Resolve effective HCCL window size in bytes from HCCL_BUFFSIZE env (CANN default 200 MiB)."""
+    raw = os.environ.get("HCCL_BUFFSIZE")
+    if raw is None or not raw.strip():
+        return _DEFAULT_HCCL_BUFFSIZE_MIB * 1024 * 1024
+    try:
+        mb = int(raw.strip(), 10)
+    except ValueError as exc:
+        raise ValueError(f"invalid HCCL_BUFFSIZE={raw!r}: expected positive integer MiB") from exc
+    if mb < 1:
+        raise ValueError(f"invalid HCCL_BUFFSIZE={raw!r}: must be >= 1 MiB")
+    return mb * 1024 * 1024
+
+
+def _infer_mla_expert_dtype(layers: list[Any]) -> torch.dtype | None:
+    if not layers:
+        return None
+    saw_int8 = False
+    for layer in layers:
+        routed = getattr(getattr(getattr(layer, "mlp", None), "experts", None), "routed_experts", None)
+        w13 = getattr(routed, "w13_weight", None)
+        w2 = getattr(routed, "w2_weight", None)
+        if not isinstance(w13, torch.Tensor) or not isinstance(w2, torch.Tensor):
+            return None
+        if w13.dtype == torch.bfloat16 or w2.dtype == torch.bfloat16:
+            return torch.bfloat16
+        if w13.dtype != torch.int8 or w2.dtype != torch.int8:
+            return None
+        saw_int8 = True
+    return torch.int8 if saw_int8 else None
+
+
+def _is_valid_sha256_hex(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(ch in "0123456789abcdef" for ch in value)
+
+
+def validate_mla_hccl_window_budgets(
+    *,
+    tp_size: int,
+    ep_world: int,
+    dp_size: int,
+    max_rows_per_source: int,
+    max_total_rows: int,
+    tp_win_bytes: int | None = None,
+    ep_win_bytes: int | None = None,
+    tp_exp_bytes: int | None = None,
+    ep_exp_bytes: int | None = None,
+    expert_dtype: torch.dtype | None = None,
+    allow_dp_above_64: bool = False,
+) -> tuple[int, int]:
+    """Validate TP/EP HCCL window & expansion budgets and DP2 kMaxRows=64 cap against exact A3 MTE P2P formulas."""
+    if (
+        type(tp_size) is not int
+        or type(ep_world) is not int
+        or type(dp_size) is not int
+        or tp_size < 1
+        or ep_world < 1
+        or dp_size < 1
+        or dp_size * tp_size != ep_world
+    ):
+        raise ValueError(f"invalid MLA HCCL topology dp={dp_size} tp={tp_size} ep={ep_world}")
+    if (
+        type(max_rows_per_source) is not int
+        or type(max_total_rows) is not int
+        or max_rows_per_source < 1
+        or max_total_rows < ep_world
+    ):
+        raise ValueError(
+            f"invalid MLA row capacity max_rows_per_source={max_rows_per_source} max_total_rows={max_total_rows}"
+        )
+    max_admitted_rows = min(max_rows_per_source, max_total_rows // ep_world)
+    if max_admitted_rows < 1:
+        raise ValueError("MLA max_admitted_rows must be >= 1")
+    if dp_size > 1 and max_admitted_rows > _MLA_DP_FAST_PATH_MAX_ROWS and not allow_dp_above_64:
+        raise ValueError(
+            f"MLA DP>1 (dp_size={dp_size}) max_rows_per_source={max_admitted_rows} exceeds MegaEpDpDispatch "
+            f"kMaxRows={_MLA_DP_FAST_PATH_MAX_ROWS}; cap max_rows_per_source <= 64 or set allow_dp_mla_above_64=true"
+        )
+    default_win_bytes = resolve_hccl_buffsize_bytes()
+    eff_tp_win = default_win_bytes if tp_win_bytes is None else int(tp_win_bytes)
+    eff_ep_win = default_win_bytes if ep_win_bytes is None else int(ep_win_bytes)
+    if eff_tp_win < 1 or eff_ep_win < 1:
+        raise ValueError("HCCL window byte budget must be positive")
+    if tp_size > 1:
+        if tp_exp_bytes is not None:
+            min_tp_exp = _hccl_min_exp_bytes(tp_size)
+            if int(tp_exp_bytes) < min_tp_exp:
+                raise ValueError(
+                    f"MLA TP HCCL expansion window ({tp_exp_bytes} B) < minimum {min_tp_exp} B for tp_size={tp_size}"
+                )
+        need_tp_slot = ((max_admitted_rows * _MLA_HIDDEN_BF16_BYTES + 511) // 512) * 512
+        actual_tp_slot = _hccl_peer_slot_bytes(eff_tp_win, tp_size)
+        if actual_tp_slot < need_tp_slot:
+            min_tp_mib = math.ceil(_hccl_num_banks(tp_size) * tp_size * need_tp_slot / (1024 * 1024))
+            raise ValueError(
+                f"MLA TP HCCL window too small for tp_size={tp_size}, max_rows={max_admitted_rows}: "
+                f"peerSlotBytes={actual_tp_slot} < required {need_tp_slot} (set HCCL_BUFFSIZE >= {min_tp_mib} MiB)"
+            )
+    if ep_world > 1:
+        if ep_exp_bytes is not None:
+            min_ep_exp = _hccl_min_exp_bytes(ep_world)
+            if int(ep_exp_bytes) < min_ep_exp:
+                raise ValueError(
+                    f"MLA EP HCCL expansion window ({ep_exp_bytes} B) < minimum {min_ep_exp} B for ep_world={ep_world}"
+                )
+        max_local_experts = math.ceil(_MLA_ROUTED_EXPERTS / ep_world)
+        max_topk_per_peer = min(_MLA_MOE_TOPK, max_local_experts)
+        # INT8 dispatch uses 5120 B token records and 8192 B return records; BF16 independent
+        # dispatch uses 8704 B (512 + 4096*2) token records. Default conservatively to BF16 when unknown.
+        dispatch_record_bytes = (
+            _MLA_MOE_INT8_TOKEN_RECORD_BYTES if expert_dtype == torch.int8 else _MLA_MOE_BF16_TOKEN_RECORD_BYTES
+        )
+        worst_record_bytes = max(dispatch_record_bytes, _MLA_MOE_RESULT_BYTES)
+        need_ep_slot = ((max_admitted_rows * max_topk_per_peer * worst_record_bytes + 511) // 512) * 512
+        actual_ep_slot = _hccl_peer_slot_bytes(eff_ep_win, ep_world)
+        if actual_ep_slot < need_ep_slot:
+            min_ep_mib = math.ceil(_hccl_num_banks(ep_world) * ep_world * need_ep_slot / (1024 * 1024))
+            raise ValueError(
+                f"MLA EP HCCL window too small for ep_world={ep_world}, max_rows={max_admitted_rows}: "
+                f"peerSlotBytes={actual_ep_slot} < required {need_ep_slot} (set HCCL_BUFFSIZE >= {min_ep_mib} MiB)"
+            )
+    return eff_tp_win, eff_ep_win
 
 
 def install_runner_hooks(runner_cls):
@@ -177,6 +335,25 @@ def _build_mla_session_config(
     eff_tp_size = ep_world if tp_size is None else int(tp_size)
     if eff_tp_size < 1 or eff_tp_size > ep_world or ep_world % eff_tp_size != 0:
         raise ValueError(f"MLA tp_size={eff_tp_size} must evenly divide ep_world={ep_world}")
+    idx_kpool = int(getattr(indexer, "index_kpool", 4))
+    if idx_kpool != 4:
+        raise ValueError(f"MLA MegaKernel requires index_kpool == 4, got {idx_kpool}")
+    raw_rms_norm_eps = getattr(layer, "rms_norm_eps", 1e-6)
+    k_norm = getattr(indexer, "k_norm", None) if indexer is not None else None
+    idx_k_norm_eps = getattr(k_norm, "eps", getattr(k_norm, "variance_epsilon", 1e-6)) if k_norm is not None else 1e-6
+    check_eps_close(idx_k_norm_eps, raw_rms_norm_eps, label="MLA indexer.k_norm.eps")
+    rms_norm_eps = float(raw_rms_norm_eps)
+    for norm_name, norm_mod in (
+        ("input_layernorm", getattr(layer, "input_layernorm", None)),
+        ("post_attention_layernorm", getattr(layer, "post_attention_layernorm", None)),
+        ("q_a_layernorm", getattr(attn, "q_a_layernorm", None)),
+        ("kv_a_layernorm", getattr(attn, "kv_a_layernorm", None)),
+    ):
+        if norm_mod is None:
+            continue
+        norm_eps = getattr(norm_mod, "variance_epsilon", getattr(norm_mod, "eps", None))
+        if norm_eps is not None:
+            check_eps_close(norm_eps, rms_norm_eps, label=f"MLA {norm_name}")
     return MlaSessionConfig(
         tp_group_name=tp_name,
         ep_group_name=ep_name,
@@ -196,11 +373,11 @@ def _build_mla_session_config(
         v_head_dim=int(attn.v_head_dim),
         index_n_heads=int(getattr(indexer, "n_head", 32)),
         index_head_dim=int(getattr(indexer, "head_dim", 128)),
-        index_kpool=int(getattr(indexer, "index_kpool", 4)),
+        index_kpool=idx_kpool,
         index_topk=int(getattr(indexer, "topk_tokens", 2048)),
         hc_mult=int(getattr(layer, "n", 4)),
         sinkhorn_iters=int(getattr(layer, "mhc_sinkhorn_iterations", 20)),
-        rms_norm_eps=float(getattr(layer, "rms_norm_eps", 1e-6)),
+        rms_norm_eps=rms_norm_eps,
         hc_eps=float(getattr(layer, "hc_eps", 1e-6)),
         mhc_post_mult=float(getattr(layer, "mhc_post_mult_value", 2.0)),
         routed_scaling_factor=float(getattr(getattr(layer, "mlp", None), "routed_scaling_factor", 2.5)),
@@ -428,16 +605,38 @@ def bootstrap(runner: Any, config_path: str):
             manifest = None
         enable_mla = _opt_bool(cfg, "enable_mla", False)
         enable_mtp = _opt_bool(cfg, "enable_mtp", False)
+        mla_require_sync_status = False
+        require_reviewed_mla_manifest = False
+        allow_dp_mla_above_64 = False
+        mla_header_hash: str | None = None
         if enable_mla or enable_mtp:
+            if "hccl_buffsize_mb" in cfg and cfg["hccl_buffsize_mb"] is not None:
+                raise ValueError(
+                    "hccl_buffsize_mb config key is unsupported; set the HCCL_BUFFSIZE environment variable "
+                    "uniformly across all ranks"
+                )
+            mla_require_sync_status = _opt_bool(cfg, "mla_require_sync_status", enable_mla)
+            require_reviewed_mla_manifest = _opt_bool(cfg, "require_reviewed_mla_manifest", False)
+            allow_dp_mla_above_64 = _opt_bool(cfg, "allow_dp_mla_above_64", False)
             mla_mode_raw = cfg.get("mla_mode", 1)
             if type(mla_mode_raw) is not int or mla_mode_raw != 1:
                 raise ValueError(f"mla_mode must be integer 1 (FULL_MLA), got {mla_mode_raw!r}")
             mla_mode_cfg = mla_mode_raw
+            raw_mla_header = cfg.get("mla_generated_header_path")
+            if raw_mla_header is not None:
+                if not isinstance(raw_mla_header, str):
+                    raise ValueError("mla_generated_header_path must be a string path")
+                mla_header_path = Path(raw_mla_header)
+                if not mla_header_path.is_absolute() or not mla_header_path.is_file():
+                    raise ValueError("mla_generated_header_path must be an existing absolute file")
+                mla_header_hash = hashlib.sha256(mla_header_path.read_bytes()).hexdigest()
         else:
             mla_mode_cfg = 1
         layers = _layer_list(runner.model)
         ids = [layer.layer_idx for layer in layers]
         mla_layers = _mla_layer_list(runner.model) if enable_mla else []
+        if enable_mla and not mla_layers:
+            raise ValueError("enable_mla=True requires at least one target MLA+MoE+mHC layer")
         mla_ids = [layer.layer_idx for layer in mla_layers]
         mtp_model = getattr(getattr(runner, "drafter", None), "model", None) if enable_mtp else None
         mtp_blocks = _mtp_block_list(mtp_model) if enable_mtp else []
@@ -560,6 +759,50 @@ def bootstrap(runner: Any, config_path: str):
             50,
         )
         abi.validate()
+        manifest_mla_layers: dict[str, Any] | None = None
+        mla_win_budget: tuple[int, int] | None = None
+        if enable_mla or enable_mtp:
+            if "mla_protocol" in manifest and manifest["mla_protocol"] != MLA_PROTOCOL:
+                raise ValueError(
+                    f"unsupported checkpoint manifest mla_protocol {manifest['mla_protocol']!r}; "
+                    f"expected {MLA_PROTOCOL!r}"
+                )
+            if "mla_generated_header_sha256" in manifest:
+                if mla_header_hash is None:
+                    raise ValueError(
+                        "reviewed manifest declares mla_generated_header_sha256; supply mla_generated_header_path"
+                    )
+                if mla_header_hash != manifest["mla_generated_header_sha256"]:
+                    raise ValueError("MLA generated header differs from reviewed manifest")
+            elif mla_header_hash is not None and manifest_path is not None:
+                raise ValueError("mla_generated_header_path requires mla_generated_header_sha256 in reviewed manifest")
+            if enable_mla:
+                raw_mla_layers = manifest.get("mla_layers")
+                if raw_mla_layers is not None:
+                    if not isinstance(raw_mla_layers, dict) or set(map(str, mla_ids)) != set(raw_mla_layers):
+                        raise ValueError("manifest mla_layers must cover exactly every target MLA layer")
+                    manifest_mla_layers = raw_mla_layers
+                if require_reviewed_mla_manifest:
+                    if (
+                        mla_header_hash is None
+                        or manifest.get("mla_protocol") != MLA_PROTOCOL
+                        or manifest.get("mla_generated_header_sha256") != mla_header_hash
+                        or manifest_mla_layers is None
+                    ):
+                        raise ValueError(
+                            "require_reviewed_mla_manifest=True requires mla_generated_header_path, "
+                            "manifest mla_protocol, mla_generated_header_sha256, and mla_layers"
+                        )
+            mla_expert_dtype = _infer_mla_expert_dtype(list(mla_layers) + list(mtp_blocks))
+            mla_win_budget = validate_mla_hccl_window_budgets(
+                tp_size=tp_size,
+                ep_world=world,
+                dp_size=dp_size,
+                max_rows_per_source=abi.max_rows_per_source,
+                max_total_rows=abi.max_total_rows,
+                expert_dtype=mla_expert_dtype,
+                allow_dp_above_64=allow_dp_mla_above_64,
+            )
         tp_name, ep_name = HcclDomainInspector().inspect((tp, ep), device, rank, world)
         op, prepare_fn = load_torch_mc2_extension()
     except Exception as exc:
@@ -567,6 +810,13 @@ def bootstrap(runner: Any, config_path: str):
     agree_or_abort(local_error, control_device, control, "MC2 manifest and HCCL domain admission")
     if local_error is not None:
         raise local_error
+    if mla_win_budget is not None:
+        digest_agreement(
+            f"{mla_win_budget[0]}:{mla_win_budget[1]}".encode("ascii"),
+            control_device,
+            control,
+            "MC2 MLA HCCL window budget",
+        )
     # Globally verify TP/EP HCCL domain names across all EP ranks on CPU Gloo
     # BEFORE any TP/EP device collectives so a single TP subgroup mismatch can
     # never leave peer DP replicas hanging in subsequent EP collectives.
@@ -939,6 +1189,18 @@ def bootstrap(runner: Any, config_path: str):
                     "MLA/MTP MegaKernel requires a torch extension with repeatable executor support "
                     "(supports_repeatable_executor() == True)"
                 )
+            if len(MLA_INT_ATTR_NAMES) != 16:
+                raise RuntimeError(f"MLA ABI expected 16 int_attrs, found {len(MLA_INT_ATTR_NAMES)}")
+            if dp_size > 1 and not mla_extension_supports_tp_world_size():
+                detail = (
+                    "extension declared or Meta-validated < 16 int_attrs"
+                    if mla_extension_capability_declared()
+                    else "extension neither declared supports_tp_world_size/max_int_attrs nor passed 16-int Meta probe"
+                )
+                raise RuntimeError(
+                    "MLA/MTP MegaKernel under DP > 1 requires a torch extension with 16-int attr ABI "
+                    f"(explicit tp_world_size support): {detail}"
+                )
         except Exception as exc:
             local_mla_ext_error = exc
         agree_or_abort(
@@ -987,6 +1249,8 @@ def bootstrap(runner: Any, config_path: str):
             for mla_layer in mla_layers:
                 local_mla_error = None
                 mla_rep_digest = b""
+                mla_tp_digest = ""
+                mla_variant_bytes = b""
                 mla_shared_width = 0
                 mla_expert_contract: tuple[Any, ...] = ()
                 try:
@@ -1003,15 +1267,28 @@ def bootstrap(runner: Any, config_path: str):
                         ep_world=world,
                         allow_nz=cfg.get("allow_nz") is True,
                         expert_postprocessed=True,
+                        validate_variant=False,
                     )
                     m_weights = _reuse_or_align_weights(m_weights, device, check_abi_tensor, aligned_copy)
+                    mla_variant = validate_mla_dtype_variant(m_weights)
+                    mla_variant_bytes = repr(mla_variant).encode("ascii")
                     mla_shared_width = int(m_weights["shared_down_weight"].shape[1])
                     mla_expert_contract = _mla_routed_expert_contract(m_weights)
+                    mla_item = (
+                        manifest_mla_layers.get(str(mla_layer.layer_idx)) if manifest_mla_layers is not None else None
+                    )
+                    mla_manifest_shared = None
+                    if isinstance(mla_item, dict) and "model_shared_intermediate" in mla_item:
+                        raw_mla_shared = mla_item["model_shared_intermediate"]
+                        if type(raw_mla_shared) is not int:
+                            raise ValueError("MLA manifest model_shared_intermediate must be an integer")
+                        mla_manifest_shared = raw_mla_shared
                     validate_shared_expert_tp_layout(
                         mla_layer,
                         tp_rank=tp_rank,
                         tp_size=tp_size,
                         local_shared_width=mla_shared_width,
+                        model_shared_intermediate=mla_manifest_shared,
                     )
                     mla_rep_fields = [
                         (name, m_weights[name])
@@ -1019,6 +1296,74 @@ def bootstrap(runner: Any, config_path: str):
                         if isinstance(m_weights.get(name), torch.Tensor)
                     ]
                     mla_rep_digest = tensor_sha256(mla_rep_fields)
+                    need_mla_tp_digest = dp_size > 1 or (
+                        isinstance(mla_item, dict)
+                        and (mla_item.get("tp_shard_digests") is not None or require_reviewed_mla_manifest)
+                    )
+                    if need_mla_tp_digest:
+                        mla_tp_fields = [
+                            (name, m_weights[name])
+                            for name in MLA_TP_SHARDED_FIELDS
+                            if isinstance(m_weights.get(name), torch.Tensor)
+                        ]
+                        mla_tp_digest = tensor_sha256(mla_tp_fields).hex()
+                    if isinstance(mla_item, dict):
+                        exp_digests = mla_item.get("expert_shard_digests")
+                        if exp_digests is not None:
+                            if (
+                                not isinstance(exp_digests, list)
+                                or len(exp_digests) != world
+                                or not all(_is_valid_sha256_hex(d) for d in exp_digests)
+                            ):
+                                raise ValueError(
+                                    "MLA manifest expert_shard_digests must be a list of EP-world SHA-256 hex strings"
+                                )
+                            if expert_bank_digest(m_weights) != exp_digests[rank]:
+                                raise ValueError(
+                                    f"MLA layer {mla_layer.layer_idx} local expert shard disagrees with manifest"
+                                )
+                        elif require_reviewed_mla_manifest:
+                            raise ValueError(
+                                f"MLA manifest layer {mla_layer.layer_idx} missing required expert_shard_digests"
+                            )
+                        tp_digests = mla_item.get("tp_shard_digests")
+                        if tp_digests is not None:
+                            if (
+                                not isinstance(tp_digests, list)
+                                or len(tp_digests) != tp_size
+                                or not all(_is_valid_sha256_hex(d) for d in tp_digests)
+                            ):
+                                raise ValueError(
+                                    "MLA manifest tp_shard_digests must be a list of TP-size SHA-256 hex strings"
+                                )
+                            if mla_tp_digest != tp_digests[tp_rank]:
+                                raise ValueError(
+                                    f"MLA layer {mla_layer.layer_idx} local TP shard disagrees with manifest"
+                                )
+                        elif require_reviewed_mla_manifest:
+                            raise ValueError(
+                                f"MLA manifest layer {mla_layer.layer_idx} missing required tp_shard_digests"
+                            )
+                        if (
+                            "observed_replicated_digest" in mla_item
+                            and mla_item["observed_replicated_digest"] is not None
+                        ):
+                            exp_rep_hex = mla_item["observed_replicated_digest"]
+                            if not _is_valid_sha256_hex(exp_rep_hex):
+                                raise ValueError(
+                                    f"MLA manifest layer {mla_layer.layer_idx} observed_replicated_digest "
+                                    "must be a lowercase SHA-256 hex string"
+                                )
+                            if mla_rep_digest.hex() != exp_rep_hex:
+                                raise ValueError(
+                                    f"MLA layer {mla_layer.layer_idx} replicated weights differ from manifest digest"
+                                )
+                        elif require_reviewed_mla_manifest:
+                            raise ValueError(
+                                f"MLA manifest layer {mla_layer.layer_idx} missing required observed_replicated_digest"
+                            )
+                    elif require_reviewed_mla_manifest:
+                        raise ValueError(f"MLA manifest entry missing for layer {mla_layer.layer_idx}")
                     m_cfg = _build_mla_session_config(
                         mla_layer,
                         tp_name=tp_name,
@@ -1041,6 +1386,12 @@ def bootstrap(runner: Any, config_path: str):
                         op=mla_op,
                         prepare_fn=mla_prepare_fn,
                     )
+                    int_attrs = m_session._int_attrs()
+                    if len(int_attrs) != 16 or int_attrs[-2:] != [world, tp_size]:
+                        raise ValueError(
+                            f"MLA layer {mla_layer.layer_idx} 16-int attr ABI mismatch: got {int_attrs[-2:]} "
+                            f"expected [{world}, {tp_size}]"
+                        )
                     m_backend = MegaKernelMlaBackend(m_session, m_weights)
                     m_backend.validate_static_once(mla_layer)
                 except Exception as exc:
@@ -1071,6 +1422,22 @@ def bootstrap(runner: Any, config_path: str):
                         f"startup MLA routed-expert dtype/layout disagrees across EP ranks on layer "
                         f"{mla_layer.layer_idx}: {all_mla_expert_contracts}"
                     )
+                digest_agreement(
+                    mla_variant_bytes,
+                    control_device,
+                    control,
+                    f"startup MLA dtype/layout variant layer {mla_layer.layer_idx}",
+                )
+                if dp_size > 1:
+                    all_mla_tp_digests: list[Any] = [None] * world
+                    dist.all_gather_object(all_mla_tp_digests, mla_tp_digest, group=control)
+                    tp0_digests = all_mla_tp_digests[:tp_size]
+                    for d in range(1, dp_size):
+                        if all_mla_tp_digests[d * tp_size : (d + 1) * tp_size] != tp0_digests:
+                            raise RuntimeError(
+                                f"startup MLA TP-shard weights disagree across DP replicas on layer "
+                                f"{mla_layer.layer_idx} (dp_rank={d})"
+                            )
                 digest_agreement(
                     mla_rep_digest,
                     control_device,
@@ -1137,6 +1504,8 @@ def bootstrap(runner: Any, config_path: str):
             for mtp_block in mtp_blocks:
                 local_mtp_error = None
                 mtp_rep_digest = b""
+                mtp_tp_digest = ""
+                mtp_variant_bytes = b""
                 mtp_shared_width = 0
                 mtp_expert_contract: tuple[Any, ...] = ()
                 try:
@@ -1153,8 +1522,11 @@ def bootstrap(runner: Any, config_path: str):
                         ep_world=world,
                         allow_nz=cfg.get("allow_nz") is True,
                         expert_postprocessed=True,
+                        validate_variant=False,
                     )
                     mtp_weights = _reuse_or_align_weights(mtp_weights, device, check_abi_tensor, aligned_copy)
+                    mtp_variant = validate_mla_dtype_variant(mtp_weights)
+                    mtp_variant_bytes = repr(mtp_variant).encode("ascii")
                     mtp_shared_width = int(mtp_weights["shared_down_weight"].shape[1])
                     mtp_expert_contract = _mla_routed_expert_contract(mtp_weights)
                     validate_shared_expert_tp_layout(
@@ -1169,6 +1541,13 @@ def bootstrap(runner: Any, config_path: str):
                         if isinstance(mtp_weights.get(name), torch.Tensor)
                     ]
                     mtp_rep_digest = tensor_sha256(mtp_rep_fields)
+                    if dp_size > 1:
+                        mtp_tp_fields = [
+                            (name, mtp_weights[name])
+                            for name in MLA_TP_SHARDED_FIELDS
+                            if isinstance(mtp_weights.get(name), torch.Tensor)
+                        ]
+                        mtp_tp_digest = tensor_sha256(mtp_tp_fields).hex()
                     mtp_cfg = _build_mla_session_config(
                         mtp_block,
                         tp_name=tp_name,
@@ -1191,6 +1570,12 @@ def bootstrap(runner: Any, config_path: str):
                         op=mla_op,
                         prepare_fn=mla_prepare_fn,
                     )
+                    mtp_int_attrs = mtp_session._int_attrs()
+                    if len(mtp_int_attrs) != 16 or mtp_int_attrs[-2:] != [world, tp_size]:
+                        raise ValueError(
+                            f"MTP layer {mtp_block.layer_idx} 16-int attr ABI mismatch: got {mtp_int_attrs[-2:]} "
+                            f"expected [{world}, {tp_size}]"
+                        )
                     mtp_backend = MegaKernelMlaBackend(mtp_session, mtp_weights)
                     mtp_backend.validate_static_once(mtp_block)
                 except Exception as exc:
@@ -1221,6 +1606,22 @@ def bootstrap(runner: Any, config_path: str):
                         f"startup MTP routed-expert dtype/layout disagrees across EP ranks on layer "
                         f"{mtp_block.layer_idx}: {all_mtp_expert_contracts}"
                     )
+                digest_agreement(
+                    mtp_variant_bytes,
+                    control_device,
+                    control,
+                    f"startup MTP dtype/layout variant layer {mtp_block.layer_idx}",
+                )
+                if dp_size > 1:
+                    all_mtp_tp_digests: list[Any] = [None] * world
+                    dist.all_gather_object(all_mtp_tp_digests, mtp_tp_digest, group=control)
+                    mtp_tp0_digests = all_mtp_tp_digests[:tp_size]
+                    for d in range(1, dp_size):
+                        if all_mtp_tp_digests[d * tp_size : (d + 1) * tp_size] != mtp_tp0_digests:
+                            raise RuntimeError(
+                                f"startup MTP TP-shard weights disagree across DP replicas on layer "
+                                f"{mtp_block.layer_idx} (dp_rank={d})"
+                            )
                 digest_agreement(
                     mtp_rep_digest,
                     control_device,
@@ -1263,6 +1664,7 @@ def bootstrap(runner: Any, config_path: str):
             fast_full_graph_replay=fast_full_graph_replay,
             status_check_interval=status_check_interval,
             dp_async_status_check=dp_async_status_check,
+            mla_require_sync_status=mla_require_sync_status,
         )
         controller.install()
         if dp_size > 1:

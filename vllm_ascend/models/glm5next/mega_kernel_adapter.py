@@ -15,6 +15,7 @@ from typing import Any
 from vllm_ascend.models.glm5next.mega_kernel_abi import (
     MC2_INPUT_NAMES,
     aligned_empty,
+    check_eps_close,
 )
 from vllm_ascend.models.glm5next.mega_kernel_abi import (
     non_overlapping_positive_strides as _non_overlapping_positive_strides,
@@ -2021,40 +2022,142 @@ class MegaKernelModelBackend:
         return result
 
 
-def _unwrap_bound_cache(cache: Any) -> Any:
-    """Unwrap virtual-engine list / 1-tuple cache containers to the underlying Tensor."""
+def _current_virtual_engine() -> int:
+    try:
+        from vllm.forward_context import get_forward_context
+    except ImportError:
+        return 0
+    try:
+        ctx = get_forward_context()
+    except AssertionError:
+        return 0
+    ve = getattr(ctx, "virtual_engine", 0)
+    if ve is None:
+        return 0
+    if isinstance(ve, bool) or not isinstance(ve, int) or ve < 0:
+        raise UnsupportedDecode(f"FULL_MLA invalid virtual_engine index: {ve!r}")
+    return ve
+
+
+def _unwrap_mla_kv_cache(cache: Any) -> Any:
+    """Unwrap real vLLM NoPE main MLA cache containers without silently dropping RoPE/offload tensors."""
     import torch
 
-    if isinstance(cache, list):
-        ve = 0
-        try:
-            from vllm.forward_context import get_forward_context
-
-            ve = getattr(get_forward_context(), "virtual_engine", 0) or 0
-        except Exception:
-            ve = 0
-        if ve < len(cache):
-            cache = cache[ve]
-    if isinstance(cache, (tuple, list)) and len(cache) >= 1:
-        if isinstance(cache[0], torch.Tensor):
+    if cache is None or isinstance(cache, torch.Tensor):
+        return cache
+    if isinstance(cache, tuple):
+        if len(cache) == 1 and isinstance(cache[0], torch.Tensor):
             return cache[0]
-    return cache
+        if len(cache) == 2 and isinstance(cache[0], torch.Tensor) and isinstance(cache[1], torch.Tensor):
+            if cache[1].numel() == 0:
+                return cache[0]
+            raise UnsupportedDecode("FULL_MLA pure NoPE does not support non-empty secondary/RoPE kv_cache tensor")
+        raise UnsupportedDecode(f"FULL_MLA unsupported kv_cache tuple container (len={len(cache)})")
+    if isinstance(cache, list):
+        if not cache:
+            raise UnsupportedDecode("FULL_MLA kv_cache container is empty")
+        ve = _current_virtual_engine()
+        if all(isinstance(entry, (list, tuple)) for entry in cache):
+            if ve >= len(cache):
+                raise UnsupportedDecode(f"FULL_MLA kv_cache virtual_engine {ve} out of range (len={len(cache)})")
+            entry = cache[ve]
+            if len(entry) == 1 and isinstance(entry[0], torch.Tensor):
+                return entry[0]
+            if len(entry) == 2 and isinstance(entry[0], torch.Tensor) and isinstance(entry[1], torch.Tensor):
+                if entry[1].numel() == 0:
+                    return entry[0]
+                raise UnsupportedDecode("FULL_MLA pure NoPE does not support non-empty secondary/RoPE kv_cache tensor")
+            raise UnsupportedDecode(f"FULL_MLA unsupported kv_cache entry container (len={len(entry)})")
+        if all(isinstance(entry, torch.Tensor) for entry in cache):
+            if len(cache) == 2 and cache[1].numel() == 0:
+                if ve != 0:
+                    raise UnsupportedDecode(f"FULL_MLA kv_cache virtual_engine {ve} out of range for single [k, rope]")
+                return cache[0]
+            if len(cache) == 2 and (cache[0].shape != cache[1].shape or cache[0].dtype != cache[1].dtype):
+                raise UnsupportedDecode("FULL_MLA pure NoPE does not support non-empty secondary/RoPE kv_cache tensor")
+            if len(cache) > 2 and any(t.shape != cache[0].shape or t.dtype != cache[0].dtype for t in cache[1:]):
+                raise UnsupportedDecode(f"FULL_MLA unsupported heterogeneous kv_cache list (len={len(cache)})")
+            if ve >= len(cache):
+                raise UnsupportedDecode(f"FULL_MLA kv_cache virtual_engine {ve} out of range (len={len(cache)})")
+            return cache[ve]
+        raise UnsupportedDecode("FULL_MLA unsupported kv_cache list container")
+    raise UnsupportedDecode(f"FULL_MLA unsupported kv_cache container type {type(cache).__name__}")
+
+
+def _unwrap_single_tensor_cache(cache: Any, label: str) -> Any:
+    """Unwrap virtual-engine list / 1-element container strictly rejecting 2-tuple quantized key+scale caches."""
+    import torch
+
+    if cache is None or isinstance(cache, torch.Tensor):
+        return cache
+    entry: Any = cache
+    if isinstance(cache, list):
+        if not cache:
+            raise UnsupportedDecode(f"FULL_MLA {label} container is empty")
+        ve = _current_virtual_engine()
+        if ve >= len(cache):
+            raise UnsupportedDecode(f"FULL_MLA {label} virtual_engine {ve} out of range (len={len(cache)})")
+        entry = cache[ve]
+    if isinstance(entry, torch.Tensor):
+        return entry
+    if isinstance(entry, (tuple, list)):
+        if len(entry) == 1 and isinstance(entry[0], torch.Tensor):
+            return entry[0]
+        raise UnsupportedDecode(
+            f"FULL_MLA {label} requires a single unquantized cache tensor "
+            f"(got {len(entry)} tensors; quantized key+scale caches are unsupported)"
+        )
+    raise UnsupportedDecode(f"FULL_MLA {label} has unsupported cache container type {type(entry).__name__}")
+
+
+def _normalize_dense_bf16_mla_cache(tensor: Any, expected_width: int, label: str) -> Any:
+    """Zero-copy normalize real 4D BF16 [blocks, block_size, 1, W] caches to dense 3D [blocks, block_size, W]."""
+    import torch
+
+    if not isinstance(tensor, torch.Tensor) or tensor.numel() == 0 or tensor.ndim != 4:
+        return tensor
+    if tensor.dtype != torch.bfloat16 or int(tensor.shape[2]) != 1 or int(tensor.shape[3]) != expected_width:
+        raise UnsupportedDecode(
+            f"FULL_MLA requires dense BF16 {label} [blocks, block_size, 1, {expected_width}], got "
+            f"{tensor.dtype} shape={tuple(tensor.shape)}"
+        )
+    block_size = int(tensor.shape[1])
+    expected_strides = (block_size * expected_width, expected_width, expected_width, 1)
+    if not tensor.is_contiguous() or tuple(int(s) for s in tensor.stride()) != expected_strides:
+        raise UnsupportedDecode(
+            f"FULL_MLA requires contiguous dense {label} without page padding, got "
+            f"shape={tuple(tensor.shape)} stride={tuple(tensor.stride())}"
+        )
+    view_3d = tensor.squeeze(2)
+    if (
+        view_3d.data_ptr() != tensor.data_ptr()
+        or view_3d.storage_offset() != tensor.storage_offset()
+        or not view_3d.is_contiguous()
+    ):
+        raise UnsupportedDecode(f"FULL_MLA {label} 4D->3D normalization unexpectedly copied storage")
+    return view_3d
 
 
 def _extract_mla_kv_caches(layer: Any) -> tuple[Any, Any, Any]:
-    """Return (kv_cache, idx_k_cache, idx_tail_cache) from a Glm5NextDecoderLayer(layer_kind='mla')."""
+    """Return normalized (kv_cache, idx_k_cache, idx_tail_cache) from a Glm5NextDecoderLayer(layer_kind='mla')."""
     attn = layer.self_attn
     mla_inner = getattr(getattr(attn, "mla_attn", None), "mla_attn", None)
-    kv_cache = _unwrap_bound_cache(
+    kv_cache = _unwrap_mla_kv_cache(
         getattr(mla_inner, "kv_cache", None) if mla_inner is not None else getattr(attn, "kv_cache", None)
     )
     indexer = getattr(attn, "indexer", None)
-    idx_k_cache = _unwrap_bound_cache(
-        getattr(getattr(indexer, "k_cache", None), "kv_cache", None) if indexer is not None else None
+    idx_k_cache = _unwrap_single_tensor_cache(
+        getattr(getattr(indexer, "k_cache", None), "kv_cache", None) if indexer is not None else None,
+        "idx_k_cache",
     )
-    idx_tail_cache = _unwrap_bound_cache(
-        getattr(getattr(indexer, "tail_cache", None), "kv_cache", None) if indexer is not None else None
+    idx_tail_cache = _unwrap_single_tensor_cache(
+        getattr(getattr(indexer, "tail_cache", None), "kv_cache", None) if indexer is not None else None,
+        "idx_tail_cache",
     )
+    kv_rank = int(getattr(attn, "kv_lora_rank", 512))
+    idx_d = int(getattr(indexer, "head_dim", 128)) if indexer is not None else 128
+    kv_cache = _normalize_dense_bf16_mla_cache(kv_cache, kv_rank, "kv_cache")
+    idx_k_cache = _normalize_dense_bf16_mla_cache(idx_k_cache, idx_d, "idx_k_cache")
     return kv_cache, idx_k_cache, idx_tail_cache
 
 
@@ -2088,6 +2191,8 @@ def _validate_mla_cache_layouts(
     idx_d = int(getattr(indexer, "head_dim", 128)) if indexer is not None else 128
 
     if isinstance(kv_cache, torch.Tensor) and kv_cache.numel() > 0:
+        if kv_cache.ndim == 4:
+            kv_cache = _normalize_dense_bf16_mla_cache(kv_cache, kv_rank, "kv_cache")
         if kv_cache.dtype != torch.bfloat16 or kv_cache.ndim != 3 or int(kv_cache.shape[2]) != kv_rank:
             raise UnsupportedDecode(
                 f"FULL_MLA requires 3D BF16 kv_cache [blocks, block_size, {kv_rank}], got "
@@ -2101,6 +2206,8 @@ def _validate_mla_cache_layouts(
         raise UnsupportedDecode("FULL_MLA requires bound BF16 kv_cache")
 
     if isinstance(idx_k_cache, torch.Tensor) and idx_k_cache.numel() > 0:
+        if idx_k_cache.ndim == 4:
+            idx_k_cache = _normalize_dense_bf16_mla_cache(idx_k_cache, idx_d, "idx_k_cache")
         if idx_k_cache.dtype != torch.bfloat16 or idx_k_cache.ndim != 3 or int(idx_k_cache.shape[2]) != idx_d:
             raise UnsupportedDecode(
                 f"FULL_MLA requires 3D BF16 idx_k_cache [blocks, block_size, {idx_d}], got "
@@ -2113,9 +2220,11 @@ def _validate_mla_cache_layouts(
 
     if isinstance(idx_tail_cache, torch.Tensor) and idx_tail_cache.numel() > 0:
         tail_d = 2 * idx_d
+        min_ring_cap = max(4, int(getattr(indexer, "index_kpool", 4)) if indexer is not None else 4)
         if (
             idx_tail_cache.dtype != torch.float32
             or idx_tail_cache.ndim != 3
+            or int(idx_tail_cache.shape[1]) < min_ring_cap
             or int(idx_tail_cache.shape[2]) != tail_d
             or int(idx_tail_cache.stride(2)) != 1
             or int(idx_tail_cache.stride(1)) != tail_d
@@ -2123,9 +2232,22 @@ def _validate_mla_cache_layouts(
             or int(idx_tail_cache.stride(0)) % tail_d != 0
         ):
             raise UnsupportedDecode(
-                f"FULL_MLA requires 3D FP32 [blocks, cap, {tail_d}] idx_tail_cache with {tail_d}-aligned stride, got "
-                f"{idx_tail_cache.dtype} shape={tuple(idx_tail_cache.shape)} stride={tuple(idx_tail_cache.stride())}"
+                f"FULL_MLA requires 3D FP32 [blocks, cap>={min_ring_cap}, {tail_d}] idx_tail_cache with "
+                f"{tail_d}-aligned stride, got {idx_tail_cache.dtype} shape={tuple(idx_tail_cache.shape)} "
+                f"stride={tuple(idx_tail_cache.stride())}"
             )
+        num_tail_blocks = int(idx_tail_cache.shape[0])
+        if num_tail_blocks > 0 and idx_tail_cache.device.type != "meta":
+            s0 = int(idx_tail_cache.stride(0))
+            required_bytes = (int(idx_tail_cache.storage_offset()) + num_tail_blocks * s0) * int(
+                idx_tail_cache.element_size()
+            )
+            storage_bytes = int(idx_tail_cache.untyped_storage().nbytes())
+            if required_bytes > storage_bytes:
+                raise UnsupportedDecode(
+                    f"FULL_MLA idx_tail_cache strided page span ({required_bytes} B) exceeds "
+                    f"physical storage ({storage_bytes} B)"
+                )
     elif not allow_unbound:
         raise UnsupportedDecode("FULL_MLA requires bound 3D FP32 idx_tail_cache")
 
@@ -2261,6 +2383,15 @@ def extract_mla_step_metadata(
         ("idx_slot_mapping", idx_slots),
         ("idx_tail_slot_mapping", tail_slots),
     ):
+        if (
+            vec.layout != torch.strided
+            or vec.dtype not in (torch.int32, torch.int64)
+            or vec.device.type not in ("cpu", "npu")
+        ):
+            raise UnsupportedDecode(
+                f"MLA {vec_name} must be dense strided int32/int64 on cpu/npu, got "
+                f"layout={vec.layout} dtype={vec.dtype} device={vec.device}"
+            )
         if vec.ndim != 1:
             raise UnsupportedDecode(f"MLA {vec_name} must be 1D, got ndim={vec.ndim} shape={tuple(vec.shape)}")
         if int(vec.shape[0]) < actual_rows:
@@ -2270,6 +2401,15 @@ def extract_mla_step_metadata(
         ("idx_block_table", idx_bt),
         ("idx_tail_block_table", tail_bt),
     ):
+        if (
+            tbl.layout != torch.strided
+            or tbl.dtype not in (torch.int32, torch.int64)
+            or tbl.device.type not in ("cpu", "npu")
+        ):
+            raise UnsupportedDecode(
+                f"MLA {tbl_name} must be dense strided int32/int64 on cpu/npu, got "
+                f"layout={tbl.layout} dtype={tbl.dtype} device={tbl.device}"
+            )
         if tbl.ndim != 2 or int(tbl.shape[1]) < 1:
             raise UnsupportedDecode(
                 f"MLA {tbl_name} must be 2D with width >= 1, got ndim={tbl.ndim} shape={tuple(tbl.shape)}"
@@ -2281,11 +2421,15 @@ def extract_mla_step_metadata(
     if isinstance(raw_tail_cap, bool) or not isinstance(raw_tail_cap, int):
         raise UnsupportedDecode(f"MLA tail_ring_cap must be an integer, got {raw_tail_cap!r}")
     tail_ring_cap = int(raw_tail_cap)
-    if tail_ring_cap < 1 or tail_ring_cap > 0x7FFFFFFF:
-        raise UnsupportedDecode(f"MLA tail_ring_cap={tail_ring_cap} out of positive int32 range")
-    if tail_ring_cap > int(idx_tail_cache.shape[1]):
+    min_ring_cap = max(4, int(getattr(indexer, "index_kpool", 4)))
+    if tail_ring_cap < min_ring_cap or tail_ring_cap > 0x7FFFFFFF:
         raise UnsupportedDecode(
-            f"MLA tail_ring_cap={tail_ring_cap} exceeds live idx_tail_cache ring slots ({idx_tail_cache.shape[1]})"
+            f"MLA tail_ring_cap={tail_ring_cap} out of supported int32 range [{min_ring_cap}, 2^31-1]"
+        )
+    if tail_ring_cap != int(idx_tail_cache.shape[1]):
+        raise UnsupportedDecode(
+            f"MLA tail_ring_cap={tail_ring_cap} disagrees with live idx_tail_cache ring slots "
+            f"({idx_tail_cache.shape[1]})"
         )
     return {
         "active_rows": int(actual_rows),
@@ -2362,6 +2506,15 @@ class MegaKernelMlaBackend:
             raise UnsupportedDecode("FULL_MLA requires GLM-5.3-Flash KPool-4 indexer")
         if int(getattr(indexer, "index_kpool", 0)) != 4 or int(getattr(indexer, "topk_tokens", 0)) != 2048:
             raise UnsupportedDecode("FULL_MLA requires index_kpool=4 and index_topk=2048")
+        rms_norm_eps = getattr(layer, "rms_norm_eps", 1e-6)
+        k_norm = getattr(indexer, "k_norm", None)
+        idx_k_norm_eps = (
+            getattr(k_norm, "eps", getattr(k_norm, "variance_epsilon", 1e-6)) if k_norm is not None else 1e-6
+        )
+        try:
+            check_eps_close(idx_k_norm_eps, rms_norm_eps, label="FULL_MLA indexer.k_norm.eps")
+        except ValueError as exc:
+            raise UnsupportedDecode(str(exc)) from exc
         kv_cache, idx_k_cache, idx_tail_cache = _extract_mla_kv_caches(layer)
         # Bootstrap runs inside load_model() before initialize_kv_cache(), when caches are
         # unbound 0-element placeholders ([torch.tensor([])]). Allow unbound caches here;

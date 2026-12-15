@@ -141,6 +141,7 @@ class FullGraphPlan:
     mla_live_layouts: dict[int, tuple[Any, ...]] = field(default_factory=dict)
     layer_mla_meta_groups: dict[int, Any] = field(default_factory=dict)
     mla_meta_groups: dict[Any, MlaMetadataGroupBuffers] = field(default_factory=dict)
+    requires_sync_mla_status: bool | None = None
 
     @property
     def is_self_contained_ssm(self) -> bool:
@@ -177,6 +178,19 @@ class FullGraphPlan:
                 binding.idx_tail_slot_mapping_buf.fill_(-1)
             if getattr(binding, "seq_lens_buf", None) is not None:
                 binding.seq_lens_buf.zero_()
+            if getattr(binding, "positions_buf", None) is not None:
+                binding.positions_buf.zero_()
+            if getattr(binding, "block_table_buf", None) is not None:
+                binding.block_table_buf.fill_(-1)
+            if getattr(binding, "idx_block_table_buf", None) is not None:
+                binding.idx_block_table_buf.fill_(-1)
+            if getattr(binding, "idx_tail_block_table_buf", None) is not None:
+                binding.idx_tail_block_table_buf.fill_(-1)
+            if hasattr(binding, "last_active_rows"):
+                binding.last_active_rows = 0
+                binding.last_kv_bt_cols = 0
+                binding.last_idx_bt_cols = 0
+                binding.last_tail_bt_cols = 0
         self.last_active_rows = 0
 
     def slot_buffers_for(self, layer_idx: int) -> SlotGroupBuffers:
@@ -211,6 +225,7 @@ class MegaKernelGraphController:
         fast_full_graph_replay: bool = False,
         status_check_interval: int = 0,
         dp_async_status_check: bool = False,
+        mla_require_sync_status: bool = False,
     ) -> None:
         self.runner = runner
         self.gate = gate
@@ -230,6 +245,7 @@ class MegaKernelGraphController:
         self.fast_full_graph_replay = bool(fast_full_graph_replay)
         self.status_check_interval = int(status_check_interval)
         self.dp_async_status_check = bool(dp_async_status_check)
+        self.mla_require_sync_status = bool(mla_require_sync_status)
         if self.status_check_interval < 0:
             raise ValueError("status_check_interval must be >= 0")
 
@@ -270,6 +286,15 @@ class MegaKernelGraphController:
     @property
     def _effective_fast_replay(self) -> bool:
         return bool(self.fast_full_graph_replay and self.dp_size == 1)
+
+    def _plan_requires_sync_mla_status(self, plan: FullGraphPlan) -> bool:
+        """Return precomputed MLA sync status flag (fast O(1) False on KDA-only plans)."""
+        cached = getattr(plan, "requires_sync_mla_status", None)
+        if cached is not None:
+            return cached
+        if not getattr(plan, "mla_layers", None):
+            return False
+        return bool(self.mla_require_sync_status or self.dp_size == 1)
 
     @property
     def has_unconfirmed_async_dma(self) -> bool:
@@ -1009,6 +1034,7 @@ class MegaKernelGraphController:
                 mla_live_layouts=mla_live_layouts,
                 layer_mla_meta_groups=layer_mla_meta_groups,
                 mla_meta_groups=mla_meta_groups,
+                requires_sync_mla_status=bool(mla_layers) and bool(self.mla_require_sync_status or self.dp_size == 1),
             )
             # Warmup and capture run on padding rows (-1, -1) so dummy batches never mutate KV cache.
             plan.set_inactive_capture_rows()
@@ -1537,11 +1563,15 @@ class MegaKernelGraphController:
                     continue
                 tail_cap = ref_mla_meta.get("tail_ring_cap")
                 if tail_cap is not None:
+                    if idx_tail_cache.ndim != 3:
+                        raise UnsupportedDecode(f"FULL_MLA requires 3D idx_tail_cache, got ndim={idx_tail_cache.ndim}")
+                    indexer = getattr(attn, "indexer", None)
+                    min_ring_cap = max(4, int(getattr(indexer, "index_kpool", 4)) if indexer is not None else 4)
                     live_tail_slots = int(idx_tail_cache.shape[1])
                     bound_cap = int(getattr(binding, "tail_ring_cap", live_tail_slots))
-                    if tail_cap > live_tail_slots or tail_cap > bound_cap:
+                    if tail_cap < min_ring_cap or tail_cap != live_tail_slots or tail_cap != bound_cap:
                         raise UnsupportedDecode(
-                            f"MLA tail_ring_cap={tail_cap} exceeds live/bound tail cache ring slots "
+                            f"MLA tail_ring_cap={tail_cap} disagrees with live/bound tail cache ring slots "
                             f"({live_tail_slots}/{bound_cap})"
                         )
                 if getattr(binding, "shared_meta_bufs", None) is None or getattr(
@@ -1632,13 +1662,22 @@ class MegaKernelGraphController:
                 raise UnsupportedDecode("MLA idx_tail_block_table width exceeds pinned FULL graph buffer")
         tail_cap = mla_meta.get("tail_ring_cap")
         if tail_cap is not None:
-            if isinstance(tail_cap, bool) or not isinstance(tail_cap, int) or tail_cap < 1 or tail_cap > 0x7FFFFFFF:
-                raise UnsupportedDecode(f"MLA tail_ring_cap={tail_cap!r} out of positive int32 range")
+            indexer = getattr(getattr(layer, "self_attn", None), "indexer", None)
+            min_ring_cap = max(4, int(getattr(indexer, "index_kpool", 4)) if indexer is not None else 4)
+            if (
+                isinstance(tail_cap, bool)
+                or not isinstance(tail_cap, int)
+                or tail_cap < min_ring_cap
+                or tail_cap > 0x7FFFFFFF
+            ):
+                raise UnsupportedDecode(
+                    f"MLA tail_ring_cap={tail_cap!r} out of supported int32 range [{min_ring_cap}, 2^31-1]"
+                )
             live_tail_slots = int(mla_meta["idx_tail_cache"].shape[1])
             bound_cap = int(getattr(binding, "tail_ring_cap", live_tail_slots))
-            if tail_cap > live_tail_slots or tail_cap > bound_cap:
+            if tail_cap != live_tail_slots or tail_cap != bound_cap:
                 raise UnsupportedDecode(
-                    f"MLA tail_ring_cap={tail_cap} exceeds live/bound tail cache ring slots "
+                    f"MLA tail_ring_cap={tail_cap} disagrees with live/bound tail cache ring slots "
                     f"({live_tail_slots}/{bound_cap})"
                 )
 
@@ -2012,6 +2051,12 @@ class MegaKernelGraphController:
                     kv_cache, idx_k_cache, idx_tail_cache = _extract_mla_kv_caches(layer)
                 except Exception:
                     return False
+                if (
+                    not isinstance(kv_cache, torch.Tensor)
+                    or not isinstance(idx_k_cache, torch.Tensor)
+                    or not isinstance(idx_tail_cache, torch.Tensor)
+                ):
+                    return False
                 expected_ptrs = plan.mla_live_ptrs.get(layer.layer_idx)
                 if expected_ptrs is not None:
                     cur_ptrs = (
@@ -2186,11 +2231,13 @@ class MegaKernelGraphController:
                 return False, True, None, sticky_err
             if not self._dummy_live_caches_match(plan):
                 return False, True, None, sticky_err
+            cached_mla_sync = getattr(plan, "requires_sync_mla_status", None)
             local_need_sync_status = (
                 (not plan.verified_once)
                 or (not self.fast_full_graph_replay)
                 or (not self.dp_async_status_check)
                 or (not self._has_unified_async_status_slabs(plan))
+                or (cached_mla_sync if cached_mla_sync is not None else self._plan_requires_sync_mla_status(plan))
                 or (self.status_check_interval > 0 and (plan.replay_count + 1) % self.status_check_interval == 0)
             )
             dummy_first = SimpleNamespace(actual_rows=0, rows=plan.padded_rows, is_dummy=True)
@@ -2268,12 +2315,14 @@ class MegaKernelGraphController:
             return False, True, None, sticky_err
         except Exception as exc:
             return False, True, None, sticky_err or exc
+        cached_mla_sync = getattr(plan, "requires_sync_mla_status", None)
         local_need_sync_status = (
             (not _is_self_contained_ssm(plan))
             or (not plan.verified_once)
             or (not self.fast_full_graph_replay)
             or (not self.dp_async_status_check)
             or (not self._has_unified_async_status_slabs(plan))
+            or (cached_mla_sync if cached_mla_sync is not None else self._plan_requires_sync_mla_status(plan))
             or (plan.tokens_per_req != 1)
             or periodic_sync_due
         )
@@ -2387,13 +2436,16 @@ class MegaKernelGraphController:
             )
         raw_actual = getattr(first_decoded, "actual_rows", None)
         actual_rows = int(first_decoded.rows) if raw_actual is None else int(raw_actual)
+        cached_mla_sync = getattr(plan, "requires_sync_mla_status", None)
+        need_sync_mla = cached_mla_sync if cached_mla_sync is not None else self._plan_requires_sync_mla_status(plan)
         if force_status_reset is not None:
-            need_status_check = bool(force_status_reset)
+            need_status_check = bool(force_status_reset) or need_sync_mla
         else:
             need_status_check = (
                 (not plan.verified_once)
                 or (not self._effective_fast_replay)
                 or (self.dp_size > 1 and self.dp_async_status_check)
+                or need_sync_mla
                 or (self.status_check_interval > 0 and (plan.replay_count + 1) % self.status_check_interval == 0)
             )
         if need_status_check and plan.tokens_per_req == 1:
@@ -2546,11 +2598,16 @@ class MegaKernelGraphController:
         """Finalize a replayed FULL graph step via sync/async status checks and state commits."""
         plan.replay_count += 1
         if _is_self_contained_ssm(plan):
+            cached_mla_sync = getattr(plan, "requires_sync_mla_status", None)
+            need_sync_mla = (
+                cached_mla_sync if cached_mla_sync is not None else self._plan_requires_sync_mla_status(plan)
+            )
             if force_sync_status is not None:
-                need_status_check = bool(force_sync_status)
+                need_status_check = bool(force_sync_status) or need_sync_mla
             else:
                 need_status_check = (
                     (not plan.verified_once)
+                    or need_sync_mla
                     or (
                         not self._effective_fast_replay
                         and not (

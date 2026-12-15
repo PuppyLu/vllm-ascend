@@ -6157,8 +6157,8 @@ def test_m7_h1_h5_shared_mla_metadata_staging_and_preflight_dedup():
     assert bind0.slot_mapping_buf.tolist() == [10, 11, 12, 13]
     assert bind0.idx_tail_block_table_buf[:, 1].tolist() == [4, 4, 4, 4]
 
-    # Shrink 4 -> 2: padding rows [2:4] MUST be reset to row_valid=0, slot=-1, seq_len=0!
-    mm2, im2, tm2, pos2 = _make_runtime_meta(2, ring_cap=3, val_base=50)
+    # Shrink 4 -> 2: padding rows [2:4] MUST be reset to row_valid=0, slot=-1, seq_len=0, tail_bt=-1!
+    mm2, im2, tm2, pos2 = _make_runtime_meta(2, ring_cap=4, val_base=50)
     attn_metadata_2 = {m0: mm2, m1: mm2, i0: im2, i1: im2, t0: tm2, t1: tm2}
     decoded_2 = ctrl._preflight_mla_layers(plan, attn_metadata_2, pos2, actual_rows=2)
     ctrl._stage_replay_buffers(plan, decoded_2, force_status_reset=False, skip_stream_sync=True)
@@ -6168,17 +6168,25 @@ def test_m7_h1_h5_shared_mla_metadata_staging_and_preflight_dedup():
     assert bind0.seq_lens_buf.tolist() == [178, 178, 0, 0]
     assert bind0.idx_slot_mapping_buf.tolist() == [150, 151, -1, -1]
     assert bind0.idx_tail_slot_mapping_buf.tolist() == [250, 251, -1, -1]
-    assert bind0.idx_tail_block_table_buf[:2, 1].tolist() == [3, 3]
+    assert bind0.idx_tail_block_table_buf[:2, 1].tolist() == [4, 4]
+    assert bind0.idx_tail_block_table_buf[2:, 1].tolist() == [-1, -1]
 
-    # Grow 2 -> 3 with ring_cap=3: row 2 MUST get row_valid=1 and ring_cap=3!
-    mm3, im3, tm3, pos3 = _make_runtime_meta(3, ring_cap=3, val_base=70)
+    # Grow 2 -> 3 with ring_cap=4: row 2 MUST get row_valid=1 and refilled ring_cap=4!
+    mm3, im3, tm3, pos3 = _make_runtime_meta(3, ring_cap=4, val_base=70)
     attn_metadata_3 = {m0: mm3, m1: mm3, i0: im3, i1: im3, t0: tm3, t1: tm3}
     decoded_3 = ctrl._preflight_mla_layers(plan, attn_metadata_3, pos3, actual_rows=3)
     ctrl._stage_replay_buffers(plan, decoded_3, force_status_reset=False, skip_stream_sync=True)
     assert stage_calls[0] == 3
     assert bind0.row_valid_buf.tolist() == [1, 1, 1, 0]
     assert bind0.slot_mapping_buf.tolist() == [70, 71, 72, -1]
-    assert bind0.idx_tail_block_table_buf[:3, 1].tolist() == [3, 3, 3]
+    assert bind0.idx_tail_block_table_buf[:3, 1].tolist() == [4, 4, 4]
+    assert bind0.idx_tail_block_table_buf[3:, 1].tolist() == [-1]
+
+    # MLA-C07 fail-closed: ring_cap=3 (< index_kpool=4) MUST be rejected before staging!
+    mm_bad_cap, im_bad_cap, tm_bad_cap, pos_bad_cap = _make_runtime_meta(2, ring_cap=3, val_base=80)
+    bad_cap_meta = {m0: mm_bad_cap, m1: mm_bad_cap, i0: im_bad_cap, i1: im_bad_cap, t0: tm_bad_cap, t1: tm_bad_cap}
+    with pytest.raises(_GRAPH.UnsupportedDecode, match="tail_ring_cap=3"):
+        ctrl._preflight_mla_layers(plan, bad_cap_meta, pos_bad_cap, actual_rows=2)
 
     # Dummy reset (actual_rows=0) resets shared buffer & incremental state cleanly!
     ctrl._stage_replay_buffers(plan, [], force_status_reset=False, skip_stream_sync=True)

@@ -359,6 +359,8 @@ def validate_model_path_config(config: dict[str, Any]) -> None:
     """Reject stale mode keys instead of silently changing their semantics."""
     if "routing_mode" in config or "execution_mode" in config:
         raise ValueError("remove obsolete routing_mode and execution_mode; the model has one MC2 path")
+    if "replicate_shared_experts" in config and type(config["replicate_shared_experts"]) is not bool:
+        raise ValueError("replicate_shared_experts must be a boolean")
 
 
 def benchmark_consumer_ready(outputs: Any) -> None:

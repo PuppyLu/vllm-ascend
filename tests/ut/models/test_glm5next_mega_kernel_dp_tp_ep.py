@@ -426,6 +426,7 @@ def _run_bootstrap_simulation(
     rank: int,
     enable_mla: bool = False,
     enable_mtp: bool = False,
+    expert_interleave: bool = False,
     bad_mla_shared_tp: bool = False,
     cudagraph_mode_name: str = "FULL_DECODE_ONLY",
     enforce_eager: bool = False,
@@ -461,8 +462,13 @@ def _run_bootstrap_simulation(
     mtp_block = _make_bootstrap_mla_layer(
         layer_idx=45, ep_rank=rank, ep_world=world, tp_rank=tp_rank, tp_size=tp_size, is_mtp=True
     )
+    if expert_interleave:
+        for layer in (kda_layer, mla_layer, mtp_block):
+            placement = layer.mlp.experts.routed_experts.ascend_expert_map
+            placement.fill_(-1)
+            placement[rank::world] = torch.arange(len(placement[rank::world]))
     mapped_w = _MODS["mega_kernel_weights"].map_static_weights(
-        kda_layer, ep_rank=rank, ep_world=world, allow_nz=False, expert_postprocessed=True
+        kda_layer, ep_rank=rank, ep_world=world, expert_postprocessed=True, expert_interleave=expert_interleave
     )
     exp_digests = ["0" * 64] * world
     exp_digests[rank] = _ABI.expert_bank_digest(mapped_w)
@@ -515,6 +521,8 @@ def _run_bootstrap_simulation(
         "fast_full_graph_replay": fast_full_graph_replay,
         "skip_steady_state_step_agreement": fast_full_graph_replay,
     }
+    if expert_interleave:
+        cfg_dict["expert_interleave"] = True
     if dp_async_status_check is not None:
         cfg_dict["dp_async_status_check"] = dp_async_status_check
     if bench_layer is not None:
@@ -677,6 +685,14 @@ def _run_bootstrap_simulation(
         if ctrl is not None:
             ctrl.close()
         _BOOTSTRAP.uninstall_runner_hooks()
+
+
+def test_bootstrap_expert_interleave_kda_mla_and_mtp(tmp_path: Path):
+    ids, runner, _, _ = _run_bootstrap_simulation(
+        tmp_path, world=16, tp_size=8, rank=11, enable_mla=True, enable_mtp=True, expert_interleave=True
+    )
+    assert ids == [0, 3]
+    assert len(runner._megakernel_sessions) == 3
 
 
 def test_bootstrap_dp2_tp8_ep16_with_mla_and_mtp_takeover(tmp_path: Path):
@@ -1843,6 +1859,63 @@ def test_dp03_dp01_unified_preflight_rejects_unsafe_slots_and_bad_metadata():
     layer2.self_attn.kv_cache = (torch.zeros_like(conv_b), torch.zeros_like(rec_b))
     ok, _, cache, err = ctrl.prepare_dp_unified_preflight(desc, frame)
     assert ok is False and cache is None and err is None
+
+
+def test_compact_status_full_checks_and_async_missing_write():
+    pool = _SESSION.SharedStepBufferPool("cpu")
+    bucket = pool.get_or_create_bucket(2, 0)
+    _, _, slab = bucket.alloc_status_buffers(total_layers_hint=2)
+    bucket.alloc_status_buffers(total_layers_hint=2)
+    desc = object()
+    plan = _GRAPH.FullGraphPlan(
+        desc=desc,
+        padded_rows=2,
+        tokens_per_req=1,
+        padded_tokens=2,
+        stream_ptr=0,
+        bucket_key=(2, 0),
+        bucket=bucket,
+        layer_bindings={},
+        conv_slots_i64=torch.zeros(2, dtype=torch.int64),
+        rec_init_slots_i64=torch.zeros(2, dtype=torch.int64),
+        conv_offsets_i64=None,
+        spec_rec_slots_i64=None,
+        status_slab_view=slab,
+        direct_live_ssm=True,
+    )
+    ctrl = _GRAPH.MegaKernelGraphController(
+        runner=None,
+        gate=None,
+        coordinator=None,
+        pool=pool,
+        layer_entries=[(types.SimpleNamespace(layer_idx=i), None) for i in range(2)],
+        abi=None,
+        world=4,
+        dp_size=2,
+        control_device="cpu",
+        control_group="ctrl",
+        manager_cls=object,
+        fast_full_graph_replay=True,
+        dp_async_status_check=True,
+        dp_compact_status=True,
+        status_check_interval=3,
+    )
+    ctrl._plans[desc] = plan
+    assert not ctrl._effective_fast_replay
+    with patch.object(_GRAPH.dist, "all_reduce"), patch.object(ctrl, "_dummy_live_caches_match", return_value=True):
+        for step in (1, 2, 3, 4):
+            ok, sync, _, err = ctrl.prepare_dp_unified_preflight(desc, types.SimpleNamespace(local_dummy=True))
+            assert ok and err is None and sync == (step in (1, 3))
+            ctrl._stage_replay_buffers(plan, [], force_status_reset=True, async_status=not sync)
+            assert torch.all(slab[::128] == -(2**31))
+            assert slab.count_nonzero() == (slab.numel() if sync else slab.numel() // 128)
+            # Simulate a missing write in the last block of layer 2 on step 4.
+            if step == 4:
+                slab[:-128].zero_()
+            else:
+                slab.zero_()
+            ctrl._commit_replay(plan, [], force_sync_status=sync)
+        assert isinstance(ctrl.drain_async_status_checks(), _COLLECTIVES.MegaKernelCollectiveError)
 
 
 def test_dp05_dp06_dp07_async_status_ring_sticky_stream_and_teardown():
@@ -5252,6 +5325,19 @@ def test_cr14_cr15_cr16_hardening():
             non_spec_state_indices_tensor=s,
         )
 
+    shared_meta = _mk_meta(torch.tensor([0, 1]))
+    runner.model_state.attn_metadata = {"l0": shared_meta, "l2": shared_meta}
+    with (
+        patch.object(ctrl, "_slot_tensor_identity", wraps=ctrl._slot_tensor_identity) as identity,
+        patch.object(ctrl, "_kda_live_cache_matches", wraps=ctrl._kda_live_cache_matches) as live,
+    ):
+        assert ctrl.prepare_dp_unified_preflight(desc, frame)[0]
+        cached_layers = plan.fast_kda_layers
+        assert identity.call_count == 2 and live.call_count == 2
+        shared_meta.num_prefills = 1
+        assert not ctrl.prepare_dp_unified_preflight(desc, frame)[0]
+        assert plan.fast_kda_layers is cached_layers
+
     # CR-15a: Divergent non-rep slot tensor [1, 0] vs [0, 1] -> REJECTED even when active_preflight_verified_once=True!
     runner.model_state.attn_metadata = {
         "l0": _mk_meta(torch.tensor([0, 1], dtype=torch.int64)),
@@ -5282,6 +5368,14 @@ def test_cr14_cr15_cr16_hardening():
     ctrl._stage_replay_buffers(plan, [(l0, decoded_oob)], force_status_reset=False, skip_stream_sync=True)
     assert state_idx_buf[0].tolist() == [0, 0]
     assert state_idx_buf[1].tolist() == [-1, -1]
+
+    decoded_oob.recurrent_slots_i64 = torch.tensor([-2, 3], dtype=torch.int32)
+    ctrl._stage_replay_buffers(plan, [(l0, decoded_oob)], force_status_reset=False)
+    assert state_idx_buf[:2].tolist() == [[0, -1], [-1, 3]]
+    decoded_oob.rec_cap = 3
+    ctrl._stage_replay_buffers(plan, [(l0, decoded_oob)], force_status_reset=False)
+    assert state_idx_buf[:2].tolist() == [[0, -1], [-1, -1]]
+    assert oob_s.tolist() == [0, 4294967297]
 
     # CR-14b: in_graph_ssm_commit (direct_live_ssm=False) NEVER uses fast DP preflight -> rejects OOB [0, 4]!
     plan.direct_live_ssm = False
@@ -5553,6 +5647,42 @@ def test_p0_2b_dummy_dp_full_graph_replay_with_uses_inputs_embeds():
     finally:
         ctrl.close()
         gate.uninstall()
+
+
+@pytest.mark.parametrize("rows", [4, 1024])
+def test_async_bor_wait_matches_sync_including_overflow(rows):
+    args = dict(
+        is_dummy=False,
+        accepted=True,
+        execution_mode="full_graph",
+        rows=rows,
+        tokens_per_req=1,
+        padded_tokens=rows,
+        max_rows_per_source=1024,
+        max_total_rows=2048,
+        world=2,
+        dp_size=2,
+        tp_size=1,
+        dp_rank=0,
+        device="cpu",
+        ep_group="ep",
+        compact_bor=True,
+    )
+    events = []
+
+    def reduce(tensor, op, group, async_op=False):
+        events.append(op)
+        if async_op:
+            assert tensor.dtype == torch.int64 and group == "ep"
+            return types.SimpleNamespace(wait=lambda: events.append("wait"))
+
+    with patch.object(_COLLECTIVES.dist, "all_reduce", side_effect=reduce):
+        handle = _COLLECTIVES.agree_dp_step_unified(**args, async_op=True)
+        assert events == [torch.distributed.ReduceOp.BOR]
+        result = handle.wait()
+        assert events[1] == "wait"
+        assert events[2:] == ([torch.distributed.ReduceOp.MAX] if rows == 1024 else [])
+        assert result == _COLLECTIVES.agree_dp_step_unified(**args)
 
 
 def test_m7_h2_compact_bor_gloo_and_overflow_fallback():

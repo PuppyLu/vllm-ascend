@@ -45,6 +45,9 @@ from vllm_ascend.models.glm5next.mega_kernel_torch_session import (
 
 logger = logging.getLogger(__name__)
 
+_KDA_STATUS_BLOCK_WORDS = 128
+_COMPACT_FULL_CHECK_INTERVAL = 64
+
 
 def _is_self_contained_ssm(plan: Any) -> bool:
     """Return True when SSM state gather/commit is captured inside the FULL ACLGraph."""
@@ -142,6 +145,7 @@ class FullGraphPlan:
     layer_mla_meta_groups: dict[int, Any] = field(default_factory=dict)
     mla_meta_groups: dict[Any, MlaMetadataGroupBuffers] = field(default_factory=dict)
     requires_sync_mla_status: bool | None = None
+    fast_kda_layers: list[tuple[Any, Any, bool]] | None = field(default=None, init=False)
 
     @property
     def is_self_contained_ssm(self) -> bool:
@@ -226,6 +230,8 @@ class MegaKernelGraphController:
         status_check_interval: int = 0,
         dp_async_status_check: bool = False,
         mla_require_sync_status: bool = False,
+        dp_compact_status: bool = False,
+        bypass_single_row_megakernel: bool = False,
     ) -> None:
         self.runner = runner
         self.gate = gate
@@ -234,7 +240,6 @@ class MegaKernelGraphController:
         self.layer_entries = list(layer_entries)
         self._layer_backends: dict[int, Any] = {layer.layer_idx: backend for layer, backend in self.layer_entries}
         self._has_kda_layers: bool = any(getattr(lyr, "layer_kind", None) != "mla" for lyr, _ in self.layer_entries)
-        self._neg_one_scalars: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
         self.abi = abi
         self.world = int(world)
         self.dp_size = max(1, int(dp_size))
@@ -246,8 +251,18 @@ class MegaKernelGraphController:
         self.status_check_interval = int(status_check_interval)
         self.dp_async_status_check = bool(dp_async_status_check)
         self.mla_require_sync_status = bool(mla_require_sync_status)
+        self.dp_compact_status = bool(dp_compact_status)
+        self.bypass_single_row_megakernel = bool(bypass_single_row_megakernel)
         if self.status_check_interval < 0:
             raise ValueError("status_check_interval must be >= 0")
+
+        if self.dp_compact_status and self.dp_size > 1 and self.dp_async_status_check:
+            self.status_check_interval = self.status_check_interval or _COMPACT_FULL_CHECK_INTERVAL
+            logger.warning(
+                "dp_compact_status samples one word per KDA status block between full checks (interval=%d). "
+                "Transient errors in unsampled words may be missed until the kernel provides an error summary.",
+                self.status_check_interval,
+            )
 
         self._plans: dict[Any, FullGraphPlan] = {}
         self._captured_mk_descs: set[Any] = set()
@@ -273,15 +288,6 @@ class MegaKernelGraphController:
         self._last_status_stream: Any = None
         self._sticky_async_status_error: Exception | None = None
         self._native_release_failed: bool = False
-
-    def _neg_one_scalar(self, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
-        key = (device, dtype)
-        scalar = self._neg_one_scalars.get(key)
-        if scalar is None:
-            with torch.inference_mode(False):
-                scalar = torch.tensor(-1, dtype=dtype, device=device)
-            self._neg_one_scalars[key] = scalar
-        return scalar
 
     @property
     def _effective_fast_replay(self) -> bool:
@@ -412,6 +418,10 @@ class MegaKernelGraphController:
             or padded_rows * tokens_per_req != num_tokens
         ):
             return False, 0, 0, "descriptor is not a uniform (num_reqs, uniform_token_count) graph"
+        # A descriptor owns a single graph. Vote for native capture on all ranks here,
+        # never switch graphs at replay based on rank-local active rows (including dummies).
+        if self.bypass_single_row_megakernel and padded_rows == tokens_per_req == 1:
+            return False, 0, 0, "single-row decode uses native FULL graph"
         if padded_rows > self.abi.max_rows_per_source or padded_rows * self.world > self.abi.max_total_rows:
             return False, 0, 0, "descriptor rows exceed reviewed ABI capacity"
         if _has_kv_transfer_group():
@@ -1861,6 +1871,8 @@ class MegaKernelGraphController:
         has_mla = bool(getattr(plan, "mla_layers", ()))
         kda_slab = getattr(plan, "status_slab_view", None)
         mla_slab = getattr(plan, "mla_status_slab_view", None)
+        if self.dp_compact_status and kda_slab is not None:
+            kda_slab = kda_slab[::_KDA_STATUS_BLOCK_WORDS]
         if (has_kda and kda_slab is None) or (has_mla and mla_slab is None):
             self._record_sticky_async_error(
                 MegaKernelCollectiveError(
@@ -2105,67 +2117,80 @@ class MegaKernelGraphController:
         if not isinstance(attn_metadata, dict):
             raise UnsupportedDecode("missing runtime attention metadata for FULL graph replay")
         dev = self.pool.device
-        rep_indices = {lyr.layer_idx for lyr, _ in plan.group_rep_layers} if plan.group_rep_layers else None
+        if plan.fast_kda_layers is None:
+            rep_indices = {layer.layer_idx for layer, _ in plan.group_rep_layers}
+            plan.fast_kda_layers = [
+                (
+                    layer,
+                    plan.layer_slot_groups.get(layer.layer_idx, ("layer", layer.layer_idx)),
+                    not rep_indices or layer.layer_idx in rep_indices,
+                )
+                for layer, _ in self.layer_entries
+                if getattr(layer, "layer_kind", None) != "mla"
+            ]
         group_ref_ids: dict[Any, tuple[tuple[Any, ...], tuple[Any, ...]]] = {}
+        validated: dict[int, tuple[torch.Tensor, torch.Tensor, Any]] = {}
         per_layer_decoded: list[tuple[Any, Any]] = []
-        for layer, _ in self.layer_entries:
-            if getattr(layer, "layer_kind", None) == "mla":
-                continue
-            attn = layer.self_attn
-            meta = attn_metadata.get(attn.prefix)
-            if (
-                meta is None
-                or getattr(meta, "pcp_context", None) is not None
-                or getattr(meta, "num_prefills", -1) != 0
-                or getattr(meta, "num_spec_decodes", -1) != 0
-                or getattr(meta, "num_decodes", -1) != actual_rows
-                or getattr(meta, "num_actual_tokens", -1) != actual_rows
-                or getattr(meta, "num_decode_tokens", -1) != actual_rows
-            ):
-                raise UnsupportedDecode("runtime KDA metadata incompatible with fast DP FULL replay")
+        for layer, group_key, is_rep in plan.fast_kda_layers:
             if not self._kda_live_cache_matches(plan, layer):
                 raise UnsupportedDecode(
                     "live SSM cache pointer changed, layout changed, or missing during fast DP FULL replay"
                 )
-            qsl = getattr(meta, "non_spec_query_start_loc", None)
-            if (
-                not isinstance(qsl, torch.Tensor)
-                or qsl.ndim != 1
-                or qsl.numel() < actual_rows + 1
-                or qsl.device != dev
-                or qsl.dtype not in (torch.int32, torch.int64)
-            ):
-                raise UnsupportedDecode("invalid query_start_loc during fast DP FULL replay")
-            decode = getattr(meta, "non_spec_decode_metadata", None)
-            conv_meta = getattr(decode, "causal_conv1d", None)
-            conv_slots = getattr(conv_meta, "cache_indices", None)
-            rec_slots = getattr(meta, "non_spec_state_indices_tensor", None)
-            if isinstance(conv_slots, torch.Tensor) and conv_slots.ndim == 2 and int(conv_slots.shape[1]) == 1:
-                conv_slots = conv_slots.squeeze(1)
-            if isinstance(rec_slots, torch.Tensor) and rec_slots.ndim == 2 and int(rec_slots.shape[1]) == 1:
-                rec_slots = rec_slots.squeeze(1)
-            if (
-                not isinstance(conv_slots, torch.Tensor)
-                or not isinstance(rec_slots, torch.Tensor)
-                or conv_slots.ndim != 1
-                or rec_slots.ndim != 1
-                or conv_slots.numel() < actual_rows
-                or rec_slots.numel() < actual_rows
-                or conv_slots.device != dev
-                or rec_slots.device != dev
-                or conv_slots.dtype not in (torch.int32, torch.int64)
-                or rec_slots.dtype not in (torch.int32, torch.int64)
-            ):
-                raise UnsupportedDecode("invalid state slots during fast DP FULL replay")
-            group_key = plan.layer_slot_groups.get(layer.layer_idx, ("layer", layer.layer_idx))
-            cur_ids = (self._slot_tensor_identity(conv_slots), self._slot_tensor_identity(rec_slots))
+            attn = layer.self_attn
+            meta = attn_metadata.get(attn.prefix)
+            cached = validated.get(id(meta))
+            if cached is None:
+                if (
+                    meta is None
+                    or getattr(meta, "pcp_context", None) is not None
+                    or getattr(meta, "num_prefills", -1) != 0
+                    or getattr(meta, "num_spec_decodes", -1) != 0
+                    or getattr(meta, "num_decodes", -1) != actual_rows
+                    or getattr(meta, "num_actual_tokens", -1) != actual_rows
+                    or getattr(meta, "num_decode_tokens", -1) != actual_rows
+                ):
+                    raise UnsupportedDecode("runtime KDA metadata incompatible with fast DP FULL replay")
+                qsl = getattr(meta, "non_spec_query_start_loc", None)
+                if (
+                    not isinstance(qsl, torch.Tensor)
+                    or qsl.ndim != 1
+                    or qsl.numel() < actual_rows + 1
+                    or qsl.device != dev
+                    or qsl.dtype not in (torch.int32, torch.int64)
+                ):
+                    raise UnsupportedDecode("invalid query_start_loc during fast DP FULL replay")
+                decode = getattr(meta, "non_spec_decode_metadata", None)
+                conv_meta = getattr(decode, "causal_conv1d", None)
+                conv_slots = getattr(conv_meta, "cache_indices", None)
+                rec_slots = getattr(meta, "non_spec_state_indices_tensor", None)
+                if isinstance(conv_slots, torch.Tensor) and conv_slots.ndim == 2 and int(conv_slots.shape[1]) == 1:
+                    conv_slots = conv_slots.squeeze(1)
+                if isinstance(rec_slots, torch.Tensor) and rec_slots.ndim == 2 and int(rec_slots.shape[1]) == 1:
+                    rec_slots = rec_slots.squeeze(1)
+                if (
+                    not isinstance(conv_slots, torch.Tensor)
+                    or not isinstance(rec_slots, torch.Tensor)
+                    or conv_slots.ndim != 1
+                    or rec_slots.ndim != 1
+                    or conv_slots.numel() < actual_rows
+                    or rec_slots.numel() < actual_rows
+                    or conv_slots.device != dev
+                    or rec_slots.device != dev
+                    or conv_slots.dtype not in (torch.int32, torch.int64)
+                    or rec_slots.dtype not in (torch.int32, torch.int64)
+                ):
+                    raise UnsupportedDecode("invalid state slots during fast DP FULL replay")
+                cur_ids = (self._slot_tensor_identity(conv_slots), self._slot_tensor_identity(rec_slots))
+                validated[id(meta)] = (conv_slots, rec_slots, cur_ids)
+            else:
+                conv_slots, rec_slots, cur_ids = cached
             ref_ids = group_ref_ids.get(group_key)
             if ref_ids is None:
                 group_ref_ids[group_key] = cur_ids
             elif cur_ids != ref_ids:
                 # Non-representative layer does not alias the representative slot tensor; fall back to full check.
                 raise self._FastPreflightInconclusive()
-            if rep_indices is None or layer.layer_idx in rep_indices:
+            if is_rep:
                 kv = attn.kv_cache
                 per_layer_decoded.append(
                     (
@@ -2419,6 +2444,7 @@ class MegaKernelGraphController:
         *,
         force_status_reset: bool | None = None,
         skip_stream_sync: bool = False,
+        async_status: bool = False,
     ) -> None:
         if isinstance(per_layer_decoded, list):
             if not per_layer_decoded:
@@ -2456,9 +2482,15 @@ class MegaKernelGraphController:
             else:
                 for mla_layer, _ in plan.mla_layers:
                     plan.layer_bindings[mla_layer.layer_idx].outputs[6].fill_(-(2**31))
-            if actual_rows == 0 and _is_self_contained_ssm(plan):
+            if _is_self_contained_ssm(plan):
                 if plan.status_slab_view is not None:
-                    plan.status_slab_view.fill_(-(2**31))
+                    # KDA writes six 128-word blocks per row/layer, with no generation or
+                    # aggregate error word. Sentinel probes only verify sampled writes.
+                    # First, periodic and peer-forced synchronous checks cover every word.
+                    slab = plan.status_slab_view
+                    if self.dp_compact_status and async_status:
+                        slab = slab[::_KDA_STATUS_BLOCK_WORDS]
+                    slab.fill_(-(2**31))
                 else:
                     for kda_layer, _ in self.layer_entries:
                         if getattr(kda_layer, "layer_kind", None) == "mla":
@@ -2498,16 +2530,6 @@ class MegaKernelGraphController:
             )
         kda_decoded_entries = [(lyr, d) for lyr, d in decoded_entries if not getattr(d, "is_mla", False)]
         if _is_self_contained_ssm(plan):
-            if need_status_check and plan.tokens_per_req == 1:
-                if plan.status_slab_view is not None:
-                    plan.status_slab_view.fill_(-(2**31))
-                else:
-                    for kda_layer, _ in self.layer_entries:
-                        if getattr(kda_layer, "layer_kind", None) == "mla":
-                            continue
-                        binding = plan.layer_bindings[kda_layer.layer_idx]
-                        for status_tensor in binding.status_buffers.values():
-                            status_tensor.fill_(-(2**31))
             if getattr(plan, "in_graph_ssm_commit", False):
                 plan.bucket.set_active_rows(actual_rows)
             staged_groups: set[Any] = set()
@@ -2529,31 +2551,17 @@ class MegaKernelGraphController:
                         and conv_src.dtype == rec_src.dtype
                         and tuple(conv_src.stride()) == tuple(rec_src.stride())
                     )
+                    dst = slot_bufs.state_indices_i32[:actual_rows]
+                    src = conv_src.unsqueeze(1) if same_src else torch.stack((conv_src, rec_src), dim=1)
+                    # Test the original width so out-of-range int64 slots cannot wrap to valid int32 IDs.
                     if conv_cap is not None and rec_cap is not None:
-                        if same_src and conv_cap == rec_cap:
-                            in_range = (conv_src >= 0) & (conv_src < conv_cap)
-                            safe_src = torch.where(
-                                in_range, conv_src, self._neg_one_scalar(conv_src.device, conv_src.dtype)
-                            )
-                            slot_bufs.state_indices_i32[:actual_rows].copy_(safe_src.unsqueeze(1))
+                        if conv_cap == rec_cap:
+                            invalid = (src < 0) | (src >= conv_cap)
                         else:
-                            safe_c = torch.where(
-                                (conv_src >= 0) & (conv_src < conv_cap),
-                                conv_src,
-                                self._neg_one_scalar(conv_src.device, conv_src.dtype),
-                            )
-                            safe_r = torch.where(
-                                (rec_src >= 0) & (rec_src < rec_cap),
-                                rec_src,
-                                self._neg_one_scalar(rec_src.device, rec_src.dtype),
-                            )
-                            slot_bufs.state_indices_i32[:actual_rows, 0].copy_(safe_c)
-                            slot_bufs.state_indices_i32[:actual_rows, 1].copy_(safe_r)
-                    elif same_src:
-                        slot_bufs.state_indices_i32[:actual_rows].copy_(conv_src.unsqueeze(1))
+                            invalid = (src < 0) | torch.stack((conv_src >= conv_cap, rec_src >= rec_cap), dim=1)
+                        dst.copy_(src).masked_fill_(invalid, -1)
                     else:
-                        slot_bufs.state_indices_i32[:actual_rows, 0].copy_(conv_src)
-                        slot_bufs.state_indices_i32[:actual_rows, 1].copy_(rec_src)
+                        dst.copy_(src)
                     if actual_rows < prev_active:
                         slot_bufs.state_indices_i32[actual_rows:prev_active].fill_(-1)
                 else:
@@ -3132,6 +3140,7 @@ class MegaKernelGraphController:
                         plan,
                         per_layer_decoded if per_layer_decoded else first_decoded,
                         force_status_reset=(sync_req or controller.dp_async_status_check),
+                        async_status=not sync_req,
                         skip_stream_sync=True,
                     )
                     ret = orig_run(mgr_self, desc, *args, **kwargs)

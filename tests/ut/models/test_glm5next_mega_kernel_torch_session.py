@@ -227,6 +227,69 @@ class SessionAndPoolTests(unittest.TestCase):
             buffer_pool=pool,
         )
 
+    def test_stream_bank_reuse_preserves_pinned_addresses_and_private_status(self):
+        pool = self.module.SharedStepBufferPool("cpu", reuse_output_banks_across_buckets=True)
+        first = pool.get_or_create_bucket(1, 10)
+        pinned = first.get_bank(1, 0).non_status[42].data_ptr()
+        pool.pin_geometry((1, 10))
+        large = pool.get_or_create_bucket(8, 10)
+        bank = large.get_bank(1, 0)
+        small = pool.get_or_create_bucket(3, 10)
+        view = small.get_bank(1, 0)
+        for idx, tensor in view.non_status.items():
+            base = bank.non_status[idx]
+            self.assertEqual(tensor.data_ptr(), base.data_ptr())
+            self.assertEqual(tensor.data_ptr() % 512, 0)
+            self.assertEqual(tensor.shape, (3, *base.shape[1:]))
+            self.assertEqual(tensor.stride(), base.stride())
+        self.assertEqual(view.compact_post.data_ptr(), bank.compact_post.data_ptr())
+        self.assertEqual(view.compact_comb.data_ptr(), bank.compact_comb.data_ptr())
+        self.assertFalse(view.non_status[17][:, 4:].any())
+        self.assertFalse(view.non_status[18][:, 16:].any())
+        other = pool.get_or_create_bucket(3, 11)
+        for distinct in (small.get_bank(1, 1), small.get_bank(2, 0), other.get_bank(1, 0)):
+            self.assertNotEqual(distinct.non_status[42].data_ptr(), bank.non_status[42].data_ptr())
+        self.assertEqual(first.get_bank(1, 0).non_status[42].data_ptr(), pinned)
+        self.assertNotEqual(pinned, bank.non_status[42].data_ptr())
+        self.assertIsNot(small.alloc_status_buffers()[2], large.alloc_status_buffers()[2])
+        self.assertIsNot(small.alloc_mla_status_slot()[1], large.alloc_mla_status_slot()[1])
+
+        default = self.module.SharedStepBufferPool("cpu")
+        a = default.get_or_create_bucket(3, 10).get_bank(1, 0)
+        b = default.get_or_create_bucket(1, 10).get_bank(1, 0)
+        self.assertNotEqual(a.non_status[42].data_ptr(), b.non_status[42].data_ptr())
+
+    def test_exact_kda_input_views_skip_copies_and_strided_inputs_stage(self):
+        pool = self.module.SharedStepBufferPool("cpu")
+        stream = SimpleNamespace(npu_stream=42)
+        sess = self._make_session(pool, 1, 1, lambda i, o, *a: _FakePreparedHandle(i, o, None, lambda *a: None))
+        with patch.object(torch, "npu", SimpleNamespace(current_stream=lambda dev: stream), create=True):
+            binding = sess.ensure_geometry(2, stream)
+            shared = binding.bucket.shared_inputs
+            inputs = dict(
+                binding=binding,
+                hidden_states=shared["post_h_out"].view(2, 4096),
+                residual=shared["x"].view(2, 4, 4096),
+                post=shared["post_h_post"][:, :4].unsqueeze(-1),
+                comb=shared["post_h_res"][:, :16].unflatten(1, (4, 4)),
+                conv_state=torch.zeros(2, 3, 384, dtype=torch.bfloat16),
+                recurrent_state=torch.zeros(2, 1, 128, 128),
+                conv_slots_i64=torch.arange(2),
+                rec_slots_i64=torch.arange(2),
+                is_first_layer=False,
+                tokens_per_req=1,
+                skip_output_compact=True,
+            )
+            versions = [v._version for v in shared.values()]
+            sess.forward_layer_graph(**inputs)
+            self.assertEqual(versions, [v._version for v in shared.values()])
+            post = torch.arange(17, dtype=torch.float32)[1::2].view(2, 4, 1)
+            comb = torch.arange(32, dtype=torch.float32).view(2, 4, 4).transpose(1, 2)
+            inputs.update(post=post, comb=comb)
+            sess.forward_layer_graph(**inputs)
+            self.assertTrue(torch.equal(shared["post_h_post"][:, :4], post.squeeze(-1)))
+            self.assertTrue(torch.equal(shared["post_h_res"][:, :16], comb.reshape(2, 16)))
+
     def test_shared_pool_ping_pong_workspace_reuse_and_atomic_strided_commit(self):
         pool = self.module.SharedStepBufferPool("cpu", max_cached_geometries=2)
         syncs = []

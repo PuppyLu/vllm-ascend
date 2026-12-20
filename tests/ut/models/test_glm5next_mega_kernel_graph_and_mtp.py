@@ -1069,6 +1069,56 @@ def test_full_graph_end_to_end_capture_replay_mtp_fallback_and_draft_isolation()
                 sess.close()
 
 
+@pytest.mark.parametrize(("dp_size", "bypass"), [(1, False), (1, True), (2, True)])
+def test_single_row_native_full_capture_and_replay(dp_size: int, bypass: bool) -> None:
+    h = _build_controller_harness(mods=MODS, world=2 * dp_size)
+    h.controller.dp_size = dp_size
+    one = _FakeGraphDesc(_FakeCUDAGraphMode.FULL, num_reqs=1, uniform_token_count=1, num_tokens=1)
+    two = _FakeGraphDesc(_FakeCUDAGraphMode.FULL, num_reqs=2, uniform_token_count=1, num_tokens=2)
+    spec = _FakeGraphDesc(_FakeCUDAGraphMode.FULL, num_reqs=1, uniform_token_count=2, num_tokens=2)
+    mgr = _FakeModelAclGraphManager(h.runner, h.npu_env, {_FakeCUDAGraphMode.FULL: [two, one]})
+    h.runner.cudagraph_manager = mgr
+    with (
+        patch.dict(sys.modules, _runtime_stubs(mods=MODS)),
+        patch.object(torch, "npu", h.npu_env, create=True),
+        patch.object(dist, "all_reduce", return_value=None) as reduce,
+    ):
+        try:
+            assert not h.controller.bypass_single_row_megakernel
+            if bypass:
+                h.controller.bypass_single_row_megakernel = True
+            assert h.controller.is_desc_eligible(spec)[0]
+            h.gate.pure = False
+            mgr.capture(h.model, h.runner.model_state)
+            if not bypass:
+                assert set(h.controller._plans) == {one, two}
+                _set_non_spec_metadata(h, active_rows=1, padded_rows=1, conv_slots=[0], rec_slots=[0])
+                mgr.run_fullgraph(one)
+                assert h.controller._plans[one].replay_count == 1
+                return
+            assert one in mgr.graphs and one not in h.controller._captured_mk_descs
+            assert set(h.controller._plans) == {two}
+            if dp_size > 1:
+                frame = NS(local_dummy=False, dp_local_pure=True, execution_mode="full_graph")
+                vote = h.controller.prepare_dp_unified_preflight(one, frame)
+                assert vote == (False, True, None, None)
+                h.gate.pure = vote[0]
+                assert not frame.dp_has_full_plan
+            before = h.layer0.eager_calls
+            reduce.reset_mock()
+            mgr.run_fullgraph(one)
+            assert h.layer0.eager_calls == before + 1 and mgr.fallback_calls == 0
+            reduce.assert_not_called()
+
+            _set_non_spec_metadata(h, active_rows=1, padded_rows=2, conv_slots=[0], rec_slots=[0])
+            mgr.run_fullgraph(two)
+            assert h.controller._plans[two].replay_count == 1
+        finally:
+            h.controller.close()
+            for sess in h.sessions:
+                sess.close()
+
+
 def test_same_stream_capture_reuses_prepared_runner_and_shared_pools() -> None:
     h = _build_controller_harness(mods=MODS, world=1, control_group=None, allow_prepared_capture=True)
     desc_4 = _FakeGraphDesc(_FakeCUDAGraphMode.FULL, num_reqs=4, uniform_token_count=1, num_tokens=4)

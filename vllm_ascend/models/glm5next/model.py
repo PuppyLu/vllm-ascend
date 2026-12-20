@@ -81,10 +81,12 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.utils import pad_sequence_parallel_tokens
 
 from .attention import Glm5NextMLAAttention
 from .kda import Glm5NextLinearAttention, get_kda_parallel_size
+from .mega_kernel_weights import configure_expert_interleave
 from .multimodal import (
     Glm5NextMultiModalProcessor,
     Glm5NextProcessingInfo,
@@ -234,6 +236,10 @@ class Glm5NextMoE(nn.Module):
                 swiglu_limit=swiglu_limit,
             )
 
+        expert_interleave = get_ascend_config().decode_expert_interleave
+        if expert_interleave and parallel_config.enable_ep_weight_filter:
+            # The checkpoint iterator filters logical IDs before the parameter loader runs.
+            parallel_config.expert_placement_strategy = "round_robin"
         self.experts = FusedMoEFactory(
             shared_experts=self.shared_experts,
             gate=self.gate,
@@ -258,6 +264,8 @@ class Glm5NextMoE(nn.Module):
             router_logits_dtype=self.gate.out_dtype,
             swiglu_limit=swiglu_limit,
         )
+        if expert_interleave and self.ep_size > 1:
+            configure_expert_interleave(self)
 
     def forward(
         self,

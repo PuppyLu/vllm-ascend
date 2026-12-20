@@ -250,9 +250,15 @@ def _local_layer(
     stage_limit,
     allow_nz,
     expert_postprocessed,
+    expert_interleave=False,
 ):
     weights = map_static_weights(
-        layer, ep_rank=rank, ep_world=world, allow_nz=allow_nz, expert_postprocessed=expert_postprocessed
+        layer,
+        ep_rank=rank,
+        ep_world=world,
+        allow_nz=allow_nz,
+        expert_postprocessed=expert_postprocessed,
+        expert_interleave=expert_interleave,
     )
     heads = _int(layer.self_attn.local_num_heads, "local_num_heads")
     total = _int(layer.self_attn.num_heads, "num_heads")
@@ -296,6 +302,7 @@ def build_loaded_manifest(
     max_total_rows: int,
     allow_nz: bool = False,
     expert_postprocessed: bool = False,
+    expert_interleave: bool = False,
 ) -> dict[str, Any]:
     """Observe actual shards and return the same self-consistency manifest on all ranks.
 
@@ -348,6 +355,7 @@ def build_loaded_manifest(
             "total_rows": max_total_rows,
             "allow_nz": allow_nz,
             "expert_postprocessed": True,
+            "expert_interleave": expert_interleave,
             "dp_size": dp_size,
             "tp_size": tp_size,
             "tp_partition": tp_partition,
@@ -375,6 +383,7 @@ def build_loaded_manifest(
                 stage_limit=stage_limit,
                 allow_nz=allow_nz,
                 expert_postprocessed=expert_postprocessed,
+                expert_interleave=expert_interleave,
             )
         except Exception as exc:
             local_error = f"{type(exc).__name__}: {exc}"

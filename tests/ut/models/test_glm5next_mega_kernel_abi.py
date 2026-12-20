@@ -89,6 +89,13 @@ class MegaKernelAbiTest(unittest.TestCase):
         self.assertEqual(abi.MC2_INPUT_NAMES, tuple(expected_inputs))
         self.assertEqual(abi.ATTR_NAMES, tuple(expected_attrs))
 
+    def test_mla_mhc_outputs_and_mtp_placeholders(self):
+        self.assertEqual(
+            abi.mla_output_specs(3, enable_mhc=True)[2:4],
+            (((3, 4, 1), torch.float32), ((3, 4, 4), torch.float32)),
+        )
+        self.assertEqual(abi.mla_output_specs(3, enable_mhc=False)[2:4], (((1,), torch.float32),) * 2)
+
     def test_allocations_have_alignment_and_tail(self):
         for dtype in (torch.bfloat16, torch.float32, torch.int32, torch.int8):
             with self.subTest(dtype=dtype):
@@ -118,6 +125,11 @@ class MegaKernelAbiTest(unittest.TestCase):
         self.assertEqual(tensor.item(), 3.0)
         end = tensor.data_ptr() - tensor.untyped_storage().data_ptr() + tensor.element_size()
         self.assertGreaterEqual(tensor.untyped_storage().nbytes() - end, 512)
+
+    def test_expert_partition_remainder_goes_to_first_ranks_only_when_interleaved(self):
+        self.assertEqual(abi.expert_partition(0, 5), (0, 57))
+        self.assertEqual(abi.expert_partition(0, 5, expert_interleave=True), (0, 58))
+        self.assertEqual(abi.expert_partition(4, 5, expert_interleave=True), (231, 288))
 
     def test_expert_partition_dtype_and_native_layout(self):
         # Meta tensors cover true model shapes without allocating expert banks.

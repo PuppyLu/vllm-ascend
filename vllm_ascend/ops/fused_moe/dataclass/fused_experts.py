@@ -145,6 +145,11 @@ def build_fused_experts_input(
     w2_offset: torch.Tensor | None = None,
     lora_context=None,
 ) -> MoEFusedExpertsInput:
+    # Prefill and fallback dispatch use contiguous physical IDs. Keep TopK logical.
+    dispatch_ids = getattr(layer, "expert_dispatch_ids", None)
+    if isinstance(dispatch_ids, torch.Tensor):
+        topk_ids = dispatch_ids[topk_ids]
+        expert_map = layer.dispatch_expert_map
     return MoEFusedExpertsInput(
         hidden_states=hidden_states,
         topk_weights=topk_weights,

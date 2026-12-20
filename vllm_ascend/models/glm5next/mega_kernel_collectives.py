@@ -10,7 +10,7 @@ import hashlib
 import struct
 from collections import namedtuple
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 import torch
@@ -957,6 +957,21 @@ def _pack_dp_unified_compact_bor(
         return words, exc
 
 
+class DpUnifiedStepHandle(NamedTuple):
+    """In-flight Gloo vote. Keep scratch and fingerprint words unchanged until wait returns."""
+
+    work: Any
+    values: torch.Tensor
+    pack_error: Exception | None
+    params: dict[str, Any]
+    ep_group: Any
+
+    def wait(self) -> DpUnifiedStepDecision:
+        """Wait exactly once before graph submission or another collective (overflow may require MAX)."""
+        self.work.wait()
+        return _finish_dp_unified_bor(self.values, self.pack_error, self.params, self.ep_group)
+
+
 def agree_dp_step_unified(
     *,
     is_dummy: bool,
@@ -980,7 +995,8 @@ def agree_dp_step_unified(
     local_error: Exception | None = None,
     compact_bor: bool = False,
     actual_rows: int | None = None,
-) -> DpUnifiedStepDecision:
+    async_op: bool = False,
+) -> DpUnifiedStepDecision | DpUnifiedStepHandle:
     """Agree dummy/active status, replay sync policy, cross-EP geometry, and per-DP TP batch equality in ONE EP Gloo.
 
     Protocol selection is controlled strictly by ``compact_bor`` (never by rank-local ``scratch``
@@ -988,6 +1004,9 @@ def agree_dp_step_unified(
     packs consensus into ``1`` (TP=1) or ``1 + 2 * dp_size`` (TP>1) non-negative ``int64`` dual-rail
     ``ReduceOp.BOR`` words (51-bit BLAKE2b fingerprint + exact 10-bit unhashed ``actual_rows`` per DP
     replica), with zero-asymmetry lockstep fallback to legacy ``int32`` MAX on geometry overflow.
+
+    For compact BOR, async_op=True returns a handle. All ranks MUST call handle.wait() and
+    honor the decision before graph submission, scratch reuse or further group collectives.
     """
     if (
         type(world) is not int
@@ -1001,32 +1020,7 @@ def agree_dp_step_unified(
     ):
         raise ValueError("invalid DP x TP = EP topology parameters for agree_dp_step_unified")
     target_dev = torch.device(device)
-    if not bool(compact_bor):
-        return _agree_dp_step_unified_legacy_i32(
-            is_dummy=is_dummy,
-            accepted=accepted,
-            execution_mode=execution_mode,
-            rows=rows,
-            tokens_per_req=tokens_per_req,
-            padded_tokens=padded_tokens,
-            max_rows_per_source=max_rows_per_source,
-            max_total_rows=max_total_rows,
-            world=world,
-            dp_size=dp_size,
-            tp_size=tp_size,
-            dp_rank=dp_rank,
-            target_dev=target_dev,
-            ep_group=ep_group,
-            need_sync_status=need_sync_status,
-            has_full_plan=has_full_plan,
-            tp_fingerprint_words=tp_fingerprint_words,
-            scratch=scratch,
-            local_error=local_error,
-            actual_rows=actual_rows,
-        )
-
-    compact_numel = dp_unified_compact_scratch_numel(dp_size, tp_size)
-    words, pack_error = _pack_dp_unified_compact_bor(
+    params = dict(
         is_dummy=is_dummy,
         accepted=accepted,
         execution_mode=execution_mode,
@@ -1045,6 +1039,13 @@ def agree_dp_step_unified(
         local_error=local_error,
         actual_rows=actual_rows,
     )
+    if not compact_bor:
+        if async_op:
+            raise ValueError("async_op requires compact_bor=True")
+        return _agree_dp_step_unified_legacy_i32(**params, target_dev=target_dev, ep_group=ep_group, scratch=scratch)
+
+    compact_numel = dp_unified_compact_scratch_numel(dp_size, tp_size)
+    words, pack_error = _pack_dp_unified_compact_bor(**params)
     if (
         _usable_scratch(scratch)
         and scratch.dtype == torch.int64
@@ -1056,7 +1057,16 @@ def agree_dp_step_unified(
             values[idx] = val
     else:
         values = torch.tensor(words, dtype=torch.int64, device=target_dev)
+    if async_op:
+        work = dist.all_reduce(values, op=dist.ReduceOp.BOR, group=ep_group, async_op=True)
+        return DpUnifiedStepHandle(work, values, pack_error, params, ep_group)
     dist.all_reduce(values, op=dist.ReduceOp.BOR, group=ep_group)
+    return _finish_dp_unified_bor(values, pack_error, params, ep_group)
+
+
+def _finish_dp_unified_bor(
+    values: torch.Tensor, pack_error: Exception | None, params: dict[str, Any], ep_group: Any
+) -> DpUnifiedStepDecision:
     reduced = _to_int_list(values)
     rw0 = reduced[0]
     if rw0 & _COMPACT_BIT_FATAL:
@@ -1064,28 +1074,8 @@ def agree_dp_step_unified(
             "unified DP step coordination failed on at least one rank; abort job"
         ) from pack_error
     if rw0 & _COMPACT_BIT_GEOM_OVERFLOW:
-        return _agree_dp_step_unified_legacy_i32(
-            is_dummy=is_dummy,
-            accepted=accepted,
-            execution_mode=execution_mode,
-            rows=rows,
-            tokens_per_req=tokens_per_req,
-            padded_tokens=padded_tokens,
-            max_rows_per_source=max_rows_per_source,
-            max_total_rows=max_total_rows,
-            world=world,
-            dp_size=dp_size,
-            tp_size=tp_size,
-            dp_rank=dp_rank,
-            target_dev=target_dev,
-            ep_group=ep_group,
-            need_sync_status=need_sync_status,
-            has_full_plan=has_full_plan,
-            tp_fingerprint_words=tp_fingerprint_words,
-            scratch=None,
-            local_error=local_error,
-            actual_rows=actual_rows,
-        )
+        return _agree_dp_step_unified_legacy_i32(**params, target_dev=values.device, ep_group=ep_group, scratch=None)
+    tp_size, dp_size = params["tp_size"], params["dp_size"]
     if tp_size > 1:
         for d in range(dp_size):
             if (reduced[1 + 2 * d] & _COMPACT_ROLE_BOTH) == _COMPACT_ROLE_BOTH:
@@ -1109,8 +1099,8 @@ def agree_dp_step_unified(
     geom_ok = (
         mode_code in (1, 2, 3)
         and (not any_dummy or (mode_code == _EXEC_MODE_TO_CODE["full_graph"] and tpr_val == 1))
-        and 1 <= rows_val <= max_rows_per_source
-        and rows_val * world <= max_total_rows
+        and 1 <= rows_val <= params["max_rows_per_source"]
+        and rows_val * params["world"] <= params["max_total_rows"]
         and 1 <= tpr_val <= _COMPACT_MAX_TPR
         and 1 <= pad_val <= _COMPACT_MAX_PADDED
     )
@@ -1154,13 +1144,29 @@ def digest_agreement(raw, device, group, phase):
         raise MegaKernelCollectiveError(f"{phase} differs across ranks; abort job")
 
 
-def admission_control(rounds, tp_size, framework):
+FRAMEWORK_ADMISSION_TAG = 1 << 30
+REPLICATED_SHARED_TAG = 1 << 29
+
+
+def admission_control(rounds, tp_size, framework, *, replicated_shared=False):
     """Encode the agreed session mode in the existing MC2 control attribute."""
     if type(rounds) is not int or not 1 <= rounds <= 27:
         raise ValueError("invalid topology propagation rounds")
-    if type(tp_size) is not int or not 1 <= tp_size <= 256 or type(framework) is not bool:
+    if (
+        type(tp_size) is not int
+        or not 1 <= tp_size <= 256
+        or type(framework) is not bool
+        or type(replicated_shared) is not bool
+    ):
         raise ValueError("invalid framework admission control")
-    return (1 << 30) | (tp_size << 8) | rounds if framework else rounds
+    if replicated_shared and not framework:
+        raise ValueError("replicated shared admission requires framework mode")
+    if not framework:
+        return rounds
+    control = FRAMEWORK_ADMISSION_TAG | (tp_size << 8) | rounds
+    if replicated_shared:
+        control |= REPLICATED_SHARED_TAG
+    return control
 
 
 class HcclDomainInspector:

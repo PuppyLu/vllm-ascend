@@ -23,6 +23,7 @@ import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import cached_property
 from statistics import NormalDist
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
@@ -809,6 +810,17 @@ class AscendConfig:
     _sparse_li_c4_layer_ids: set[int] = dataclasses.field(default_factory=set, init=False, repr=False)
     _sparse_li_c4_layer_names: set[str] = dataclasses.field(default_factory=set, init=False, repr=False)
     _sparse_li_layer_filter_enabled: bool = dataclasses.field(default=False, init=False, repr=False)
+
+    @cached_property
+    def decode_expert_interleave(self) -> bool:
+        """Resolve placement before checkpoint loading, once per worker config."""
+        if self.decode_layer_kernel_config_path is None:
+            return False
+        with open(self.decode_layer_kernel_config_path) as config:
+            enabled = json.load(config).get("expert_interleave", False)
+        if type(enabled) is not bool:
+            raise ValueError("expert_interleave must be a boolean")
+        return enabled
 
     @model_validator(mode="after")
     def _validate_user_input_ranges(self):

@@ -47,6 +47,7 @@ from vllm_ascend.models.glm5next.mega_kernel_abi import (
     STATUS_OUTPUT_INDICES as STATUS_OUTPUT_INDICES,
 )
 from vllm_ascend.models.glm5next.mega_kernel_collectives import (
+    REPLICATED_SHARED_TAG,
     MegaKernelCollectiveError,
     agree_or_abort,
 )
@@ -188,6 +189,18 @@ def _is_row_contiguous_strided(tensor: torch.Tensor) -> bool:
             return False
         expected_stride *= size
     return int(tensor.stride(0)) >= expected_stride
+
+
+def _stage_input(dst: torch.Tensor, src: torch.Tensor) -> None:
+    """Skip only exact aliases of the aligned, statically bound input view."""
+    if (
+        dst.data_ptr() != src.data_ptr()
+        or dst.shape != src.shape
+        or dst.stride() != src.stride()
+        or dst.dtype != src.dtype
+        or dst.device != src.device
+    ):
+        dst.copy_(src)
 
 
 def _slice_status_layer_buffers(layer_slab: torch.Tensor, rows: int) -> dict[int, torch.Tensor]:
@@ -529,20 +542,32 @@ class _SpecOutputBuffers:
 class _OutputBank:
     """Reusable non-status outputs and compact incoming mHC views for one ping-pong slot."""
 
-    def __init__(self, heads: int, rows: int, device: Any):
+    def __init__(self, heads: int, rows: int, device: Any, *, backing: _OutputBank | None = None):
         self.heads = heads
         self.rows = rows
         self.device = device
-        specs = stage28_output_specs(heads, rows)
-        self.non_status: dict[int, torch.Tensor] = {
-            idx: aligned_empty(specs[idx][0], specs[idx][1], device) for idx in NON_STATUS_OUTPUT_INDICES
-        }
-        # Zero padding lanes [4:128] / [16:128] once so direct-linked next layers see clean mHC inputs.
-        self.non_status[17].zero_()
-        self.non_status[18].zero_()
-        self.compact_post = torch.empty((rows, 4, 1), dtype=torch.float32, device=device)
-        self.compact_comb = torch.empty((rows, 4, 4), dtype=torch.float32, device=device)
         self._spec_outputs: dict[int, _SpecOutputBuffers] = {}
+        if backing is not None:
+            # All non-status specs are row-major. Prefixes retain the aligned base and DMA tail.
+            self.non_status = {idx: tensor[:rows] for idx, tensor in backing.non_status.items()}
+        else:
+            specs = stage28_output_specs(heads, rows)
+            self.non_status = {
+                idx: aligned_empty(specs[idx][0], specs[idx][1], device) for idx in NON_STATUS_OUTPUT_INDICES
+            }
+            # Initialize padding only on the owning bank, never on a captured prefix.
+            self.non_status[17].zero_()
+            self.non_status[18].zero_()
+        if rows == 1:
+            # No inter-row padding. Compact MLA and padded KDA views share the same aligned base.
+            self.compact_post = self.non_status[17][0, :4].view(1, 4, 1)
+            self.compact_comb = self.non_status[18][0, :16].view(1, 4, 4)
+        elif backing is not None:
+            self.compact_post = backing.compact_post[:rows]
+            self.compact_comb = backing.compact_comb[:rows]
+        else:
+            self.compact_post = aligned_empty((rows, 4, 1), torch.float32, device)
+            self.compact_comb = aligned_empty((rows, 4, 4), torch.float32, device)
 
     def get_spec_outputs(self, tokens_per_req: int) -> _SpecOutputBuffers:
         buf = self._spec_outputs.get(tokens_per_req)
@@ -588,7 +613,9 @@ def _merge_workspace(
 class _GeometryBucket:
     """Shared dynamic inputs, Layer-0 constants, ping-pong output banks, and workspace per (rows, stream)."""
 
-    def __init__(self, rows: int, stream_ptr: int, device: Any):
+    def __init__(
+        self, rows: int, stream_ptr: int, device: Any, *, stream_banks: dict[tuple[int, int], _OutputBank] | None = None
+    ):
         self.rows = rows
         self.stream_ptr = stream_ptr
         self.device = device
@@ -609,6 +636,7 @@ class _GeometryBucket:
         self.shared_inputs["post_h_res"].zero_()
         self.eye_flat = torch.eye(4, dtype=torch.float32, device=device).reshape(1, 16).expand(rows, 16).contiguous()
         self.output_banks: dict[tuple[int, int], _OutputBank] = {}
+        self._stream_banks = stream_banks
         self.mla_meta_groups: dict[tuple[Any, int, int, int], MlaMetadataGroupBuffers] = {}
         self._conv_gather_indices: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self.shared_workspace: torch.Tensor | None = None
@@ -688,10 +716,18 @@ class _GeometryBucket:
         return pair
 
     def get_bank(self, heads: int, bank_index: int) -> _OutputBank:
+        """Capture largest first (e.g. 64 down to 1) for maximum reuse on a serial stream."""
         key = (heads, bank_index & 1)
         bank = self.output_banks.get(key)
         if bank is None:
-            bank = _OutputBank(heads, self.rows, self.device)
+            backing = self._stream_banks.get(key) if self._stream_banks is not None else None
+            if backing is not None and backing.rows >= self.rows:
+                bank = _OutputBank(heads, self.rows, self.device, backing=backing)
+            else:
+                # Never resize an existing bank. Earlier captures keep their original tensors.
+                bank = _OutputBank(heads, self.rows, self.device)
+                if self._stream_banks is not None:
+                    self._stream_banks[key] = bank
             self.output_banks[key] = bank
         return bank
 
@@ -745,12 +781,21 @@ class _PendingCommit:
 class SharedStepBufferPool:
     """Worker-wide bounded LRU pool sharing step buffers, ping-pong banks, workspace, and atomic TX state."""
 
-    def __init__(self, device: Any, max_cached_geometries: int = 8, *, control_device: Any = None):
+    def __init__(
+        self,
+        device: Any,
+        max_cached_geometries: int = 8,
+        *,
+        control_device: Any = None,
+        reuse_output_banks_across_buckets: bool = False,
+    ):
         if type(max_cached_geometries) is not int or max_cached_geometries < 1:
             raise ValueError("max_cached_geometries must be a positive integer")
         self.device = torch.device(device)
         self.control_device = torch.device(self.device if control_device is None else control_device)
         self.max_cached_geometries = max_cached_geometries
+        self.reuse_output_banks_across_buckets = reuse_output_banks_across_buckets
+        self._stream_banks: dict[int, dict[tuple[int, int], _OutputBank]] = {}
         self._buckets: OrderedDict[tuple[int, int], _GeometryBucket] = OrderedDict()
         self._sessions: list[Any] = []
         self._pending: list[_PendingCommit] = []
@@ -913,7 +958,9 @@ class SharedStepBufferPool:
             evicted_stream_ptr = evicted_key[1]
             if not any(cand_key[1] == evicted_stream_ptr for cand_key in self._buckets):
                 self._retire_stream_workspaces(evicted_stream_ptr)
-        bucket = _GeometryBucket(rows, stream_ptr, self.device)
+                self._stream_banks.pop(evicted_stream_ptr, None)
+        banks = self._stream_banks.setdefault(stream_ptr, {}) if self.reuse_output_banks_across_buckets else None
+        bucket = _GeometryBucket(rows, stream_ptr, self.device, stream_banks=banks)
         self._buckets[key] = bucket
         return bucket
 
@@ -1262,6 +1309,7 @@ class SharedStepBufferPool:
         self._pending.clear()
         self.unpin_all_geometries()
         self._buckets.clear()
+        self._stream_banks.clear()
         self._batched_commit_tables.clear()
         self.shared_workspace = None
         self.extra_workspaces.clear()
@@ -1404,7 +1452,12 @@ class MegaKernelTorchSession:
     def _resolve_protocol(config: Mc2SessionConfig) -> tuple[str, int]:
         if config.general_topology and not config.native_shared:
             raise ValueError("general topology requires native shared mode")
-        if config.native_shared and not (config.shared_tp_sharded and config.padding_supported):
+        replicated_shared_admitted = (
+            type(config.propagation_rounds) is int and (config.propagation_rounds & REPLICATED_SHARED_TAG) != 0
+        )
+        if config.native_shared and (
+            not config.padding_supported or (not config.shared_tp_sharded and not replicated_shared_admitted)
+        ):
             raise ValueError("native shared mode requires sharded shared and padding support")
         for candidate, flag in (
             ("stage29-irregular-tp-ep-native-shared-v1", config.general_topology),
@@ -1797,12 +1850,10 @@ class MegaKernelTorchSession:
                 else:
                     if residual is None or post is None or comb is None:
                         raise ValueError("non-first layer requires residual, post, and comb")
-                    if shared["x"].data_ptr() != residual.data_ptr():
-                        shared["x"].copy_(residual)
-                    if shared["post_h_out"].data_ptr() != hidden_states.data_ptr():
-                        shared["post_h_out"].copy_(hidden_states)
-                    shared["post_h_post"][:, :4].copy_(post.reshape(rows, 4))
-                    shared["post_h_res"][:, :16].copy_(comb.reshape(rows, 16))
+                    _stage_input(shared["x"], residual)
+                    _stage_input(shared["post_h_out"], hidden_states)
+                    _stage_input(shared["post_h_post"][:, :4], post.reshape(rows, 4))
+                    _stage_input(shared["post_h_res"][:, :16], comb.reshape(rows, 16))
             in_graph_conv_view: torch.Tensor | None = None
             in_graph_scatter_op: Any = None
             if not binding.direct_live_ssm:
@@ -1851,8 +1902,9 @@ class MegaKernelTorchSession:
                 out_post = out[17][:, :4].unsqueeze(-1)
                 out_comb = out[18][:, :16].unflatten(1, (4, 4))
             else:
-                bank.compact_post.reshape(rows, 4).copy_(out[17][:, :4])
-                bank.compact_comb.reshape(rows, 16).copy_(out[18][:, :16])
+                if rows > 1:
+                    bank.compact_post.reshape(rows, 4).copy_(out[17][:, :4])
+                    bank.compact_comb.reshape(rows, 16).copy_(out[18][:, :16])
                 out_post = bank.compact_post
                 out_comb = bank.compact_comb
             if do_capture:
@@ -2719,11 +2771,7 @@ class MegaKernelMlaTorchSession:
             # KDA -> MLA -> KDA exchanges y ([rows, 4096]) and ffn_residual ([rows, 4, 4096]) zero-copy!
             bank: _OutputBank | None = None
             if c.enable_mhc:
-                bank_key = (self.heads_per_shard, self.layer_ordinal & 1)
-                bank = bucket.output_banks.get(bank_key)
-                if bank is None:
-                    bank = _OutputBank(self.heads_per_shard, int(rows), dev)
-                    bucket.output_banks[bank_key] = bank
+                bank = bucket.get_bank(self.heads_per_shard, self.layer_ordinal)
 
             # Allocate exact 8-int32 status_out from compact MLA status slab (0 uninitialized tail gaps!).
             status_slice, status_owner = bucket.alloc_mla_status_slot(total_mla_layers_hint=total_layers_hint)
@@ -2734,8 +2782,8 @@ class MegaKernelMlaTorchSession:
             if bank is not None:
                 y_out = bank.non_status[37].view(int(rows), 4096)
                 res_out = bank.non_status[15].view(int(rows), 4, 4096)
-                post_out = bank.compact_post.view(int(rows), 4, 1)
-                comb_out = bank.compact_comb.view(int(rows), 4, 4)
+                post_out = bank.compact_post
+                comb_out = bank.compact_comb
             else:
                 y_out = aligned_empty(specs[0][0], specs[0][1], dev)
                 res_out = aligned_empty(specs[1][0], specs[1][1], dev)
@@ -2754,8 +2802,12 @@ class MegaKernelMlaTorchSession:
                 residual_buf = aligned_empty(
                     (int(rows), 4, 4096) if c.enable_mhc else (int(rows), 4096), torch.bfloat16, dev
                 )
-            post_h_res_buf = aligned_empty((int(rows), 4, 4), torch.float32, dev) if c.enable_mhc else None
-            post_h_post_buf = aligned_empty((int(rows), 4, 1), torch.float32, dev) if c.enable_mhc else None
+            if direct_prev_bank is not None and c.enable_mhc and rows == 1:
+                post_h_post_buf = direct_prev_bank.compact_post
+                post_h_res_buf = direct_prev_bank.compact_comb
+            else:
+                post_h_res_buf = aligned_empty((int(rows), 4, 4), torch.float32, dev) if c.enable_mhc else None
+                post_h_post_buf = aligned_empty((int(rows), 4, 1), torch.float32, dev) if c.enable_mhc else None
 
             # Static FULL_MLA metadata pointers (shared across KV-cache group when shared_meta_bufs is supplied).
             if shared_meta_bufs is not None:
@@ -3189,25 +3241,25 @@ class MegaKernelMlaTorchSession:
         if binding.direct_prev_bank is not None and c.enable_mhc:
             # Direct link from upstream KDA/MLA _OutputBank: x_buf/residual_buf are already zero-copy
             # aliases of direct_prev_bank[37]/[15], so NEVER overwrite them from custom-op stub args!
-            assert binding.post_h_post_buf is not None and binding.post_h_res_buf is not None
-            binding.post_h_post_buf.view(binding.rows, 4).copy_(binding.direct_prev_bank.non_status[17][:, :4])
-            binding.post_h_res_buf.view(binding.rows, 16).copy_(binding.direct_prev_bank.non_status[18][:, :16])
+            if binding.rows > 1:
+                assert binding.post_h_post_buf is not None and binding.post_h_res_buf is not None
+                binding.post_h_post_buf.view(binding.rows, 4).copy_(binding.direct_prev_bank.non_status[17][:, :4])
+                binding.post_h_res_buf.view(binding.rows, 16).copy_(binding.direct_prev_bank.non_status[18][:, :16])
         else:
-            if hidden_states is not None and hidden_states.data_ptr() != binding.x_buf.data_ptr():
-                binding.x_buf.copy_(hidden_states)
+            if hidden_states is not None:
+                _stage_input(binding.x_buf, hidden_states)
             if not c.enable_mhc and residual is None:
                 # Real Glm5NextMultiTokenPredictorLayer calls mtp_block(..., residual=None);
                 # Glm5NextDecoderLayer sets residual = hidden_states prior to input_layernorm!
                 src_res = hidden_states if hidden_states is not None else binding.x_buf
-                if src_res.data_ptr() != binding.residual_buf.data_ptr():
-                    binding.residual_buf.copy_(src_res)
-            elif residual is not None and residual.data_ptr() != binding.residual_buf.data_ptr():
-                binding.residual_buf.copy_(residual)
+                _stage_input(binding.residual_buf, src_res)
+            elif residual is not None:
+                _stage_input(binding.residual_buf, residual)
             if c.enable_mhc:
                 if post is not None and binding.post_h_post_buf is not None:
-                    binding.post_h_post_buf.copy_(post.view_as(binding.post_h_post_buf))
+                    _stage_input(binding.post_h_post_buf, post.reshape_as(binding.post_h_post_buf))
                 if comb is not None and binding.post_h_res_buf is not None:
-                    binding.post_h_res_buf.copy_(comb.view_as(binding.post_h_res_buf))
+                    _stage_input(binding.post_h_res_buf, comb.reshape_as(binding.post_h_res_buf))
 
         if reset_status:
             binding.outputs[6].fill_(-(2**31))
@@ -3230,7 +3282,7 @@ class MegaKernelMlaTorchSession:
             binding.outputs[2],
             binding.outputs[3],
         )
-        if c.enable_mhc and copy_outputs_to_bank_padded and binding.bank is not None:
+        if c.enable_mhc and copy_outputs_to_bank_padded and binding.bank is not None and binding.rows > 1:
             # Mirror compact ffn_post/ffn_comb into KDA's 512B-padded bank[17]/[18] for MLA -> KDA direct_link!
             binding.bank.non_status[17][:, :4].copy_(post_out.view(binding.rows, 4))
             binding.bank.non_status[18][:, :16].copy_(comb_out.view(binding.rows, 16))

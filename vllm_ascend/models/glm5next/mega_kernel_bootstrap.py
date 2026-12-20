@@ -446,6 +446,7 @@ def _verify_layer_weights_startup(
     ep_rank: int,
     world: int,
     tp_size: int | None = None,
+    expert_interleave: bool = False,
 ) -> tuple[str, bytes]:
     eff_tp_size = world if tp_size is None else int(tp_size)
     validate_projection_shapes(weights, heads)
@@ -476,7 +477,9 @@ def _verify_layer_weights_startup(
         raise ValueError("head_shard_digests length disagrees with TP size")
     if len(manifest_item["shared_shard_digests"]) != eff_tp_size:
         raise ValueError("shared_shard_digests length disagrees with TP size")
-    validate_expert_bank(weights, ep_rank, world, "sharded", shared_width=local_shared_width)
+    validate_expert_bank(
+        weights, ep_rank, world, "sharded", shared_width=local_shared_width, expert_interleave=expert_interleave
+    )
     if expert_bank_digest(weights) != manifest_item["expert_shard_digests"][ep_rank]:
         raise ValueError("local expert shard disagrees with reviewed manifest")
     head_fields = [
@@ -499,6 +502,112 @@ def _verify_layer_weights_startup(
     if weights.get("in_projection_scale") is not None:
         fa_ga_fields.append(("f_g_a_scale", weights["in_projection_scale"][-256:]))
     return rep_hash, tensor_sha256(fa_ga_fields)
+
+
+def _all_gather_tp_tensor_shards(tensor: torch.Tensor, tp_group: Any, tp_size: int) -> list[torch.Tensor]:
+    """All-gather equal-shaped contiguous tensor shards across tp_group (HCCL and CPU Gloo safe)."""
+    src = tensor.contiguous()
+    if src.device.type == "cpu" and src.dtype == torch.bfloat16:
+        src_bytes = src.view(torch.uint8)
+        byte_shards = [torch.empty_like(src_bytes) for _ in range(tp_size)]
+        dist.all_gather(byte_shards, src_bytes, group=tp_group)
+        return [b.view(torch.bfloat16).reshape(src.shape) for b in byte_shards]
+    shards = [torch.empty_like(src) for _ in range(tp_size)]
+    dist.all_gather(shards, src, group=tp_group)
+    return shards
+
+
+def _replicate_shared_expert_weights_across_tp(
+    weights: dict[str, Any],
+    *,
+    tp_group: Any,
+    tp_size: int,
+    expected_total_width: int,
+    shared_shard_digests: list[str] | tuple[str, ...],
+) -> dict[str, Any]:
+    """All-gather TP-sharded shared_experts weights across tp_group into full non-TP replicated buffers.
+
+    Preserves SwiGLU [gate; up] channel layout by splitting local [gate_r; up_r] via chunk(2, dim=0)
+    before gathering gate and up shards independently, gathers down_proj along dim=1, verifies every
+    gathered shard against shared_shard_digests[0..tp_size-1], and checks RowParallelLinear down_proj
+    per-output-channel weight_scale equality across TP ranks.
+    """
+    if (
+        type(expected_total_width) is not int
+        or not 1 <= expected_total_width <= 2048
+        or expected_total_width % 128 != 0
+    ):
+        raise ValueError(
+            f"replicated shared expert total width must be 128-aligned in 1..2048, got {expected_total_width!r}"
+        )
+    up = weights["expert_weight"]
+    down = weights["expert_down_weight"]
+    if not isinstance(up, torch.Tensor) or not isinstance(down, torch.Tensor):
+        raise ValueError("missing shared expert weight tensors")
+    local_w = int(down.shape[1])
+    if local_w <= 0 or local_w * tp_size != expected_total_width:
+        raise ValueError(
+            f"replicate_shared_experts requires uniform TP shards: local_shared_width={local_w} * tp_size={tp_size} "
+            f"!= model_shared_intermediate={expected_total_width}"
+        )
+    if tuple(up.shape) != (2 * local_w, 4096) or tuple(down.shape) != (4096, local_w):
+        raise ValueError("unexpected local shared expert weight shapes before TP all-gather")
+    if len(shared_shard_digests) != tp_size:
+        raise ValueError("shared_shard_digests length disagrees with TP size")
+
+    gate_r, up_r = up.chunk(2, dim=0)
+    gate_shards = _all_gather_tp_tensor_shards(gate_r, tp_group, tp_size)
+    up_shards = _all_gather_tp_tensor_shards(up_r, tp_group, tp_size)
+    down_shards = _all_gather_tp_tensor_shards(down, tp_group, tp_size)
+
+    is_int8 = up.dtype == torch.int8
+    if is_int8:
+        up_scale = weights.get("expert_channel_scale")
+        down_scale = weights.get("expert_down_channel_scale")
+        if not isinstance(up_scale, torch.Tensor) or not isinstance(down_scale, torch.Tensor):
+            raise ValueError("INT8 shared expert requires expert_channel_scale and expert_down_channel_scale")
+        if tuple(up_scale.shape) != (2 * local_w,) or tuple(down_scale.shape) != (4096,):
+            raise ValueError("unexpected INT8 shared expert scale shapes before TP all-gather")
+        gate_s_r, up_s_r = up_scale.chunk(2, dim=0)
+        gate_s_shards = _all_gather_tp_tensor_shards(gate_s_r, tp_group, tp_size)
+        up_s_shards = _all_gather_tp_tensor_shards(up_s_r, tp_group, tp_size)
+        down_s_shards = _all_gather_tp_tensor_shards(down_scale, tp_group, tp_size)
+        if any(not torch.equal(s, down_scale) for s in down_s_shards):
+            raise ValueError("shared_experts.down_proj.weight_scale differs across TP ranks")
+    else:
+        gate_s_shards = None
+        up_s_shards = None
+        down_s_shards = None
+        down_scale = None
+
+    for r in range(tp_size):
+        shard_map: dict[str, Any] = {
+            "expert_weight": torch.cat([gate_shards[r], up_shards[r]], dim=0),
+            "expert_down_weight": down_shards[r],
+        }
+        if is_int8:
+            assert gate_s_shards is not None and up_s_shards is not None and down_s_shards is not None
+            shard_map["expert_channel_scale"] = torch.cat([gate_s_shards[r], up_s_shards[r]], dim=0)
+            shard_map["expert_down_channel_scale"] = down_s_shards[r]
+        shard_fields = [(name, shard_map[name]) for name in MODEL_FIELDS if name in SHARED_FIELDS and name in shard_map]
+        if tensor_sha256(shard_fields).hex() != shared_shard_digests[r]:
+            raise ValueError(f"gathered shared-expert shard digest mismatch on tp_rank={r}")
+
+    full_gate = torch.cat(gate_shards, dim=0)
+    full_up = torch.cat(up_shards, dim=0)
+    full_expert_weight = aligned_copy(torch.cat([full_gate, full_up], dim=0).contiguous())
+    full_expert_down_weight = aligned_copy(torch.cat(down_shards, dim=1).contiguous())
+
+    updated = dict(weights)
+    updated["expert_weight"] = full_expert_weight
+    updated["expert_down_weight"] = full_expert_down_weight
+    if is_int8:
+        assert gate_s_shards is not None and up_s_shards is not None and down_scale is not None
+        full_gate_s = torch.cat(gate_s_shards, dim=0)
+        full_up_s = torch.cat(up_s_shards, dim=0)
+        updated["expert_channel_scale"] = aligned_copy(torch.cat([full_gate_s, full_up_s], dim=0).contiguous())
+        updated["expert_down_channel_scale"] = aligned_copy(down_scale.contiguous())
+    return updated
 
 
 def bootstrap(runner: Any, config_path: str):
@@ -574,9 +683,10 @@ def bootstrap(runner: Any, config_path: str):
                 raise ValueError(
                     f"MegaKernel does not support fine-grained shared_expert_tensor_parallel_size={fg_shared_tp}"
                 )
+        replicate_shared = _opt_bool(cfg, "replicate_shared_experts", False) and tp_size > 1
         expected_protocol = PADDING_PROTOCOL if tp_size == 1 else NATIVE_SHARED_PROTOCOL
         expected_stage = 25 if tp_size == 1 else 28
-        shared_tp_sharded = tp_size > 1
+        shared_tp_sharded = tp_size > 1 and not replicate_shared
         native_shared = tp_size > 1
         repeatable_executor = _opt_bool(cfg, "repeatable_executor", True)
         sync_per_layer_cfg = _opt_optional_bool(cfg, "sync_per_layer")
@@ -587,6 +697,16 @@ def bootstrap(runner: Any, config_path: str):
         fast_full_graph_replay = _opt_bool(cfg, "fast_full_graph_replay", False)
         skip_steady_state_step_agreement = _opt_bool(cfg, "skip_steady_state_step_agreement", fast_full_graph_replay)
         dp_async_status_check = _opt_bool(cfg, "dp_async_status_check", fast_full_graph_replay)
+        dp_compact_status = _opt_bool(cfg, "dp_compact_status", False)
+        reuse_output_banks_across_buckets = _opt_bool(cfg, "reuse_output_banks_across_buckets", False)
+        bypass_single_row_megakernel = _opt_bool(cfg, "bypass_single_row_megakernel", False)
+        expert_interleave = _opt_bool(cfg, "expert_interleave", False)
+        if expert_interleave and rank == 0:
+            logger.info(
+                "MegaKernel expert_interleave enabled (EP=%d, logical TopK IDs). "
+                "Requires MEGAKERNEL_W31_EXPERT_INTERLEAVE=1 in ops-transformer.",
+                world,
+            )
         status_check_interval = cfg.get("status_check_interval", 0)
         if type(status_check_interval) is not int or status_check_interval < 0:
             raise ValueError("status_check_interval must be a non-negative integer")
@@ -733,6 +853,7 @@ def bootstrap(runner: Any, config_path: str):
             max_total_rows=cfg["max_total_rows"],
             allow_nz=cfg.get("allow_nz") is True,
             expert_postprocessed=True,
+            expert_interleave=expert_interleave,
         )
     local_error = None
     try:
@@ -866,7 +987,12 @@ def bootstrap(runner: Any, config_path: str):
     use_repeatable = repeatable_executor and prepare_fn is not None
     sync_per_layer = (not use_repeatable) if sync_per_layer_cfg is None else sync_per_layer_cfg
 
-    pool = SharedStepBufferPool(device, max_cached_geometries=max_cached_geometries, control_device=control_device)
+    pool = SharedStepBufferPool(
+        device,
+        max_cached_geometries=max_cached_geometries,
+        control_device=control_device,
+        reuse_output_banks_across_buckets=reuse_output_banks_across_buckets,
+    )
     step_contract_scratch = (
         pool.get_step_contract_compact_scratch() if hasattr(pool, "get_step_contract_compact_scratch") else None
     )
@@ -962,7 +1088,65 @@ def bootstrap(runner: Any, config_path: str):
         _gate.attach_dp_step_hooks(runner, wrap_run_fullgraph=not use_full_graph)
 
     sessions, layer_backends = [], []
-    prop_rounds = admission_control(1, tp_size, True)
+    prop_rounds = admission_control(1, tp_size, True, replicated_shared=replicate_shared)
+
+    def build_kda_session(layer, ordinal, item, weights, heads, model_heads, local_range):
+        sc = Mc2SessionConfig(
+            cfg["opapi_path"],
+            cfg["generated_header_path"],
+            abi,
+            heads,
+            model_heads,
+            local_range,
+            control,
+            tp,
+            ep,
+            control_device,
+            cfg["tp_algorithm"],
+            cfg["ep_algorithm"],
+            tuple(item["expert_shard_digests"]),
+            head_shard_digests=tuple(item["head_shard_digests"]),
+            shared_shard_digests=tuple(item["shared_shard_digests"]),
+            model_shared_intermediate=item["model_shared_intermediate"],
+            padding_supported=True,
+            shared_tp_sharded=shared_tp_sharded,
+            native_shared=native_shared,
+            consumer_readback=consumer_readback,
+            repeatable_executor=repeatable_executor,
+            sync_per_layer=sync_per_layer,
+            defer_state_commit=defer_state_commit,
+            max_cached_geometries=max_cached_geometries,
+            tp_group_name=tp_name,
+            ep_group_name=ep_name,
+            ep_rank=rank,
+            propagation_rounds=prop_rounds,
+            generated_header_sha256=header_hash,
+            compute_device=device,
+        )
+        epoch = manifest["model_digest"] + ":" + str(layer.layer_idx)
+        session = create_torch_session(
+            sc,
+            lambda epoch=epoch: epoch,
+            layer_idx=layer.layer_idx,
+            layer_ordinal=ordinal,
+            static_weights=weights,
+            attrs=item["attrs"],
+            buffer_pool=pool,
+            op=op,
+            prepare_fn=prepare_fn,
+        )
+
+        def identity_factory(actual_layer, decode, *, model_digest=manifest["model_digest"]):
+            del decode
+            digest = _gate.current_step_digest()
+            if sequence[0] < 1:
+                raise RuntimeError("MC2 logical step has not been agreed across ranks")
+            return StepIdentity(actual_layer.layer_idx, sequence[0], model_digest, digest)
+
+        backend = MegaKernelModelBackend(session, weights, item["attrs"], identity_factory)
+        backend.validate_static_once(layer)
+        return session, backend
+
     for ordinal, layer in enumerate(layers):
         item = manifest["layers"][str(layer.layer_idx)]
         local_error = None
@@ -974,7 +1158,12 @@ def bootstrap(runner: Any, config_path: str):
                 raise ValueError("KDA layer TP head shard disagrees with DPxTP=EP topology")
             local_range = (head_rank * heads, (head_rank + 1) * heads)
             weights = map_static_weights(
-                layer, ep_rank=rank, ep_world=world, allow_nz=cfg.get("allow_nz") is True, expert_postprocessed=True
+                layer,
+                ep_rank=rank,
+                ep_world=world,
+                allow_nz=cfg.get("allow_nz") is True,
+                expert_postprocessed=True,
+                expert_interleave=expert_interleave,
             )
             weights = _reuse_or_align_weights(weights, device, check_abi_tensor, aligned_copy)
             local_shared_width = int(weights["expert_down_weight"].shape[1])
@@ -988,6 +1177,17 @@ def bootstrap(runner: Any, config_path: str):
                 local_shared_width=local_shared_width,
                 model_shared_intermediate=raw_shared_inter,
             )
+            if replicate_shared and (
+                raw_shared_inter <= 0
+                or raw_shared_inter > 2048
+                or raw_shared_inter % 128 != 0
+                or local_shared_width * tp_size != raw_shared_inter
+            ):
+                raise ValueError(
+                    f"replicate_shared_experts requires 128-aligned model_shared_intermediate <= 2048 and uniform "
+                    f"TP shards, got local_shared_width={local_shared_width}, tp_size={tp_size}, "
+                    f"model_shared_intermediate={raw_shared_inter}"
+                )
             _check_attrs(layer, item["attrs"], expected_stage, world)
             rep_hash, fa_ga_digest = _verify_layer_weights_startup(
                 weights,
@@ -997,61 +1197,10 @@ def bootstrap(runner: Any, config_path: str):
                 ep_rank=rank,
                 world=world,
                 tp_size=tp_size,
+                expert_interleave=expert_interleave,
             )
-            sc = Mc2SessionConfig(
-                cfg["opapi_path"],
-                cfg["generated_header_path"],
-                abi,
-                heads,
-                model_heads,
-                local_range,
-                control,
-                tp,
-                ep,
-                control_device,
-                cfg["tp_algorithm"],
-                cfg["ep_algorithm"],
-                tuple(item["expert_shard_digests"]),
-                head_shard_digests=tuple(item["head_shard_digests"]),
-                shared_shard_digests=tuple(item["shared_shard_digests"]),
-                model_shared_intermediate=item["model_shared_intermediate"],
-                padding_supported=True,
-                shared_tp_sharded=shared_tp_sharded,
-                native_shared=native_shared,
-                consumer_readback=consumer_readback,
-                repeatable_executor=repeatable_executor,
-                sync_per_layer=sync_per_layer,
-                defer_state_commit=defer_state_commit,
-                max_cached_geometries=max_cached_geometries,
-                tp_group_name=tp_name,
-                ep_group_name=ep_name,
-                ep_rank=rank,
-                propagation_rounds=prop_rounds,
-                generated_header_sha256=header_hash,
-                compute_device=device,
-            )
-            epoch = manifest["model_digest"] + ":" + str(layer.layer_idx)
-            session = create_torch_session(
-                sc,
-                lambda epoch=epoch: epoch,
-                layer_idx=layer.layer_idx,
-                layer_ordinal=ordinal,
-                static_weights=weights,
-                attrs=item["attrs"],
-                buffer_pool=pool,
-                op=op,
-                prepare_fn=prepare_fn,
-            )
-
-            def identity_factory(actual_layer, decode, *, model_digest=manifest["model_digest"]):
-                del decode
-                digest = _gate.current_step_digest()
-                if sequence[0] < 1:
-                    raise RuntimeError("MC2 logical step has not been agreed across ranks")
-                return StepIdentity(actual_layer.layer_idx, sequence[0], model_digest, digest)
-
-            backend = MegaKernelModelBackend(session, weights, item["attrs"], identity_factory)
-            backend.validate_static_once(layer)
+            if not replicate_shared:
+                session, backend = build_kda_session(layer, ordinal, item, weights, heads, model_heads, local_range)
         except Exception as exc:
             local_error = exc
         if not _all_true(local_error is None, control_device, control):
@@ -1063,6 +1212,29 @@ def bootstrap(runner: Any, config_path: str):
             all_shared_widths[d * tp_size : (d + 1) * tp_size] != tp0_widths for d in range(dp_size)
         ):
             raise RuntimeError("startup shared-expert widths disagree across TP/DP replicas or manifest")
+        if replicate_shared:
+            if any(w != local_shared_width for w in tp0_widths):
+                raise RuntimeError("replicate_shared_experts requires uniform local_shared_width across TP ranks")
+            rep_error: Exception | None = None
+            try:
+                weights = _replicate_shared_expert_weights_across_tp(
+                    weights,
+                    tp_group=tp,
+                    tp_size=tp_size,
+                    expected_total_width=raw_shared_inter,
+                    shared_shard_digests=item["shared_shard_digests"],
+                )
+                weights = _reuse_or_align_weights(weights, device, check_abi_tensor, aligned_copy)
+                validate_expert_bank(
+                    weights, rank, world, "sharded", shared_width=raw_shared_inter, expert_interleave=expert_interleave
+                )
+                session, backend = build_kda_session(layer, ordinal, item, weights, heads, model_heads, local_range)
+            except Exception as exc:
+                rep_error = exc
+            if not _all_true(rep_error is None, control_device, control):
+                raise RuntimeError(
+                    f"group-wide MC2 replicated shared-expert bootstrap failed; local error: {rep_error}"
+                )
         digest_agreement(rep_hash.encode("ascii"), control_device, control, "startup replicated weight contract")
         expected_rep = item.get("observed_replicated_digest")
         if isinstance(expected_rep, str) and rep_hash != expected_rep:
@@ -1267,6 +1439,7 @@ def bootstrap(runner: Any, config_path: str):
                         ep_world=world,
                         allow_nz=cfg.get("allow_nz") is True,
                         expert_postprocessed=True,
+                        expert_interleave=expert_interleave,
                         validate_variant=False,
                     )
                     m_weights = _reuse_or_align_weights(m_weights, device, check_abi_tensor, aligned_copy)
@@ -1522,6 +1695,7 @@ def bootstrap(runner: Any, config_path: str):
                         ep_world=world,
                         allow_nz=cfg.get("allow_nz") is True,
                         expert_postprocessed=True,
+                        expert_interleave=expert_interleave,
                         validate_variant=False,
                     )
                     mtp_weights = _reuse_or_align_weights(mtp_weights, device, check_abi_tensor, aligned_copy)
@@ -1664,6 +1838,8 @@ def bootstrap(runner: Any, config_path: str):
             fast_full_graph_replay=fast_full_graph_replay,
             status_check_interval=status_check_interval,
             dp_async_status_check=dp_async_status_check,
+            dp_compact_status=dp_compact_status,
+            bypass_single_row_megakernel=bypass_single_row_megakernel,
             mla_require_sync_status=mla_require_sync_status,
         )
         controller.install()

@@ -127,7 +127,7 @@ def _is_nz(tensor):
     return int(torch_npu.get_npu_format(tensor)) == 29
 
 
-def validate_expert_bank(inputs, rank, world, layout, *, shared_width=2048):
+def validate_expert_bank(inputs, rank, world, layout, *, shared_width=2048, expert_interleave: bool = False):
     """Validate the existing BF16/W8A8 expert partition and layout contract."""
     if (
         isinstance(rank, bool)
@@ -139,11 +139,8 @@ def validate_expert_bank(inputs, rank, world, layout, *, shared_width=2048):
         or layout not in ("replicated", "sharded")
     ):
         raise ValueError("invalid expert partition or layout")
-    count = (
-        (rank + 1) * _ROUTED_EXPERTS // world - rank * _ROUTED_EXPERTS // world
-        if layout == "sharded"
-        else _ROUTED_EXPERTS
-    )
+    lo, hi = expert_partition(rank, world, expert_interleave=expert_interleave)
+    count = hi - lo if layout == "sharded" else _ROUTED_EXPERTS
     weight_names = ("expert_weight", "expert_down_weight", "batch_expert_weight", "batch_expert_down_weight")
     scale_names = (
         "expert_channel_scale",
@@ -555,7 +552,7 @@ def check_abi_tensor(value: Any, device: Any, *, allow_expert_view: bool = False
         raise ValueError("tensor must have padded accessible storage")
 
 
-def expert_partition(rank: int, world: int) -> tuple[int, int]:
+def expert_partition(rank: int, world: int, *, expert_interleave: bool = False) -> tuple[int, int]:
     if (
         isinstance(rank, bool)
         or isinstance(world, bool)
@@ -565,7 +562,11 @@ def expert_partition(rank: int, world: int) -> tuple[int, int]:
         or not 0 <= rank < world
     ):
         raise ValueError("invalid expert partition rank/world")
-    return rank * 288 // world, (rank + 1) * 288 // world
+    if expert_interleave:
+        width, extra = divmod(_ROUTED_EXPERTS, world)
+        lo = rank * width + min(rank, extra)
+        return lo, lo + width + (rank < extra)
+    return rank * _ROUTED_EXPERTS // world, (rank + 1) * _ROUTED_EXPERTS // world
 
 
 def expert_mode(inputs: dict[str, Any]) -> str:
@@ -973,8 +974,8 @@ def mla_output_specs(rows: int, *, enable_mhc: bool) -> tuple[tuple[tuple[int, .
     return (
         ((rows, _MODEL_HIDDEN), torch.bfloat16),  # y
         (res_shape, torch.bfloat16),  # ffn_residual
-        ((rows, 4, 1), torch.float32),  # ffn_post
-        ((rows, 4, 4), torch.float32),  # ffn_comb
+        ((rows, 4, 1) if enable_mhc else (1,), torch.float32),  # ffn_post
+        ((rows, 4, 4) if enable_mhc else (1,), torch.float32),  # ffn_comb
         ((rows, 8), torch.int32),  # route_ids
         ((rows, 8), torch.float32),  # route_weights
         ((8,), torch.int32),  # status_out

@@ -229,12 +229,73 @@ def _known_unquantized_expert(layer):
     )
 
 
-def map_static_weights(layer, *, ep_rank, ep_world, allow_nz=False, expert_postprocessed=False):
+def _interleaved_begin(rank: int, world: int, total: int) -> int:
+    width, extra = divmod(total, world)
+    return rank * width + min(rank, extra)
+
+
+def _expert_placement(rank: int, world: int, total: int, *, expert_interleave: bool = False):
+    """Physical interval and logical-to-local checkpoint map for this EP rank."""
+    if expert_interleave:
+        lo = _interleaved_begin(rank, world, total)
+        hi = _interleaved_begin(rank + 1, world, total)
+        return lo, hi, [e // world if e % world == rank else -1 for e in range(total)]
+    lo, hi = rank * total // world, (rank + 1) * total // world
+    return lo, hi, [e - lo if lo <= e < hi else -1 for e in range(total)]
+
+
+def configure_expert_interleave(moe) -> None:
+    """Install N01 placement before vLLM loads both routed weights and scales."""
+    if moe.enable_eplb or moe.n_redundant_experts:
+        raise WeightContractError("expert_interleave requires static EP without redundant experts")
+    rank, world, total = moe.ep_rank, moe.ep_size, moe.n_routed_experts
+    lo, hi, local_slots = _expert_placement(rank, world, total, expert_interleave=True)
+    moe.physical_expert_start, moe.physical_expert_end = lo, hi
+    moe.n_local_physical_experts = hi - lo
+    expert = moe.experts.routed_experts
+    # The registered map aliases ExpertMapManager's weight-loader map. Preserve
+    # that alias and give the ordinary Ascend dispatcher its own physical map.
+    loader_map = expert.ascend_expert_map
+    loader_map.copy_(loader_map.new_tensor(local_slots))
+    physical_ids = [_interleaved_begin(e % world, world, total) + e // world for e in range(total)]
+    expert.register_buffer("expert_dispatch_ids", loader_map.new_tensor(physical_ids), persistent=False)
+    dispatch_map = loader_map.new_full((total,), -1)
+    dispatch_map[lo:hi] = torch.arange(hi - lo, dtype=loader_map.dtype, device=loader_map.device)
+    expert.register_buffer("dispatch_expert_map", dispatch_map, persistent=False)
+
+
+def _validate_expert_placement(moe, ep_rank, ep_world, expert_interleave):
+    if getattr(moe, "enable_eplb", False) or getattr(moe, "n_redundant_experts", 0) != 0:
+        raise WeightContractError("EPLB/redundant experts not mapped")
+    if moe.n_routed_experts != 288 or moe.ep_size != ep_world or moe.ep_rank != ep_rank:
+        raise WeightContractError("model expert count or EP group mismatch")
+    lo, hi, expected = _expert_placement(ep_rank, ep_world, moe.n_routed_experts, expert_interleave=expert_interleave)
+    if (moe.physical_expert_start, moe.physical_expert_end) != (lo, hi):
+        raise WeightContractError("vLLM physical expert ownership differs from MC2 partition")
+    expert = getattr(moe.experts, "routed_experts", None)
+    if expert is None:
+        raise WeightContractError("missing vLLM routed_experts")
+    actual_map = getattr(expert, "ascend_expert_map", None)
+    if actual_map is None:
+        if ep_world != 1:
+            raise WeightContractError("multi-rank EP requires the actual global-to-local expert map")
+    else:
+        if not isinstance(actual_map, torch.Tensor) or actual_map.ndim != 1 or actual_map.numel() != len(expected):
+            raise WeightContractError("invalid vLLM expert placement map")
+        if actual_map.detach().cpu().tolist() != expected:
+            layout = "interleaved" if expert_interleave else "contiguous"
+            raise WeightContractError(f"vLLM expert placement is not the MC2 {layout} expert partition")
+    return expert, hi - lo
+
+
+def map_static_weights(
+    layer, *, ep_rank, ep_world, allow_nz=False, expert_postprocessed=False, expert_interleave: bool = False
+):
     """Map one real backbone KDA/MoE/mHC layer's immutable weights (first, middle, or final).
 
     The caller must explicitly attest vLLM post-load processing is complete.
     Accepts verified BF16 or Ascend W8A8_DYNAMIC INT8 projections and experts,
-    EP-contiguous experts, and no EPLB/PCP/fine-grained projection/sequence
+    contiguous or interleaved experts, and no EPLB/PCP/fine-grained projection/sequence
     parallel. W8A8 uses the official dynamic weight-and-scale semantics (no
     asymmetric static offset).
     When allow_nz=True, non-expert NZ tensors are cast to ND via
@@ -264,13 +325,7 @@ def map_static_weights(layer, *, ep_rank, ep_world, allow_nz=False, expert_postp
     heads = int(attn.local_num_heads)
     if not 1 <= heads <= 64:
         raise WeightContractError("invalid local KDA heads")
-    if getattr(moe, "enable_eplb", False) or getattr(moe, "n_redundant_experts", 0) != 0:
-        raise WeightContractError("EPLB/redundant experts not mapped")
-    if moe.n_routed_experts != 288 or moe.ep_size != ep_world or moe.ep_rank != ep_rank:
-        raise WeightContractError("model expert count or EP group mismatch")
-    lo, hi = ep_rank * 288 // ep_world, (ep_rank + 1) * 288 // ep_world
-    if (moe.physical_expert_start, moe.physical_expert_end) != (lo, hi):
-        raise WeightContractError("vLLM physical expert ownership differs from MC2 contiguous partition")
+    expert, local_count = _validate_expert_placement(moe, ep_rank, ep_world, expert_interleave)
     if moe.shared_experts is None:
         raise WeightContractError("shared expert absent")
     shared = moe.shared_experts
@@ -283,20 +338,6 @@ def map_static_weights(layer, *, ep_rank, ep_world, allow_nz=False, expert_postp
     width = int(gate_up_n // 2)
     if not 1 <= width <= 2048 or width % 128:
         raise WeightContractError("MC2 compact shared width must be 128-aligned, in 1..2048")
-    expert = getattr(moe.experts, "routed_experts", None)
-    if expert is None:
-        raise WeightContractError("missing vLLM routed_experts")
-    actual_map = getattr(expert, "ascend_expert_map", None)
-    if actual_map is None:
-        if ep_world != 1:
-            raise WeightContractError("multi-rank EP requires the actual global-to-local expert map")
-    else:
-        if not isinstance(actual_map, torch.Tensor) or actual_map.ndim != 1 or actual_map.numel() != 288:
-            raise WeightContractError("invalid vLLM expert placement map")
-        observed = actual_map.detach().cpu().tolist()
-        expected = [i - lo if lo <= i < hi else -1 for i in range(288)]
-        if observed != expected:
-            raise WeightContractError("vLLM expert placement is not the MC2 contiguous expert partition")
     expert_weight = _tensor(expert, "w13_weight")
     if expert_weight.dtype == torch.bfloat16:
         if not _known_unquantized_expert(expert):
@@ -305,14 +346,14 @@ def map_static_weights(layer, *, ep_rank, ep_world, allow_nz=False, expert_postp
         routed_up_scale = routed_down_scale = None
     elif expert_weight.dtype == torch.int8 and _dynamic_scheme(expert, "AscendW8A8DynamicFusedMoEMethod"):
         expert_dtype = torch.int8
-        routed_up_scale = _scale(expert, "w13_weight_scale", (hi - lo, 4096), allow_nz=allow_nz)
-        routed_down_scale = _scale(expert, "w2_weight_scale", (hi - lo, 4096), allow_nz=allow_nz)
+        routed_up_scale = _scale(expert, "w13_weight_scale", (local_count, 4096), allow_nz=allow_nz)
+        routed_down_scale = _scale(expert, "w2_weight_scale", (local_count, 4096), allow_nz=allow_nz)
     else:
         raise WeightContractError("routed expert type is not verified BF16 or W8A8_DYNAMIC")
     # vLLM post-load: checkpoint [E,N,K] -> native [E,K,N], ND or BF16/INT8 NZ.
     # Both layouts are passed in their native shape with contiguous strides.
     # Never convert whole expert banks. Keep original weights for prefill.
-    w13, w2 = _expert_weight_pair(expert, (hi - lo, 4096, 4096), (hi - lo, 2048, 4096), expert_dtype)
+    w13, w2 = _expert_weight_pair(expert, (local_count, 4096, 4096), (local_count, 2048, 4096), expert_dtype)
     shared_up, shared_up_scale = _projection_pair(shared.gate_up_proj, width * 2, 4096, allow_nz=allow_nz)
     shared_down, shared_down_scale = _projection_pair(shared.down_proj, 4096, width, allow_nz=allow_nz)
     if shared_up.dtype != expert_dtype or shared_down.dtype != expert_dtype:
@@ -425,6 +466,7 @@ def map_mla_static_weights(
     allow_nz: bool = False,
     expert_postprocessed: bool = False,
     validate_variant: bool = True,
+    expert_interleave: bool = False,
 ):
     """Map one GLM-5.3-Flash NoPE Sparse MLA + MoE layer (backbone mHC OR MTP mtp_block).
 
@@ -454,13 +496,7 @@ def map_mla_static_weights(
     qk_nope = int(attn.qk_nope_head_dim)
     v_dim = int(attn.v_head_dim)
 
-    if getattr(moe, "enable_eplb", False) or getattr(moe, "n_redundant_experts", 0) != 0:
-        raise WeightContractError("EPLB/redundant experts not mapped")
-    if moe.n_routed_experts != 288 or moe.ep_size != ep_world or moe.ep_rank != ep_rank:
-        raise WeightContractError("model expert count or EP group mismatch")
-    lo, hi = ep_rank * 288 // ep_world, (ep_rank + 1) * 288 // ep_world
-    if (moe.physical_expert_start, moe.physical_expert_end) != (lo, hi):
-        raise WeightContractError("vLLM physical expert ownership differs from contiguous EP partition")
+    expert, local_count = _validate_expert_placement(moe, ep_rank, ep_world, expert_interleave)
     if moe.shared_experts is None:
         raise WeightContractError("shared expert absent")
     shared = moe.shared_experts
@@ -470,20 +506,6 @@ def map_mla_static_weights(
     if gate_up.ndim != 2 or gate_up_n % 2 or not 1 <= width <= 2048 or width % 128:
         raise WeightContractError("shared width must be 128-aligned in 1..2048")
 
-    expert = getattr(moe.experts, "routed_experts", None)
-    if expert is None:
-        raise WeightContractError("missing vLLM routed_experts")
-    actual_map = getattr(expert, "ascend_expert_map", None)
-    if actual_map is None:
-        if ep_world != 1:
-            raise WeightContractError("multi-rank EP requires the actual global-to-local expert map")
-    else:
-        if not isinstance(actual_map, torch.Tensor) or actual_map.ndim != 1 or actual_map.numel() != 288:
-            raise WeightContractError("invalid vLLM expert placement map")
-        observed = actual_map.detach().cpu().tolist()
-        expected = [i - lo if lo <= i < hi else -1 for i in range(288)]
-        if observed != expected:
-            raise WeightContractError("vLLM expert placement is not the MC2 contiguous expert partition")
     expert_weight = _tensor(expert, "w13_weight")
     if expert_weight.dtype == torch.bfloat16:
         if not _known_unquantized_expert(expert):
@@ -492,12 +514,12 @@ def map_mla_static_weights(
         routed_up_scale = routed_down_scale = None
     elif expert_weight.dtype == torch.int8 and _dynamic_scheme(expert, "AscendW8A8DynamicFusedMoEMethod"):
         expert_dtype = torch.int8
-        routed_up_scale = _scale(expert, "w13_weight_scale", (hi - lo, 4096), allow_nz=allow_nz)
-        routed_down_scale = _scale(expert, "w2_weight_scale", (hi - lo, 4096), allow_nz=allow_nz)
+        routed_up_scale = _scale(expert, "w13_weight_scale", (local_count, 4096), allow_nz=allow_nz)
+        routed_down_scale = _scale(expert, "w2_weight_scale", (local_count, 4096), allow_nz=allow_nz)
     else:
         raise WeightContractError("routed expert type is not verified BF16 or W8A8_DYNAMIC")
 
-    w13, w2 = _expert_weight_pair(expert, (hi - lo, 4096, 4096), (hi - lo, 2048, 4096), expert_dtype)
+    w13, w2 = _expert_weight_pair(expert, (local_count, 4096, 4096), (local_count, 2048, 4096), expert_dtype)
     shared_up, shared_up_scale = _projection_pair(shared.gate_up_proj, width * 2, 4096, allow_nz=allow_nz)
     shared_down, shared_down_scale = _projection_pair(shared.down_proj, 4096, width, allow_nz=allow_nz)
     if shared_up.dtype != expert_dtype or shared_down.dtype != expert_dtype:

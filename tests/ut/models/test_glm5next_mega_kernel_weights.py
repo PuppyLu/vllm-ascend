@@ -16,6 +16,46 @@ spec.loader.exec_module(module)
 
 
 class WeightTests(unittest.TestCase):
+    def test_default_expert_placement_is_legacy_floor_partition(self):
+        for total, world in ((256, 8), (288, 16), (257, 4)):
+            for rank in range(world):
+                lo, hi = rank * total // world, (rank + 1) * total // world
+                expected = (lo, hi, [e - lo if lo <= e < hi else -1 for e in range(total)])
+                self.assertEqual(module._expert_placement(rank, world, total), expected)
+                self.assertEqual(module._expert_placement(rank, world, total, expert_interleave=False), expected)
+
+    def test_interleave_loader_and_dispatch_are_inverses(self):
+        for total in (256, 288, 259):
+            for world in (2, 4, 8, 16):
+                physical_order = [e for r in range(world) for e in range(r, total, world)]
+                observed = []
+                for rank in range(world):
+                    loader_map = torch.full((total,), -1, dtype=torch.int32)
+                    expert = torch.nn.Module()
+                    expert.register_buffer("ascend_expert_map", loader_map)
+                    moe = SimpleNamespace(
+                        experts=SimpleNamespace(routed_experts=expert),
+                        enable_eplb=False,
+                        n_redundant_experts=0,
+                        n_routed_experts=total,
+                        ep_rank=rank,
+                        ep_size=world,
+                    )
+                    module.configure_expert_interleave(moe)
+                    lo, hi = moe.physical_expert_start, moe.physical_expert_end
+                    self.assertEqual(lo, len(observed))
+                    self.assertEqual(hi - lo, len(range(rank, total, world)))
+                    self.assertEqual(
+                        expert.dispatch_expert_map[expert.expert_dispatch_ids].tolist(), loader_map.tolist()
+                    )
+                    for e, slot in enumerate(loader_map.tolist()):
+                        self.assertEqual(slot, e // world if e % world == rank else -1)
+                        if slot >= 0:
+                            self.assertEqual(expert.expert_dispatch_ids[e], lo + slot)
+                            self.assertEqual(physical_order[lo + slot], e)
+                            observed.append(e)
+                self.assertEqual(observed, physical_order)
+
     def test_native_expert_shares_storage_shape_stride_and_values(self):
         for dtype in (torch.int8, torch.bfloat16):
             for shape in ((2, 4, 4), (2, 3, 4)):

@@ -868,6 +868,22 @@ def test_mla_full_graph_direct_link_custom_op_eviction_and_status_guard():
     assert all(isinstance(t, torch.Tensor) for t in (out_h2, out_r2, out_p2, out_c2))
     assert torch.all(binding.outputs[0] == 3.0)
 
+    # One row is contiguous in both ABIs. All four inputs and outputs alias their bank.
+    single = pool.get_or_create_bucket(1, 0).get_bank(8, 0)
+    one = sess.ensure_geometry(1, stream=None, direct_prev_bank=single, max_kv_blocks=16, max_idx_blocks=16)
+    for idx, src, dst in zip(
+        (37, 15, 17, 18), (one.x_buf, one.residual_buf, one.post_h_post_buf, one.post_h_res_buf), one.outputs
+    ):
+        assert src.data_ptr() == single.non_status[idx].data_ptr()
+        assert dst.data_ptr() == one.bank.non_status[idx].data_ptr()
+        assert src.is_contiguous() and dst.is_contiguous()
+    single.non_status[17][:, :4].fill_(0.75)
+    single.non_status[18][:, :16].fill_(0.125)
+    sess.run_binding(one, copy_outputs_to_bank_padded=True)
+    assert torch.all(one.bank.non_status[17][:, :4] == 0.75)
+    assert torch.all(one.bank.non_status[18][:, :16] == 0.125)
+    assert not one.bank.non_status[17][:, 4:].any() and not one.bank.non_status[18][:, 16:].any()
+
     # 2. Growing max_kv_blocks creates a distinct cached binding; pool eviction closes evicted handles!
     active_plan[0] = None
     b_wide = sess.ensure_geometry(4, stream=None, max_kv_blocks=64, max_idx_blocks=64)

@@ -649,16 +649,14 @@ def _expert_hash_view(inputs: dict[str, Any], name: str) -> torch.Tensor:
 
 
 def tensor_sha256(named_tensors) -> bytes:
-    """Hash named tensors in bounded CPU chunks without materializing NZ or transposed banks."""
+    """Hash named tensors in bounded CPU chunks, casting FRACTAL_NZ to ND on device first."""
     digest = hashlib.sha256()
 
     def iter_chunks(val: torch.Tensor, elem_limit: int):
         if is_fractal_nz(val):
-            if val.ndim == 3:
-                yield from val.unbind(0)
-            else:
-                yield val
-            return
+            import torch_npu
+
+            val = torch_npu.npu_format_cast(val, 2)
         if val.numel() <= elem_limit:
             yield val
         elif val.is_contiguous():

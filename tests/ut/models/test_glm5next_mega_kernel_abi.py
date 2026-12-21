@@ -176,6 +176,27 @@ class MegaKernelAbiTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "same BF16 or FP32"):
             abi.validate_expert_bank(values, 0, 8, "sharded", shared_width=width)
 
+    def test_tensor_sha256_casts_fractal_nz_to_nd_before_cpu_copy(self):
+        import sys
+        from types import SimpleNamespace
+
+        src = torch.arange(2 * 4 * 4, dtype=torch.int8).reshape(2, 4, 4)
+        expected = abi.tensor_sha256([("w", src)])
+        cast_calls = []
+
+        def fake_cast(val, fmt):
+            cast_calls.append((tuple(val.shape), fmt))
+            return val.clone()
+
+        fake_npu = SimpleNamespace(npu_format_cast=fake_cast)
+        with (
+            patch.object(abi, "is_fractal_nz", return_value=True),
+            patch.dict(sys.modules, {"torch_npu": fake_npu}),
+        ):
+            actual = abi.tensor_sha256([("w", src)])
+        self.assertEqual(actual, expected)
+        self.assertEqual(cast_calls, [((2, 4, 4), 2)])
+
 
 if __name__ == "__main__":
     unittest.main()

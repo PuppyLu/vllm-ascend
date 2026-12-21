@@ -683,7 +683,7 @@ def bootstrap(runner: Any, config_path: str):
                 raise ValueError(
                     f"MegaKernel does not support fine-grained shared_expert_tensor_parallel_size={fg_shared_tp}"
                 )
-        replicate_shared = _opt_bool(cfg, "replicate_shared_experts", False) and tp_size > 1
+        replicate_shared = _opt_bool(cfg, "replicate_shared_experts", True) and tp_size > 1
         expected_protocol = PADDING_PROTOCOL if tp_size == 1 else NATIVE_SHARED_PROTOCOL
         expected_stage = 25 if tp_size == 1 else 28
         shared_tp_sharded = tp_size > 1 and not replicate_shared

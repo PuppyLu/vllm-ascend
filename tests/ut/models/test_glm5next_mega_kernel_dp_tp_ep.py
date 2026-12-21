@@ -432,6 +432,7 @@ def _run_bootstrap_simulation(
     enforce_eager: bool = False,
     fast_full_graph_replay: bool = True,
     dp_async_status_check: bool | None = None,
+    replicate_shared_experts: bool | None = None,
     bench_layer: int | None = None,
     mla_prepare_fn: Any = _DEFAULT_MLA_PREPARE,
     peer_mla_expert_contract: tuple[Any, ...] | None = None,
@@ -476,10 +477,10 @@ def _run_bootstrap_simulation(
     head_digests[tp_rank] = _ABI.tensor_sha256(
         [(n, mapped_w[n]) for n in _ABI.MODEL_FIELDS if n in _ABI.HEAD_FIELDS and mapped_w.get(n) is not None]
     ).hex()
-    shared_digests = ["2" * 64] * tp_size
-    shared_digests[tp_rank] = _ABI.tensor_sha256(
+    shared_digest = _ABI.tensor_sha256(
         [(n, mapped_w[n]) for n in _ABI.MODEL_FIELDS if n in _ABI.SHARED_FIELDS and mapped_w.get(n) is not None]
     ).hex()
+    shared_digests = [shared_digest] * tp_size
     attrs = _MODS["mega_kernel_manifest"].model_attributes(
         kda_layer, world, stage_limit=expected_stage, tp_size=tp_size
     )
@@ -525,6 +526,8 @@ def _run_bootstrap_simulation(
         cfg_dict["expert_interleave"] = True
     if dp_async_status_check is not None:
         cfg_dict["dp_async_status_check"] = dp_async_status_check
+    if replicate_shared_experts is not None:
+        cfg_dict["replicate_shared_experts"] = replicate_shared_experts
     if bench_layer is not None:
         cfg_dict["single_layer_benchmark"] = {
             "layer": bench_layer,
@@ -610,6 +613,11 @@ def _run_bootstrap_simulation(
             for r in range(world):
                 out_list[r] = obj
 
+    def _all_gather(out_list, tensor, group=None):
+        del group
+        for dst in out_list:
+            dst.copy_(tensor)
+
     def _all_reduce(tensor, op=None, group=None):
         del op
         if group in group_ranks:
@@ -663,6 +671,7 @@ def _run_bootstrap_simulation(
             patch.object(_BOOTSTRAP.dist, "get_process_group_ranks", side_effect=lambda g: group_ranks[g]),
             patch.object(_BOOTSTRAP.dist, "new_group", side_effect=_new_group),
             patch.object(_BOOTSTRAP.dist, "all_gather_object", side_effect=_all_gather_object),
+            patch.object(_BOOTSTRAP.dist, "all_gather", side_effect=_all_gather),
             patch.object(_BOOTSTRAP.dist, "all_reduce", side_effect=_all_reduce),
             patch.object(
                 _BOOTSTRAP,
@@ -713,9 +722,9 @@ def test_bootstrap_dp2_tp8_ep16_with_mla_and_mtp_takeover(tmp_path: Path):
     kda_sess, mla_sess, mtp_sess = runner._megakernel_sessions
     assert kda_sess.stage_limit == 28
     assert kda_sess.protocol == _ABI.NATIVE_SHARED_PROTOCOL
-    assert kda_sess.config.shared_tp_sharded is True
+    assert kda_sess.config.shared_tp_sharded is False
     assert kda_sess.config.native_shared is True
-    assert kda_sess.config.propagation_rounds == _COLLECTIVES.admission_control(1, 8, True)
+    assert kda_sess.config.propagation_rounds == _COLLECTIVES.admission_control(1, 8, True, replicated_shared=True)
     assert kda_sess.config.local_head_range == (6, 8)  # 16 heads / 8 TP = 2 heads/rank, tp_rank=3 -> [6, 8)
     assert kda_sess.config.ep_rank == 11
     # Alternating backbone ordinals enable ping-pong direct_link between KDA(0) and MLA(3)
@@ -766,6 +775,21 @@ def test_bootstrap_dp2_tp8_ep16_with_mla_and_mtp_takeover(tmp_path: Path):
             cudagraph_mode_name="NONE",
             enforce_eager=True,
         )
+
+    # Explicit opt-out restores TP-sharded shared experts when requested
+    _, runner_shtp, _, _ = _run_bootstrap_simulation(
+        tmp_path,
+        world=16,
+        tp_size=8,
+        rank=11,
+        enable_mla=False,
+        cudagraph_mode_name="NONE",
+        enforce_eager=True,
+        replicate_shared_experts=False,
+    )
+    shtp_sess = runner_shtp._megakernel_sessions[0]
+    assert shtp_sess.config.shared_tp_sharded is True
+    assert shtp_sess.config.propagation_rounds == _COLLECTIVES.admission_control(1, 8, True, replicated_shared=False)
 
     # Explicit opt-out keeps strict synchronous per-step status checks under fast_full_graph_replay=True
     _, runner_sync, _, _ = _run_bootstrap_simulation(

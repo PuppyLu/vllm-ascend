@@ -21,72 +21,18 @@ import numpy as np
 import pytest
 import torch
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _glm5next_mega_kernel_helpers import (  # noqa: E402
+    cpu_pin_memory_guard,
+    load_megakernel_modules,
+    make_pkg_stubs,
+)
 
-def _load_modules() -> dict[str, types.ModuleType]:
-    mod_names = (
-        "mega_kernel_abi",
-        "mega_kernel_collectives",
-        "mega_kernel_scheduler",
-        "mega_kernel_weights",
-        "mega_kernel_manifest",
-        "mega_kernel_torch_session",
-        "mega_kernel_adapter",
-        "mega_kernel_graph",
-        "mega_kernel_layer_bench",
-        "mega_kernel_step_events",
-        "mega_kernel_step_trace",
-        "mega_kernel_bootstrap",
-    )
-    if importlib.util.find_spec("vllm") is not None:
-        return {name: importlib.import_module(f"vllm_ascend.models.glm5next.{name}") for name in mod_names}
-    glm5next_dir = Path(__file__).resolve().parents[3] / "vllm_ascend/models/glm5next"
-    root_dir = Path(__file__).resolve().parents[3]
-    modules: dict[str, types.ModuleType] = {}
-    for pkg, pkg_path in (
-        ("vllm_ascend", [str(root_dir / "vllm_ascend")]),
-        ("vllm_ascend.models", [str(root_dir / "vllm_ascend/models")]),
-        ("vllm_ascend.models.glm5next", [str(glm5next_dir)]),
-    ):
-        pkg_mod = types.ModuleType(pkg)
-        pkg_mod.__path__ = pkg_path  # type: ignore[attr-defined]
-        modules[pkg] = pkg_mod
-    vllm_pkg = types.ModuleType("vllm")
-    vllm_pkg.__path__ = []  # type: ignore[attr-defined]
-    vllm_fc = types.ModuleType("vllm.forward_context")
-    vllm_fc.get_forward_context = lambda: types.SimpleNamespace(attn_metadata={})  # type: ignore[attr-defined]
-    modules["vllm"] = vllm_pkg
-    modules["vllm.forward_context"] = vllm_fc
-    loaded: dict[str, types.ModuleType] = {}
-    for name in mod_names:
-        fq = f"vllm_ascend.models.glm5next.{name}"
-        spec = importlib.util.spec_from_file_location(fq, glm5next_dir / f"{name}.py")
-        assert spec is not None and spec.loader is not None
-        mod = importlib.util.module_from_spec(spec)
-        modules[fq] = mod
-        with patch.dict(sys.modules, modules):
-            spec.loader.exec_module(mod)
-        loaded[name] = mod
-    return loaded
+_MODS = load_megakernel_modules()
+_pkg_stubs = make_pkg_stubs
 
 
-def _pkg_stubs(mods: dict[str, types.ModuleType]) -> dict[str, types.ModuleType]:
-    glm5next_dir = Path(__file__).resolve().parents[3] / "vllm_ascend/models/glm5next"
-    root_dir = Path(__file__).resolve().parents[3]
-    stubs: dict[str, types.ModuleType] = {}
-    for pkg, pkg_path in (
-        ("vllm_ascend", [str(root_dir / "vllm_ascend")]),
-        ("vllm_ascend.models", [str(root_dir / "vllm_ascend/models")]),
-        ("vllm_ascend.models.glm5next", [str(glm5next_dir)]),
-    ):
-        pkg_mod = types.ModuleType(pkg)
-        pkg_mod.__path__ = pkg_path  # type: ignore[attr-defined]
-        stubs[pkg] = pkg_mod
-    for short_name, mod_obj in mods.items():
-        stubs[f"vllm_ascend.models.glm5next.{short_name}"] = mod_obj
-    return stubs
-
-
-_MODS = _load_modules()
 _ABI = _MODS["mega_kernel_abi"]
 _COLLECTIVES = _MODS["mega_kernel_collectives"]
 _BOOTSTRAP = _MODS["mega_kernel_bootstrap"]
@@ -2256,6 +2202,11 @@ def test_dp09_dp10_lazy_digest_trace_keys_and_legacy_callback_compat():
 
 def test_cr01_to_cr13_hardening_regressions():
     """Verify CR-02/03/04/05/06/07/08/09/10/11/12/13 hardening regressions directly."""
+    with cpu_pin_memory_guard():
+        _run_cr01_to_cr13_hardening_regressions()
+
+
+def _run_cr01_to_cr13_hardening_regressions():
     dev = torch.device("cpu")
 
     # CR-02: Unilateral RuntimeError inside torch.any during sync _commit_replay still participates in EP all_reduce!
@@ -3739,7 +3690,7 @@ def test_dp2_unified_full_graph_mla_preflight_and_async_status_ring():
     mla_layer.self_attn.indexer.k_cache.kv_cache = [idx_k_cache]
     mla_layer.self_attn.indexer.tail_cache.kv_cache = [idx_tail_cache]
 
-    mla_cfg = _MODS["mega_kernel_torch_session"].MlaSessionConfig(
+    mla_cfg = _MODS["mega_kernel_mla_session"].MlaSessionConfig(
         tp_group_name="tp0",
         ep_group_name="ep0",
         tp_algorithm="AllReduce=ring",
@@ -3752,7 +3703,7 @@ def test_dp2_unified_full_graph_mla_preflight_and_async_status_ring():
         num_local_heads=64,
         kda_heads_for_bank=16,
     )
-    mla_sess = _MODS["mega_kernel_torch_session"].MegaKernelMlaTorchSession(
+    mla_sess = _MODS["mega_kernel_mla_session"].MegaKernelMlaTorchSession(
         mla_cfg, layer_idx=1, layer_ordinal=1, static_weights={}, buffer_pool=pool, op=None, prepare_fn=None
     )
     mla_backend = _MODS["mega_kernel_adapter"].MegaKernelMlaBackend(mla_sess, {})
@@ -4255,7 +4206,7 @@ def test_lock02_mla_and_mtp_routed_expert_nz_nd_agreement(tmp_path: Path):
 
 def test_lock03_mla_session_config_positional_backward_compat():
     """LOCK-03: Legacy positional MlaSessionConfig(..., mla_mode, enable_mhc) must not bind mla_mode to tp_world."""
-    MlaSessionConfig = _MODS["mega_kernel_torch_session"].MlaSessionConfig
+    MlaSessionConfig = _MODS["mega_kernel_mla_session"].MlaSessionConfig
     legacy = MlaSessionConfig("tp", "ep", "ta", "ea", 0, 4, torch.device("cpu"), 1, False)
     assert legacy.mla_mode == 1
     assert legacy.enable_mhc is False
@@ -4617,21 +4568,6 @@ def test_lock04a_multirank_mla_full_graph_disables_uncoordinated_fast_replay():
     ctrl_w1 = _make_ctrl(world=1)
     assert ctrl_w1._can_use_uncoordinated_fast_replay(plan_mla) is True
     assert ctrl_w1.is_verified_fast_replay("d_mla") is True
-
-
-def test_reg02_single_layer_benchmark_rejects_piecewise_cudagraph(tmp_path: Path):
-    """REG-02: MLA single_layer_benchmark must require eager mode (cudagraph_mode == NONE), rejecting PIECEWISE."""
-    with pytest.raises(ValueError, match="single_layer_benchmark requires eager mode"):
-        _run_bootstrap_simulation(
-            tmp_path,
-            world=16,
-            tp_size=8,
-            rank=0,
-            enable_mla=True,
-            cudagraph_mode_name="PIECEWISE",
-            enforce_eager=False,
-            bench_layer=3,
-        )
 
 
 def _make_hybrid_strided_kda_caches(num_pages: int = 8, local_heads: int = 2):

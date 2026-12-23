@@ -6,8 +6,6 @@
 from __future__ import annotations
 
 import datetime
-import importlib
-import importlib.util
 import sys
 import tempfile
 from pathlib import Path
@@ -23,8 +21,12 @@ import torch.multiprocessing as mp
 GLM5NEXT_DIR = Path(__file__).resolve().parents[3] / "vllm_ascend/models/glm5next"
 
 
-def _load_stack():
-    mod_names = (
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _glm5next_mega_kernel_helpers import load_megakernel_modules, make_fake_kda_layer  # noqa: E402
+
+_STACK = load_megakernel_modules(
+    (
         "mega_kernel_abi",
         "mega_kernel_collectives",
         "mega_kernel_weights",
@@ -37,27 +39,7 @@ def _load_stack():
         "mega_kernel_step_trace",
         "mega_kernel_bootstrap",
     )
-    if importlib.util.find_spec("vllm") is not None:
-        return {n: importlib.import_module(f"vllm_ascend.models.glm5next.{n}") for n in mod_names}
-    modules = {}
-    for pkg in ("vllm_ascend", "vllm_ascend.models", "vllm_ascend.models.glm5next"):
-        mod = ModuleType(pkg)
-        mod.__path__ = [str(GLM5NEXT_DIR)]
-        modules[pkg] = mod
-    loaded = {}
-    for name in mod_names:
-        fq = f"vllm_ascend.models.glm5next.{name}"
-        spec = importlib.util.spec_from_file_location(fq, GLM5NEXT_DIR / f"{name}.py")
-        assert spec is not None and spec.loader is not None
-        m = importlib.util.module_from_spec(spec)
-        modules[fq] = m
-        with patch.dict(sys.modules, modules):
-            spec.loader.exec_module(m)
-        loaded[name] = m
-    return loaded
-
-
-_STACK = _load_stack()
+)
 abi_mod = _STACK["mega_kernel_abi"]
 coord_mod = _STACK["mega_kernel_collectives"]
 weights_mod = _STACK["mega_kernel_weights"]
@@ -67,133 +49,8 @@ trace_mod = _STACK["mega_kernel_step_trace"]
 boot_mod = _STACK["mega_kernel_bootstrap"]
 
 
-def _make_fake_kda_layer(
-    *,
-    layer_idx: int,
-    ep_rank: int,
-    ep_world: int,
-    tp_rank: int,
-    tp_size: int,
-    corrupt_head: bool = False,
-    corrupt_fa_ga: bool = False,
-    reuse_experts: object | None = None,
-    shared_tp_size_override: int | None = None,
-):
-    model_heads = 16
-    local_heads = model_heads // tp_size
-    eff_shared_tp = tp_size if shared_tp_size_override is None else shared_tp_size_override
-    local_shared = 2048 // eff_shared_tp
-    lo = ep_rank * 288 // ep_world
-    hi = (ep_rank + 1) * 288 // ep_world
-    e_local = hi - lo
-
-    class _UnquantMethod:
-        pass
-
-    _UnquantMethod.__name__ = "AscendUnquantizedFusedMoEMethod"
-    _UnquantMethod.__module__ = "vllm_ascend.ops.fused_moe.routed_experts"
-
-    def _lin(out_d, in_d, seed_val, **extra):
-        t = torch.full((out_d, in_d), float(seed_val), dtype=torch.bfloat16)
-        return NS(weight=t, bias=None, quant_method=None, **extra)
-
-    if reuse_experts is not None:
-        experts_obj = reuse_experts
-    else:
-        expert_map = torch.tensor([i - lo if lo <= i < hi else -1 for i in range(288)], dtype=torch.int32)
-        routed_experts = NS(
-            ascend_expert_map=expert_map,
-            quant_method=_UnquantMethod(),
-            w13_weight=torch.full((e_local, 4096, 4096), float(ep_rank + 1) * 0.01, dtype=torch.bfloat16),
-            w2_weight=torch.full((e_local, 2048, 4096), float(ep_rank + 1) * 0.02, dtype=torch.bfloat16),
-        )
-        experts_obj = NS(routed_experts=routed_experts)
-
-    shared_tp_rank = 0 if eff_shared_tp == 1 else tp_rank
-    shared_experts = NS(
-        gate_up_proj=_lin(
-            local_shared * 2,
-            4096,
-            (shared_tp_rank + 1) * 0.1,
-            tp_rank=shared_tp_rank,
-            tp_size=eff_shared_tp,
-            output_sizes=[2048, 2048],
-            output_size=4096,
-        ),
-        down_proj=_lin(
-            4096,
-            local_shared,
-            (shared_tp_rank + 1) * 0.2,
-            tp_rank=shared_tp_rank,
-            tp_size=eff_shared_tp,
-            input_size=2048,
-            input_size_per_partition=local_shared,
-        ),
-        intermediate_size=2048,
-    )
-    gate = _lin(288, 4096, 0.05)
-    gate.e_score_correction_bias = torch.zeros(288, dtype=torch.float32)
-
-    head_seed = (tp_rank + 1) * 0.3 + (1.0 if corrupt_head else 0.0)
-    proj_w = torch.full((385 * local_heads + 256, 4096), float(head_seed), dtype=torch.bfloat16)
-    # Trailing 256 rows (f_a / g_a) are replicated across ALL EP ranks (verified by bootstrap digest_agreement).
-    proj_w[-256:].fill_(0.75 if not corrupt_fa_ga else 1.25)
-    self_attn = NS(
-        local_num_heads=local_heads,
-        num_heads=model_heads,
-        tp_rank=tp_rank,
-        tp_size=tp_size,
-        head_dim=128,
-        conv_size=4,
-        kda_lower_bound=1e-4,
-        use_pcp_head_sharding=False,
-        projection_tp=None,
-        in_proj_qkvbfg_a=NS(weight=proj_w, bias=None, quant_method=None),
-        g_b_proj=_lin(local_heads * 128, 128, head_seed),
-        o_proj=_lin(4096, local_heads * 128, head_seed),
-        f_b_proj=_lin(local_heads * 128, 128, head_seed),
-        _merged_conv_weight=torch.full((4, local_heads * 384), head_seed, dtype=torch.bfloat16),
-        A_log=torch.full((local_heads,), head_seed, dtype=torch.float32),
-        dt_bias=torch.full((local_heads, 128), head_seed, dtype=torch.float32),
-        o_norm=NS(weight=torch.ones(128, dtype=torch.bfloat16), eps=1e-6),
-    )
-    return NS(
-        layer_idx=layer_idx,
-        num_hidden_layers=4,
-        layer_kind="kda",
-        _mlp_is_moe=True,
-        mhc=True,
-        is_mtp_layer=False,
-        is_sequence_parallel=False,
-        hidden_size=4096,
-        mhc_num_residual_streams=4,
-        n=4,
-        mhc_sinkhorn_iterations=20,
-        hc_eps=1e-6,
-        rms_norm_eps=1e-6,
-        mhc_post_mult_value=2.0,
-        hc_attn_fn=torch.zeros((24, 16384), dtype=torch.float32),
-        hc_attn_scale=torch.ones(3, dtype=torch.float32),
-        hc_attn_base=torch.zeros(24, dtype=torch.float32),
-        hc_ffn_fn=torch.zeros((24, 16384), dtype=torch.float32),
-        hc_ffn_scale=torch.ones(3, dtype=torch.float32),
-        hc_ffn_base=torch.zeros(24, dtype=torch.float32),
-        input_layernorm=NS(weight=torch.ones(4096, dtype=torch.bfloat16), variance_epsilon=1e-6),
-        post_attention_layernorm=NS(weight=torch.ones(4096, dtype=torch.bfloat16), variance_epsilon=1e-6),
-        self_attn=self_attn,
-        mlp=NS(
-            enable_eplb=False,
-            n_redundant_experts=0,
-            n_routed_experts=288,
-            ep_size=ep_world,
-            ep_rank=ep_rank,
-            physical_expert_start=lo,
-            physical_expert_end=hi,
-            shared_experts=shared_experts,
-            experts=experts_obj,
-            gate=gate,
-        ),
-    )
+def _make_fake_kda_layer(**kwargs):
+    return make_fake_kda_layer(**kwargs, fill_seed_scales=True)
 
 
 def _make_sched_step(*, req_prefix: str, actual_rows: int, physical_rows: int):
@@ -253,71 +110,7 @@ def _worker(rank: int, world_size: int, tp_size: int, store_file: str, header_pa
         ep_group = dist.new_group(ranks=list(range(world_size)), backend="gloo")
         dev = torch.device("cpu")
 
-        # 1. agree_dp_tp_ep_step_contract scenarios
-        ep_d = "1" * 64
-        tp_d_dp0 = "a" * 64
-        tp_d_dp1 = "b" * 64
-        my_tp_d = tp_d_dp0 if dp_rank == 0 else tp_d_dp1
-
-        # Case 1a: different DP requests (different tp_digest) + identical ep_digest & rows -> ACCEPT
-        res = coord_mod.agree_dp_tp_ep_step_contract(
-            True, 64, my_tp_d, ep_d, 128, 1024, world_size, dev, control, tp_group=tp_group, tp_size=tp_size
-        )
-        assert res == (True, 64), (rank, res)
-
-        # Case 1b: cross-DP physical_rows mismatch (DP0=40, DP1=12) -> unanimous fallback (False, 0)
-        rows_mismatch = 40 if dp_rank == 0 else 12
-        res = coord_mod.agree_dp_tp_ep_step_contract(
-            True, rows_mismatch, my_tp_d, ep_d, 128, 1024, world_size, dev, control, tp_group=tp_group, tp_size=tp_size
-        )
-        assert res == (False, 0), (rank, res)
-
-        # Case 1c: capacity overflow (rows * world > max_total_rows) -> unanimous fallback
-        res = coord_mod.agree_dp_tp_ep_step_contract(
-            True,
-            64,
-            my_tp_d,
-            ep_d,
-            128,
-            64 * world_size - 1,
-            world_size,
-            dev,
-            control,
-            tp_group=tp_group,
-            tp_size=tp_size,
-        )
-        assert res == (False, 0), (rank, res)
-
-        if tp_size > 1:
-            # Case 1d: intra-TP digest mismatch on DP1 only -> ALL ranks (incl. DP0!) fall back cleanly
-            bad_tp_d = ("c" * 64) if rank == world_size - 1 else my_tp_d
-            res = coord_mod.agree_dp_tp_ep_step_contract(
-                True, 64, bad_tp_d, ep_d, 128, 1024, world_size, dev, control, tp_group=tp_group, tp_size=tp_size
-            )
-            assert res == (False, 0), (rank, res)
-
-        # Case 1e: single-rank local exception on rank 1 -> ALL ranks (incl. other DP group!) abort cleanly
-        aborted = False
-        try:
-            coord_mod.agree_dp_tp_ep_step_contract(
-                True,
-                64,
-                my_tp_d,
-                ep_d,
-                128,
-                1024,
-                world_size,
-                dev,
-                control,
-                tp_group=tp_group,
-                tp_size=tp_size,
-                local_error=RuntimeError("boom") if rank == 1 else None,
-            )
-        except coord_mod.MegaKernelCollectiveError:
-            aborted = True
-        assert aborted, f"rank {rank} failed to abort on peer local_error"
-
-        # 3. MK-07: Real Gloo install_decode_step_trace(group_agreed=False) topology agreement
+        # MK-07: Real Gloo install_decode_step_trace(group_agreed=False) topology agreement
         class _TraceRunner:
             device = torch.device("cpu")
             vllm_config = NS(

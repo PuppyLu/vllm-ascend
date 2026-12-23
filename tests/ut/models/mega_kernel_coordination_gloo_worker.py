@@ -4,7 +4,6 @@
 """Exercise layer preflight consensus with real multi-process Gloo collectives."""
 
 import datetime
-import importlib.util
 import sys
 import tempfile
 from pathlib import Path
@@ -19,41 +18,26 @@ import torch.multiprocessing as mp
 GLM5NEXT_DIR = Path(__file__).resolve().parents[3] / "vllm_ascend/models/glm5next"
 
 
-def _load_stack():
-    if importlib.util.find_spec("vllm") is not None:
-        return (
-            importlib.import_module("vllm_ascend.models.glm5next.mega_kernel_abi"),
-            importlib.import_module("vllm_ascend.models.glm5next.mega_kernel_collectives"),
-            importlib.import_module("vllm_ascend.models.glm5next.mega_kernel_weights"),
-            importlib.import_module("vllm_ascend.models.glm5next.mega_kernel_torch_session"),
-            importlib.import_module("vllm_ascend.models.glm5next.mega_kernel_adapter"),
-            importlib.import_module("vllm_ascend.models.glm5next.mega_kernel_scheduler"),
-        )
-    modules = {}
-    for pkg in ("vllm_ascend", "vllm_ascend.models", "vllm_ascend.models.glm5next"):
-        mod = ModuleType(pkg)
-        mod.__path__ = [str(GLM5NEXT_DIR)]
-        modules[pkg] = mod
-    loaded = []
-    for name in (
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _glm5next_mega_kernel_helpers import load_megakernel_modules  # noqa: E402
+
+_MODS = load_megakernel_modules(
+    (
         "mega_kernel_abi",
         "mega_kernel_collectives",
         "mega_kernel_weights",
         "mega_kernel_torch_session",
         "mega_kernel_adapter",
         "mega_kernel_scheduler",
-    ):
-        fq = f"vllm_ascend.models.glm5next.{name}"
-        spec = importlib.util.spec_from_file_location(fq, GLM5NEXT_DIR / f"{name}.py")
-        m = importlib.util.module_from_spec(spec)
-        modules[fq] = m
-        with patch.dict(sys.modules, modules):
-            spec.loader.exec_module(m)
-        loaded.append(m)
-    return tuple(loaded)
-
-
-abi, coord, weights_mod, session_mod, adapter, scheduler = _load_stack()
+    )
+)
+abi = _MODS["mega_kernel_abi"]
+coord = _MODS["mega_kernel_collectives"]
+weights_mod = _MODS["mega_kernel_weights"]
+session_mod = _MODS["mega_kernel_torch_session"]
+adapter = _MODS["mega_kernel_adapter"]
+scheduler = _MODS["mega_kernel_scheduler"]
 
 
 def check_final_output_coordination(rank, world_size):

@@ -132,52 +132,16 @@ def _runtime_stubs(
     return stubs
 
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _glm5next_mega_kernel_helpers import load_megakernel_modules  # noqa: E402
+
+
 def _load_megakernel_modules() -> dict[str, ModuleType]:
-    if importlib.util.find_spec("vllm") is not None:
-        return {
-            name: importlib.import_module(f"vllm_ascend.models.glm5next.{name}")
-            for name in (
-                "mega_kernel_abi",
-                "mega_kernel_collectives",
-                "mega_kernel_weights",
-                "mega_kernel_scheduler",
-                "mega_kernel_torch_session",
-                "mega_kernel_adapter",
-                "mega_kernel_graph",
-                "mega_kernel_step_events",
-                "mega_kernel_step_trace",
-                "mega_kernel_bootstrap",
-            )
-        }
-    modules: dict[str, ModuleType] = {}
-    for pkg in ("vllm_ascend", "vllm_ascend.models", "vllm_ascend.models.glm5next"):
-        mod = ModuleType(pkg)
-        mod.__path__ = [str(GLM5NEXT_DIR)]
-        modules[pkg] = mod
-    modules.update(_runtime_stubs())
-    names = (
-        "mega_kernel_abi",
-        "mega_kernel_collectives",
-        "mega_kernel_weights",
-        "mega_kernel_scheduler",
-        "mega_kernel_torch_session",
-        "mega_kernel_adapter",
-        "mega_kernel_graph",
-        "mega_kernel_step_events",
-        "mega_kernel_step_trace",
-        "mega_kernel_bootstrap",
-    )
-    loaded_by_short: dict[str, ModuleType] = {}
-    for mod_name in names:
-        fq = f"vllm_ascend.models.glm5next.{mod_name}"
-        spec = importlib.util.spec_from_file_location(fq, GLM5NEXT_DIR / f"{mod_name}.py")
-        assert spec is not None and spec.loader is not None
-        loaded = importlib.util.module_from_spec(spec)
-        modules[fq] = loaded
-        with patch.dict(sys.modules, modules):
-            spec.loader.exec_module(loaded)
-        loaded_by_short[mod_name] = loaded
-    return loaded_by_short
+    if "vllm" not in sys.modules and importlib.util.find_spec("vllm") is not None:
+        return load_megakernel_modules()
+    with patch.dict(sys.modules, _runtime_stubs()):
+        return load_megakernel_modules()
 
 
 MODS = _load_megakernel_modules()

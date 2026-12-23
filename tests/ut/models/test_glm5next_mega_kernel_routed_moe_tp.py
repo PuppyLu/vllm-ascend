@@ -6,8 +6,6 @@
 from __future__ import annotations
 
 import ast
-import importlib
-import importlib.util
 import json
 import sys
 import types
@@ -19,52 +17,14 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _glm5next_mega_kernel_helpers import load_megakernel_modules, make_pkg_stubs  # noqa: E402
 
-def _load_modules() -> dict[str, types.ModuleType]:
-    mod_names = (
-        "mega_kernel_abi",
-        "mega_kernel_collectives",
-        "mega_kernel_scheduler",
-        "mega_kernel_weights",
-        "mega_kernel_manifest",
-        "mega_kernel_torch_session",
-        "mega_kernel_adapter",
-        "mega_kernel_graph",
-        "mega_kernel_bootstrap",
-    )
-    if importlib.util.find_spec("vllm") is not None:
-        return {name: importlib.import_module(f"vllm_ascend.models.glm5next.{name}") for name in mod_names}
-    root_dir = Path(__file__).resolve().parents[3]
-    glm5next_dir = root_dir / "vllm_ascend/models/glm5next"
-    modules: dict[str, types.ModuleType] = {}
-    for pkg, pkg_path in (
-        ("vllm_ascend", [str(root_dir / "vllm_ascend")]),
-        ("vllm_ascend.models", [str(root_dir / "vllm_ascend/models")]),
-        ("vllm_ascend.models.glm5next", [str(glm5next_dir)]),
-    ):
-        pkg_mod = types.ModuleType(pkg)
-        pkg_mod.__path__ = pkg_path  # type: ignore[attr-defined]
-        modules[pkg] = pkg_mod
-    vllm_pkg = types.ModuleType("vllm")
-    vllm_pkg.__path__ = []  # type: ignore[attr-defined]
-    vllm_fc = types.ModuleType("vllm.forward_context")
-    vllm_fc.get_forward_context = lambda: SimpleNamespace(attn_metadata={})  # type: ignore[attr-defined]
-    modules["vllm"] = vllm_pkg
-    modules["vllm.forward_context"] = vllm_fc
-    loaded: dict[str, types.ModuleType] = {}
-    for name in mod_names:
-        fq = f"vllm_ascend.models.glm5next.{name}"
-        spec = importlib.util.spec_from_file_location(fq, glm5next_dir / f"{name}.py")
-        assert spec is not None and spec.loader is not None
-        mod = importlib.util.module_from_spec(spec)
-        modules[fq] = mod
-        with patch.dict(sys.modules, modules):
-            spec.loader.exec_module(mod)
-        loaded[name] = mod
-    return loaded
+_MODS = load_megakernel_modules()
+_PKG_STUBS = make_pkg_stubs
 
 
-_MODS = _load_modules()
 _ABI = _MODS["mega_kernel_abi"]
 _COLLECTIVES = _MODS["mega_kernel_collectives"]
 _WEIGHTS = _MODS["mega_kernel_weights"]
@@ -75,20 +35,7 @@ _BOOTSTRAP = _MODS["mega_kernel_bootstrap"]
 
 
 def _pkg_stubs() -> dict[str, types.ModuleType]:
-    root_dir = Path(__file__).resolve().parents[3]
-    glm5next_dir = root_dir / "vllm_ascend/models/glm5next"
-    stubs: dict[str, types.ModuleType] = {}
-    for pkg, pkg_path in (
-        ("vllm_ascend", [str(root_dir / "vllm_ascend")]),
-        ("vllm_ascend.models", [str(root_dir / "vllm_ascend/models")]),
-        ("vllm_ascend.models.glm5next", [str(glm5next_dir)]),
-    ):
-        pkg_mod = types.ModuleType(pkg)
-        pkg_mod.__path__ = pkg_path  # type: ignore[attr-defined]
-        stubs[pkg] = pkg_mod
-    for short_name, mod_obj in _MODS.items():
-        stubs[f"vllm_ascend.models.glm5next.{short_name}"] = mod_obj
-    return stubs
+    return make_pkg_stubs(_MODS)
 
 
 def _make_w8a8_linear(out_size: int, in_size: int, *, tp_size: int | None = None, tp_rank: int | None = None):

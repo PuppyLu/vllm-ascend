@@ -62,17 +62,19 @@ from vllm_ascend.models.glm5next.mega_kernel_collectives import (
     validate_dp_tp_ep_topology,
 )
 from vllm_ascend.models.glm5next.mega_kernel_manifest import validate_shared_expert_tp_layout
-from vllm_ascend.models.glm5next.mega_kernel_scheduler import V2SchedulerEvidence
-from vllm_ascend.models.glm5next.mega_kernel_torch_session import (
-    Mc2SessionConfig,
+from vllm_ascend.models.glm5next.mega_kernel_mla_session import (
     MlaSessionConfig,
-    SharedStepBufferPool,
     create_mla_torch_session,
-    create_torch_session,
-    load_torch_mc2_extension,
     load_torch_mla_extension,
     mla_extension_capability_declared,
     mla_extension_supports_tp_world_size,
+)
+from vllm_ascend.models.glm5next.mega_kernel_scheduler import V2SchedulerEvidence
+from vllm_ascend.models.glm5next.mega_kernel_torch_session import (
+    Mc2SessionConfig,
+    SharedStepBufferPool,
+    create_torch_session,
+    load_torch_mc2_extension,
 )
 from vllm_ascend.models.glm5next.mega_kernel_weights import (
     _reuse_or_align_weights,

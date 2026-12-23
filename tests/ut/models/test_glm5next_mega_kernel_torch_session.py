@@ -15,29 +15,16 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _glm5next_mega_kernel_helpers import load_megakernel_modules  # noqa: E402
+
 
 def _load_module():
-    glm5next_dir = Path(__file__).resolve().parents[3] / "vllm_ascend/models/glm5next"
-    if importlib.util.find_spec("vllm") is not None:
-        return importlib.import_module("vllm_ascend.models.glm5next.mega_kernel_torch_session")
-    modules = {}
-    for pkg in ("vllm_ascend", "vllm_ascend.models", "vllm_ascend.models.glm5next"):
-        mod = ModuleType(pkg)
-        mod.__path__ = [str(glm5next_dir)]
-        modules[pkg] = mod
-    for mod_name in (
-        "mega_kernel_abi",
-        "mega_kernel_collectives",
-        "mega_kernel_weights",
-        "mega_kernel_torch_session",
-    ):
-        fq = f"vllm_ascend.models.glm5next.{mod_name}"
-        spec = importlib.util.spec_from_file_location(fq, glm5next_dir / f"{mod_name}.py")
-        loaded = importlib.util.module_from_spec(spec)
-        modules[fq] = loaded
-        with patch.dict(sys.modules, modules):
-            spec.loader.exec_module(loaded)
-    return modules["vllm_ascend.models.glm5next.mega_kernel_torch_session"]
+    return load_megakernel_modules(
+        ("mega_kernel_abi", "mega_kernel_collectives", "mega_kernel_weights", "mega_kernel_torch_session"),
+        reuse_cached=False,
+    )["mega_kernel_torch_session"]
 
 
 class BoundBuffersTests(unittest.TestCase):

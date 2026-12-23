@@ -361,6 +361,10 @@ def validate_model_path_config(config: dict[str, Any]) -> None:
         raise ValueError("remove obsolete routing_mode and execution_mode; the model has one MC2 path")
     if "replicate_shared_experts" in config and type(config["replicate_shared_experts"]) is not bool:
         raise ValueError("replicate_shared_experts must be a boolean")
+    if "routed_moe_tp" in config and type(config["routed_moe_tp"]) is not bool:
+        raise ValueError("routed_moe_tp must be a boolean")
+    if config.get("routed_moe_tp") is True and config.get("replicate_shared_experts") is True:
+        raise ValueError("routed_moe_tp=True is incompatible with replicate_shared_experts=True")
 
 
 def benchmark_consumer_ready(outputs: Any) -> None:

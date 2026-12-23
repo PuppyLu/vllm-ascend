@@ -185,8 +185,12 @@ class Glm5NextMoE(nn.Module):
         self.routed_scaling_factor = config.routed_scaling_factor
 
         self.ep_group = get_ep_group().device_group
-        self.ep_rank = get_ep_group().rank_in_group
-        self.ep_size = self.ep_group.size()
+        if parallel_config.enable_expert_parallel:
+            self.ep_rank = get_ep_group().rank_in_group
+            self.ep_size = self.ep_group.size()
+        else:
+            self.ep_rank = 0
+            self.ep_size = 1
         self.n_routed_experts: int = config.n_routed_experts
         self.n_shared_experts: int = config.n_shared_experts
 
@@ -237,7 +241,7 @@ class Glm5NextMoE(nn.Module):
             )
 
         expert_interleave = get_ascend_config().decode_expert_interleave
-        if expert_interleave and parallel_config.enable_ep_weight_filter:
+        if expert_interleave and parallel_config.enable_expert_parallel and parallel_config.enable_ep_weight_filter:
             # The checkpoint iterator filters logical IDs before the parameter loader runs.
             parallel_config.expert_placement_strategy = "round_robin"
         self.experts = FusedMoEFactory(

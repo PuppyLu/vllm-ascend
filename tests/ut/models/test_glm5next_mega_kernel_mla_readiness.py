@@ -1465,6 +1465,12 @@ def test_mla_c12_all_22_registered_variants_and_negative_mixed_dtypes():
         _ABI.validate_mla_dtype_variant(w_bad_down)
 
 
+def _gather_identical_shared_shards(out_list, tensor, group):
+    """Simulate the TP all-gather used by the default replicated shared expert in EP mode."""
+    for shard in out_list:
+        shard.copy_(tensor)
+
+
 def test_mla_c12_bootstrap_empty_layers_manifest_header_tp_shard_and_16attr_gates(tmp_path: Path, monkeypatch):
     """MLA-C12 + Guardrails #1/#4: Empty MLA layers, reviewed manifest/header, TP-shard cross-DP, 16-attr ABI."""
     monkeypatch.delenv("HCCL_BUFFSIZE", raising=False)
@@ -1500,8 +1506,7 @@ def test_mla_c12_bootstrap_empty_layers_manifest_header_tp_shard_and_16attr_gate
     kda_head[tp_rank] = _ABI.tensor_sha256(
         [(n, kda_w[n]) for n in _ABI.MODEL_FIELDS if n in _ABI.HEAD_FIELDS and kda_w.get(n) is not None]
     ).hex()
-    kda_shared = ["2" * 64] * tp_size
-    kda_shared[tp_rank] = _ABI.tensor_sha256(
+    shared_digest = _ABI.tensor_sha256(
         [(n, kda_w[n]) for n in _ABI.MODEL_FIELDS if n in _ABI.SHARED_FIELDS and kda_w.get(n) is not None]
     ).hex()
     kda_attrs = _MANIFEST.model_attributes(kda_layer, world, stage_limit=28, tp_size=tp_size)
@@ -1560,7 +1565,7 @@ def test_mla_c12_bootstrap_empty_layers_manifest_header_tp_shard_and_16attr_gate
                     "attrs": kda_attrs,
                     "expert_shard_digests": kda_exp,
                     "head_shard_digests": kda_head,
-                    "shared_shard_digests": kda_shared,
+                    "shared_shard_digests": [shared_digest] * tp_size,
                     "model_shared_intermediate": 2048,
                 }
             },
@@ -1624,6 +1629,7 @@ def test_mla_c12_bootstrap_empty_layers_manifest_header_tp_shard_and_16attr_gate
                 for r in range(world):
                     out_list[r] = {
                         "rank": r,
+                        "routed_moe_tp": obj["routed_moe_tp"],
                         "error": None,
                         "topo": (dp_size, tp_size, r // tp_size, r % tp_size, tp_partition),
                     }
@@ -1716,6 +1722,7 @@ def test_mla_c12_bootstrap_empty_layers_manifest_header_tp_shard_and_16attr_gate
                 )
                 stack.enter_context(patch.object(_BOOTSTRAP.dist, "new_group", side_effect=_new_group))
                 stack.enter_context(patch.object(_BOOTSTRAP.dist, "all_gather_object", side_effect=_all_gather_object))
+                stack.enter_context(patch.object(_BOOTSTRAP.dist, "all_gather", _gather_identical_shared_shards))
                 stack.enter_context(patch.object(_BOOTSTRAP.dist, "all_reduce", side_effect=_all_reduce))
                 stack.enter_context(patch.object(_BOOTSTRAP, "HcclDomainInspector", _FakeInspector))
                 stack.enter_context(
@@ -1771,6 +1778,7 @@ def test_mla_c12_bootstrap_empty_layers_manifest_header_tp_shard_and_16attr_gate
         mla_layers_override=[],
     )
     assert ids_default == [0]
+    assert runner_default._megakernel_sessions[0].config.routed_moe_tp is False
     assert runner_default._megakernel_graph_controller.mla_require_sync_status is False
 
     # 2. enable_mla=True with empty MLA layers -> REJECTED!
@@ -2403,8 +2411,7 @@ def test_mla_r04_real_loader_abi_probe_r11_plan_flag_and_r13_dp1_dedup(tmp_path:
     kda_head[0] = _ABI.tensor_sha256(
         [(n, kda_w[n]) for n in _ABI.MODEL_FIELDS if n in _ABI.HEAD_FIELDS and kda_w.get(n) is not None]
     ).hex()
-    kda_shared = ["2" * 64] * tp_size
-    kda_shared[0] = _ABI.tensor_sha256(
+    shared_digest = _ABI.tensor_sha256(
         [(n, kda_w[n]) for n in _ABI.MODEL_FIELDS if n in _ABI.SHARED_FIELDS and kda_w.get(n) is not None]
     ).hex()
     mpath = tmp_path / "r13_manifest.json"
@@ -2422,7 +2429,7 @@ def test_mla_r04_real_loader_abi_probe_r11_plan_flag_and_r13_dp1_dedup(tmp_path:
                         "attrs": _MANIFEST.model_attributes(kda_layer, world, stage_limit=28, tp_size=tp_size),
                         "expert_shard_digests": kda_exp,
                         "head_shard_digests": kda_head,
-                        "shared_shard_digests": kda_shared,
+                        "shared_shard_digests": [shared_digest] * tp_size,
                         "model_shared_intermediate": 2048,
                     }
                 },
@@ -2465,6 +2472,8 @@ def test_mla_r04_real_loader_abi_probe_r11_plan_flag_and_r13_dp1_dedup(tmp_path:
         return real_tensor_sha(items)
 
     class _R13Runner:
+        _megakernel_sessions: list[Any]
+
         def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc, num_active_loras=0):
             return None
 
@@ -2493,7 +2502,7 @@ def test_mla_r04_real_loader_abi_probe_r11_plan_flag_and_r13_dp1_dedup(tmp_path:
         del group
         if isinstance(obj, dict) and {"rank", "error", "topo"}.issubset(obj):
             for r in range(world):
-                out_list[r] = {"rank": r, "error": None, "topo": (1, tp_size, 0, r, tp_partition)}
+                out_list[r] = {**obj, "rank": r, "topo": (1, tp_size, 0, r, tp_partition)}
         else:
             for r in range(world):
                 out_list[r] = obj
@@ -2516,6 +2525,7 @@ def test_mla_r04_real_loader_abi_probe_r11_plan_flag_and_r13_dp1_dedup(tmp_path:
         enable_shared_expert_dp=False, finegrained_tp_config=None, enable_force_eplb=False
     )
     real_device = torch.device
+    monkeypatch.setattr(_BOOTSTRAP.dist, "all_gather", _gather_identical_shared_shards)
     _BOOTSTRAP.install_runner_hooks(_R13Runner)
     try:
         with (
@@ -2568,6 +2578,7 @@ def test_mla_r04_real_loader_abi_probe_r11_plan_flag_and_r13_dp1_dedup(tmp_path:
         ):
             ids_r13 = _BOOTSTRAP.bootstrap(r13_runner, str(cpath))
             assert ids_r13 == [0, 3]
+            assert r13_runner._megakernel_sessions[0].config.routed_moe_tp is False
     finally:
         ctrl = getattr(r13_runner, "_megakernel_graph_controller", None)
         if ctrl is not None:

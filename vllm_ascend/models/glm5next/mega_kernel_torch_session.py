@@ -48,7 +48,9 @@ from vllm_ascend.models.glm5next.mega_kernel_abi import (
 )
 from vllm_ascend.models.glm5next.mega_kernel_collectives import (
     REPLICATED_SHARED_TAG,
+    ROUTED_TP_TAG,
     MegaKernelCollectiveError,
+    admission_control,
     agree_or_abort,
 )
 
@@ -424,6 +426,7 @@ class Mc2SessionConfig:
     propagation_rounds: int = 1
     generated_header_sha256: str | None = None
     compute_device: Any = None
+    routed_moe_tp: bool = False
 
 
 class _TorchBoundBuffers:
@@ -1455,6 +1458,18 @@ class MegaKernelTorchSession:
         replicated_shared_admitted = (
             type(config.propagation_rounds) is int and (config.propagation_rounds & REPLICATED_SHARED_TAG) != 0
         )
+        routed_tp_admitted = type(config.propagation_rounds) is int and (config.propagation_rounds & ROUTED_TP_TAG) != 0
+        if config.routed_moe_tp is not routed_tp_admitted:
+            raise ValueError("routed_moe_tp must agree with ROUTED_TP_TAG in propagation_rounds")
+        if config.routed_moe_tp:
+            tp_size = torch.distributed.get_world_size(config.tp_group)
+            expected = admission_control(1, tp_size, config.framework_admission, routed_moe_tp=True)
+            if config.propagation_rounds != expected:
+                raise ValueError("invalid routed_moe_tp admission control for TP group")
+            if not config.native_shared or not config.padding_supported or not config.shared_tp_sharded:
+                raise ValueError("routed_moe_tp requires native shared, padding, and TP-sharded shared expert")
+            if config.ep_rank not in (None, 0):
+                raise ValueError("routed_moe_tp requires ep_rank == 0")
         if config.native_shared and (
             not config.padding_supported or (not config.shared_tp_sharded and not replicated_shared_admitted)
         ):

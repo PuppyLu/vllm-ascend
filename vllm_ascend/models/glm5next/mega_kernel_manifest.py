@@ -36,6 +36,7 @@ from vllm_ascend.models.glm5next.mega_kernel_abi import (
     PADDING_PROTOCOL,
     SHARED_FIELDS,
     expert_bank_digest,
+    routed_tp_intermediate_width,
 )
 from vllm_ascend.models.glm5next.mega_kernel_abi import (
     tensor_sha256 as _tensor_hash,
@@ -76,13 +77,18 @@ def model_attributes(
     *,
     stage_limit: int | None = None,
     tp_size: int | None = None,
+    routed_moe_tp: bool = False,
 ) -> dict[str, int | float]:
     """Derive supported stage-25/28 attrs from the actual live model configuration."""
     attn = layer.self_attn
     if type(ep_world) is not int or ep_world <= 0:
         raise ValueError("invalid EP world size")
     eff_tp_size = ep_world if tp_size is None else tp_size
-    if type(eff_tp_size) is not int or eff_tp_size <= 0 or eff_tp_size > ep_world or ep_world % eff_tp_size != 0:
+    if routed_moe_tp:
+        if ep_world != 1:
+            raise ValueError("routed_moe_tp requires ep_world == 1")
+        routed_tp_intermediate_width(eff_tp_size)
+    elif type(eff_tp_size) is not int or eff_tp_size <= 0 or eff_tp_size > ep_world or ep_world % eff_tp_size != 0:
         raise ValueError("invalid TP size for EP world")
     expected_stage = 25 if eff_tp_size == 1 else 28
     if stage_limit is None:
@@ -251,14 +257,20 @@ def _local_layer(
     allow_nz,
     expert_postprocessed,
     expert_interleave=False,
+    routed_moe_tp=False,
 ):
+    eff_ep_rank = 0 if routed_moe_tp else rank
+    eff_ep_world = 1 if routed_moe_tp else world
     weights = map_static_weights(
         layer,
-        ep_rank=rank,
-        ep_world=world,
+        ep_rank=eff_ep_rank,
+        ep_world=eff_ep_world,
         allow_nz=allow_nz,
         expert_postprocessed=expert_postprocessed,
         expert_interleave=expert_interleave,
+        routed_moe_tp=routed_moe_tp,
+        tp_size=tp_size,
+        tp_rank=tp_rank,
     )
     heads = _int(layer.self_attn.local_num_heads, "local_num_heads")
     total = _int(layer.self_attn.num_heads, "num_heads")
@@ -280,7 +292,9 @@ def _local_layer(
         "dp_rank": rank // tp_size,
         "tp_rank": tp_rank,
         "layer": _int(layer.layer_idx, "layer_idx"),
-        "attrs": model_attributes(layer, world, stage_limit=stage_limit, tp_size=tp_size),
+        "attrs": model_attributes(
+            layer, eff_ep_world, stage_limit=stage_limit, tp_size=tp_size, routed_moe_tp=routed_moe_tp
+        ),
         "heads": heads,
         "model_num_heads": total,
         "shared_width": local_shared_width,
@@ -303,6 +317,7 @@ def build_loaded_manifest(
     allow_nz: bool = False,
     expert_postprocessed: bool = False,
     expert_interleave: bool = False,
+    routed_moe_tp: bool = False,
 ) -> dict[str, Any]:
     """Observe actual shards and return the same self-consistency manifest on all ranks.
 
@@ -331,6 +346,7 @@ def build_loaded_manifest(
             ep_ranks=dist.get_process_group_ranks(ep_group),
             rank=rank,
             world=world,
+            routed_moe_tp=routed_moe_tp,
         )
         protocol = PADDING_PROTOCOL if tp_size == 1 else NATIVE_SHARED_PROTOCOL
         stage_limit = 25 if tp_size == 1 else 28
@@ -356,6 +372,7 @@ def build_loaded_manifest(
             "allow_nz": allow_nz,
             "expert_postprocessed": True,
             "expert_interleave": expert_interleave,
+            "routed_moe_tp": routed_moe_tp,
             "dp_size": dp_size,
             "tp_size": tp_size,
             "tp_partition": tp_partition,
@@ -384,6 +401,7 @@ def build_loaded_manifest(
                 allow_nz=allow_nz,
                 expert_postprocessed=expert_postprocessed,
                 expert_interleave=expert_interleave,
+                routed_moe_tp=routed_moe_tp,
             )
         except Exception as exc:
             local_error = f"{type(exc).__name__}: {exc}"
@@ -400,35 +418,41 @@ def build_loaded_manifest(
         for key in ("attrs", "heads", "model_num_heads", "replicated"):
             if any(x[key] != first[key] for x in per_rank):
                 raise ValueError(f"loaded model {key} differs across ranks")
+        dp_consistent_keys = (
+            ("head", "shared", "shared_width", "expert") if routed_moe_tp else ("head", "shared", "shared_width")
+        )
         for d in range(dp_size):
             for t in range(tp_size):
                 cur = per_rank[d * tp_size + t]
                 ref = per_rank[t]
                 if cur["dp_rank"] != d or cur["tp_rank"] != t:
                     raise RuntimeError("loaded-weight DP/TP rank coordinates disagree with partition")
-                for key in ("head", "shared", "shared_width"):
+                for key in dp_consistent_keys:
                     if cur[key] != ref[key]:
                         raise ValueError(f"loaded model {key} differs across DP replicas for tp_rank={t}")
         tp_ref = per_rank[:tp_size]
         shared_width = sum(x["shared_width"] for x in tp_ref)
         if shared_width <= 0 or shared_width > 2048 * tp_size:
             raise ValueError("unsupported total shared intermediate size")
+        expert_source = tp_ref if routed_moe_tp else per_rank
         layer_manifest[str(layer.layer_idx)] = {
             "attrs": first["attrs"],
-            "expert_shard_digests": [x["expert"] for x in per_rank],
+            "expert_shard_digests": [x["expert"] for x in expert_source],
             "head_shard_digests": [x["head"] for x in tp_ref],
             "shared_shard_digests": [x["shared"] for x in tp_ref],
             "model_shared_intermediate": shared_width,
             "observed_replicated_digest": first["replicated"],
             "observed_local_shared_widths": [x["shared_width"] for x in tp_ref],
         }
-    basis = {
+    basis: dict[str, Any] = {
         "header_sha256": header_sha256,
         "rank_order": members,
         "layers": layer_manifest,
         "protocol": protocol,
     }
-    return {
+    if routed_moe_tp:
+        basis["routed_moe_tp"] = True
+    result = {
         "schema": "megakernel.model_manifest.v1",
         "protocol": protocol,
         "generated_header_sha256": header_sha256,
@@ -447,3 +471,6 @@ def build_loaded_manifest(
             "weight_refit_requires_new_manifest_and_sessions": True,
         },
     }
+    if routed_moe_tp:
+        result["routed_moe_tp"] = True
+    return result

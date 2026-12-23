@@ -107,7 +107,7 @@ def _expert_weight_pair(expert, up_shape, down_shape, dtype):
     return up, down
 
 
-def _reuse_or_align_weights(weights, device, check_tensor, aligned_copy):
+def _reuse_or_align_weights(weights, device, check_tensor, aligned_copy, *, allow_routed_tp_expert: bool = False):
     """Bind compatible weights without ever copying a large expert bank."""
     mapped = {}
     spans = []
@@ -124,7 +124,10 @@ def _reuse_or_align_weights(weights, device, check_tensor, aligned_copy):
             # Prefill owns this storage. Fail on invalid alignment, padding,
             # layout or aliasing instead of allocating another expert bank.
             _validate_native_expert(value)
-            check_tensor(value, device, allow_expert_view=True)
+            if allow_routed_tp_expert:
+                check_tensor(value, device, allow_expert_view=True, allow_routed_tp_expert=True)
+            else:
+                check_tensor(value, device, allow_expert_view=True)
             start, end = value.data_ptr(), value.data_ptr() + value.numel() * value.element_size()
             if any(start < previous_end and previous_start < end for previous_start, previous_end in spans):
                 raise ValueError("expert weight overlaps another ABI input")
@@ -289,15 +292,25 @@ def _validate_expert_placement(moe, ep_rank, ep_world, expert_interleave):
 
 
 def map_static_weights(
-    layer, *, ep_rank, ep_world, allow_nz=False, expert_postprocessed=False, expert_interleave: bool = False
+    layer,
+    *,
+    ep_rank,
+    ep_world,
+    allow_nz=False,
+    expert_postprocessed=False,
+    expert_interleave: bool = False,
+    routed_moe_tp: bool = False,
+    tp_size: int = 1,
+    tp_rank: int | None = None,
 ):
     """Map one real backbone KDA/MoE/mHC layer's immutable weights (first, middle, or final).
 
     The caller must explicitly attest vLLM post-load processing is complete.
-    Accepts verified BF16 or Ascend W8A8_DYNAMIC INT8 projections and experts,
-    contiguous or interleaved experts, and no EPLB/PCP/fine-grained projection/sequence
-    parallel. W8A8 uses the official dynamic weight-and-scale semantics (no
-    asymmetric static offset).
+    Accepts verified BF16 or Ascend W8A8_DYNAMIC INT8 projections and experts
+    (W8A8_DYNAMIC INT8 only under routed_moe_tp), contiguous or interleaved
+    experts, and no EPLB/PCP/fine-grained projection/sequence parallel. W8A8
+    uses the official dynamic weight-and-scale semantics (no asymmetric static
+    offset).
     When allow_nz=True, non-expert NZ tensors are cast to ND via
     torch_npu.npu_format_cast while native FRACTAL_NZ routed-expert banks are
     borrowed directly without copying. Checkpoint updates invalidate every
@@ -306,6 +319,20 @@ def map_static_weights(
     """
     if type(ep_world) is not int or type(ep_rank) is not int or not 1 <= ep_world <= 256 or not 0 <= ep_rank < ep_world:
         raise WeightContractError("invalid EP rank/world")
+    if type(routed_moe_tp) is not bool:
+        raise WeightContractError("routed_moe_tp must be a boolean")
+    if routed_moe_tp:
+        if ep_world != 1 or ep_rank != 0:
+            raise WeightContractError("routed_moe_tp requires ep_world=1 and ep_rank=0")
+        if expert_interleave:
+            raise WeightContractError("expert_interleave is unsupported in routed_moe_tp mode")
+        if type(tp_size) is not int or not 2 <= tp_size <= 16 or 2048 % tp_size != 0 or (2048 // tp_size) % 128 != 0:
+            raise WeightContractError(f"routed_moe_tp requires tp_size in {{2, 4, 8, 16}}, got {tp_size!r}")
+        if type(tp_rank) is not int or not 0 <= tp_rank < tp_size:
+            raise WeightContractError("routed_moe_tp requires a valid tp_rank")
+        w_tp = 2048 // tp_size
+    else:
+        w_tp = 2048
     if not expert_postprocessed:
         raise WeightContractError("explicitly verify vLLM expert post-load transposition before mapping")
     if (
@@ -326,6 +353,22 @@ def map_static_weights(
     if not 1 <= heads <= 64:
         raise WeightContractError("invalid local KDA heads")
     expert, local_count = _validate_expert_placement(moe, ep_rank, ep_world, expert_interleave)
+    if routed_moe_tp:
+        moe_cfg = getattr(expert, "moe_config", None)
+        for field, expected in (
+            ("tp_size", tp_size),
+            ("tp_rank", tp_rank),
+            ("ep_size", ep_world),
+            ("ep_rank", ep_rank),
+        ):
+            actual = getattr(moe_cfg, field, None)
+            if type(actual) is not int or actual != expected:
+                raise WeightContractError(f"routed_experts.moe_config.{field}={actual!r} disagrees with {expected}")
+        part_inter = getattr(moe_cfg, "intermediate_size_per_partition", w_tp)
+        if part_inter != w_tp:
+            raise WeightContractError(
+                f"routed_moe_tp intermediate_size_per_partition={part_inter} disagrees with W_tp={w_tp}"
+            )
     if moe.shared_experts is None:
         raise WeightContractError("shared expert absent")
     shared = moe.shared_experts
@@ -338,22 +381,28 @@ def map_static_weights(
     width = int(gate_up_n // 2)
     if not 1 <= width <= 2048 or width % 128:
         raise WeightContractError("MC2 compact shared width must be 128-aligned, in 1..2048")
+    if routed_moe_tp and width != w_tp:
+        raise WeightContractError(
+            f"routed_moe_tp requires TP-sharded shared expert width == W_tp ({w_tp}), got {width}"
+        )
     expert_weight = _tensor(expert, "w13_weight")
     if expert_weight.dtype == torch.bfloat16:
+        if routed_moe_tp:
+            raise WeightContractError("routed_moe_tp requires verified W8A8_DYNAMIC INT8 experts (BF16 unsupported)")
         if not _known_unquantized_expert(expert):
             raise WeightContractError("unsupported BF16 expert implementation")
         expert_dtype = torch.bfloat16
         routed_up_scale = routed_down_scale = None
     elif expert_weight.dtype == torch.int8 and _dynamic_scheme(expert, "AscendW8A8DynamicFusedMoEMethod"):
         expert_dtype = torch.int8
-        routed_up_scale = _scale(expert, "w13_weight_scale", (local_count, 4096), allow_nz=allow_nz)
+        routed_up_scale = _scale(expert, "w13_weight_scale", (local_count, 2 * w_tp), allow_nz=allow_nz)
         routed_down_scale = _scale(expert, "w2_weight_scale", (local_count, 4096), allow_nz=allow_nz)
     else:
         raise WeightContractError("routed expert type is not verified BF16 or W8A8_DYNAMIC")
     # vLLM post-load: checkpoint [E,N,K] -> native [E,K,N], ND or BF16/INT8 NZ.
     # Both layouts are passed in their native shape with contiguous strides.
     # Never convert whole expert banks. Keep original weights for prefill.
-    w13, w2 = _expert_weight_pair(expert, (local_count, 4096, 4096), (local_count, 2048, 4096), expert_dtype)
+    w13, w2 = _expert_weight_pair(expert, (local_count, 4096, 2 * w_tp), (local_count, w_tp, 4096), expert_dtype)
     shared_up, shared_up_scale = _projection_pair(shared.gate_up_proj, width * 2, 4096, allow_nz=allow_nz)
     shared_down, shared_down_scale = _projection_pair(shared.down_proj, 4096, width, allow_nz=allow_nz)
     if shared_up.dtype != expert_dtype or shared_down.dtype != expert_dtype:

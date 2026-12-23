@@ -395,11 +395,12 @@ def validate_dp_tp_ep_topology(
     ep_ranks: list[int] | tuple[int, ...],
     rank: int,
     world: int,
+    routed_moe_tp: bool = False,
 ) -> tuple[int, int, int, int, list[list[int]]]:
-    """Validate PP=1, full-world ordered EP, and contiguous DP-major DP x TP = EP.
+    """Validate PP=1, EP ranks (full-world or 1-rank under Routed MoE-TP), and contiguous DP-major TP.
 
     Returns ``(dp_size, tp_size, dp_rank, tp_rank, tp_partition)`` matching the
-    kernel's ``comm.TpRank() == epRank % admittedTpSize`` contract.
+    kernel's ``comm.TpRank() == epRank % admittedTpSize`` (EP) or TP rank (Routed MoE-TP) contract.
     """
     if (
         isinstance(pp_world, bool)
@@ -411,20 +412,42 @@ def validate_dp_tp_ep_topology(
         or isinstance(rank, bool)
         or not isinstance(rank, int)
         or not 0 <= rank < world
+        or type(routed_moe_tp) is not bool
     ):
         raise ValueError("requires PP1, full-world ordered EP, and contiguous DP-major DPxTP=EP topology")
     members = list(range(world))
-    if list(ep_ranks) != members:
-        raise ValueError("requires PP1, full-world ordered EP, and contiguous DP-major DPxTP=EP topology")
     tp_list = list(tp_ranks)
     tp_size = len(tp_list)
-    if tp_size < 1 or tp_size > world or world % tp_size != 0:
-        raise ValueError("requires PP1, full-world ordered EP, and contiguous DP-major DPxTP=EP topology")
+    if routed_moe_tp:
+        if (
+            list(ep_ranks) != [rank]
+            or not 2 <= tp_size <= 16
+            or 2048 % tp_size != 0
+            or (2048 // tp_size) % 128 != 0
+            or tp_size > world
+            or world % tp_size != 0
+        ):
+            raise ValueError(
+                "routed_moe_tp requires PP1, 1-rank EP ([rank]), tp_size in {2, 4, 8, 16}, "
+                "and contiguous DP-major DPxTP=world topology"
+            )
+    else:
+        if list(ep_ranks) != members:
+            raise ValueError("requires PP1, full-world ordered EP, and contiguous DP-major DPxTP=EP topology")
+        if tp_size < 1 or tp_size > world or world % tp_size != 0:
+            raise ValueError("requires PP1, full-world ordered EP, and contiguous DP-major DPxTP=EP topology")
     dp_size = world // tp_size
+    if routed_moe_tp and dp_size > 1:
+        raise ValueError(f"routed_moe_tp=True requires DP == 1 in Phase 1, got DP={dp_size}")
     dp_rank = rank // tp_size
     tp_rank = rank % tp_size
     expected_tp = list(range(dp_rank * tp_size, (dp_rank + 1) * tp_size))
     if tp_list != expected_tp:
+        if routed_moe_tp:
+            raise ValueError(
+                "routed_moe_tp requires PP1, 1-rank EP ([rank]), tp_size in {2, 4, 8, 16}, "
+                "and contiguous DP-major DPxTP=world topology"
+            )
         raise ValueError("requires PP1, full-world ordered EP, and contiguous DP-major DPxTP=EP topology")
     tp_partition = [list(range(d * tp_size, (d + 1) * tp_size)) for d in range(dp_size)]
     return dp_size, tp_size, dp_rank, tp_rank, tp_partition
@@ -440,8 +463,9 @@ def agree_dp_tp_ep_topology(
     control_group: Any,
     local_tp_rank: Any = None,
     local_error: Exception | None = None,
+    routed_moe_tp: bool = False,
 ) -> tuple[int, int, int, int, list[list[int]]]:
-    """Validate and globally agree on DP x TP = EP topology across all EP ranks.
+    """Validate and globally agree on DP x TP topology across all ranks.
 
     Must run on the full-world CPU Gloo ``control_group`` BEFORE creating any
     per-DP TP subgroups so asymmetric rank views or local validation errors fail
@@ -457,6 +481,7 @@ def agree_dp_tp_ep_topology(
                 ep_ranks=ep_ranks,
                 rank=rank,
                 world=world,
+                routed_moe_tp=routed_moe_tp,
             )
             if local_tp_rank is not None:
                 if type(local_tp_rank) is not int or local_tp_rank != tp_rank:
@@ -465,7 +490,8 @@ def agree_dp_tp_ep_topology(
         except Exception as exc:
             err_msg = f"{type(exc).__name__}: {exc}"
     gathered: list[Any] = [None] * world
-    dist.all_gather_object(gathered, {"rank": rank, "error": err_msg, "topo": topo}, group=control_group)
+    local = {"rank": rank, "error": err_msg, "topo": topo, "routed_moe_tp": routed_moe_tp}
+    dist.all_gather_object(gathered, local, group=control_group)
     if any(item is None or item.get("error") is not None for item in gathered):
         if local_error is not None:
             raise local_error
@@ -473,6 +499,8 @@ def agree_dp_tp_ep_topology(
             raise ValueError(err_msg)
         errors = [(item.get("rank"), item.get("error")) for item in gathered if item and item.get("error")]
         raise ValueError(f"DP x TP = EP topology validation failed across ranks: {errors}")
+    if any(item["routed_moe_tp"] != routed_moe_tp for item in gathered):
+        raise RuntimeError("routed_moe_tp mode disagrees across ranks")
     first_topo = gathered[0]["topo"]
     dp_size, tp_size, _, _, tp_partition = first_topo
     expected = [(dp_size, tp_size, r // tp_size, r % tp_size, tp_partition) for r in range(world)]
@@ -1146,9 +1174,10 @@ def digest_agreement(raw, device, group, phase):
 
 FRAMEWORK_ADMISSION_TAG = 1 << 30
 REPLICATED_SHARED_TAG = 1 << 29
+ROUTED_TP_TAG = 1 << 28
 
 
-def admission_control(rounds, tp_size, framework, *, replicated_shared=False):
+def admission_control(rounds, tp_size, framework, *, replicated_shared=False, routed_moe_tp=False):
     """Encode the agreed session mode in the existing MC2 control attribute."""
     if type(rounds) is not int or not 1 <= rounds <= 27:
         raise ValueError("invalid topology propagation rounds")
@@ -1157,15 +1186,27 @@ def admission_control(rounds, tp_size, framework, *, replicated_shared=False):
         or not 1 <= tp_size <= 256
         or type(framework) is not bool
         or type(replicated_shared) is not bool
+        or type(routed_moe_tp) is not bool
     ):
         raise ValueError("invalid framework admission control")
     if replicated_shared and not framework:
         raise ValueError("replicated shared admission requires framework mode")
+    if routed_moe_tp:
+        if not framework:
+            raise ValueError("routed MoE-TP admission requires framework mode")
+        if replicated_shared:
+            raise ValueError("routed MoE-TP admission is incompatible with replicated shared experts")
+        if rounds != 1:
+            raise ValueError("routed MoE-TP admission requires propagation rounds == 1")
+        if not (2 <= tp_size <= 16 and 2048 % tp_size == 0 and (2048 // tp_size) % 128 == 0):
+            raise ValueError(f"routed MoE-TP requires tp_size in {{2, 4, 8, 16}}, got {tp_size!r}")
     if not framework:
         return rounds
     control = FRAMEWORK_ADMISSION_TAG | (tp_size << 8) | rounds
     if replicated_shared:
         control |= REPLICATED_SHARED_TAG
+    if routed_moe_tp:
+        control |= ROUTED_TP_TAG
     return control
 
 

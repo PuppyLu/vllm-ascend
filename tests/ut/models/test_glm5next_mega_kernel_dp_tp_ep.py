@@ -584,6 +584,7 @@ def _run_bootstrap_simulation(
             for r in range(world):
                 out_list[r] = {
                     "rank": r,
+                    "routed_moe_tp": obj["routed_moe_tp"],
                     "error": None,
                     "topo": (dp_size, tp_size, r // tp_size, r % tp_size, tp_partition),
                 }

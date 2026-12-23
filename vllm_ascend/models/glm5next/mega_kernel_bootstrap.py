@@ -33,6 +33,7 @@ from vllm_ascend.models.glm5next.mega_kernel_abi import (
     check_abi_tensor,
     check_eps_close,
     expert_bank_digest,
+    routed_tp_intermediate_width,
     tensor_sha256,
     validate_expert_bank,
     validate_mla_dtype_variant,
@@ -447,6 +448,7 @@ def _verify_layer_weights_startup(
     world: int,
     tp_size: int | None = None,
     expert_interleave: bool = False,
+    routed_moe_tp: bool = False,
 ) -> tuple[str, bytes]:
     eff_tp_size = world if tp_size is None else int(tp_size)
     validate_projection_shapes(weights, heads)
@@ -471,16 +473,25 @@ def _verify_layer_weights_startup(
             raise ValueError("observed_local_shared_widths disagrees with model_shared_intermediate or local shard")
     elif local_shared_width * eff_tp_size != shared_width:
         raise ValueError("local shared intermediate width * tp_size disagrees with model_shared_intermediate")
-    if len(manifest_item["expert_shard_digests"]) != world:
-        raise ValueError("expert_shard_digests length disagrees with EP world size")
+    expected_expert_digests = eff_tp_size if routed_moe_tp else world
+    if len(manifest_item["expert_shard_digests"]) != expected_expert_digests:
+        raise ValueError("expert_shard_digests length disagrees with expert shard world size")
     if len(manifest_item["head_shard_digests"]) != eff_tp_size:
         raise ValueError("head_shard_digests length disagrees with TP size")
     if len(manifest_item["shared_shard_digests"]) != eff_tp_size:
         raise ValueError("shared_shard_digests length disagrees with TP size")
     validate_expert_bank(
-        weights, ep_rank, world, "sharded", shared_width=local_shared_width, expert_interleave=expert_interleave
+        weights,
+        ep_rank,
+        world,
+        "sharded",
+        shared_width=local_shared_width,
+        expert_interleave=expert_interleave,
+        routed_moe_tp=routed_moe_tp,
+        tp_size=eff_tp_size,
     )
-    if expert_bank_digest(weights) != manifest_item["expert_shard_digests"][ep_rank]:
+    expert_digest_idx = tp_rank if routed_moe_tp else ep_rank
+    if expert_bank_digest(weights) != manifest_item["expert_shard_digests"][expert_digest_idx]:
         raise ValueError("local expert shard disagrees with reviewed manifest")
     head_fields = [
         (name, weights[name]) for name in MODEL_FIELDS if name in HEAD_FIELDS and weights.get(name) is not None
@@ -650,7 +661,25 @@ def bootstrap(runner: Any, config_path: str):
         )
         tp_group_wrapper = get_tp_group()
         tp_ranks_local = dist.get_process_group_ranks(tp_group_wrapper.device_group)
-        ep_ranks_local = dist.get_process_group_ranks(get_ep_group().device_group)
+        parallel_cfg = getattr(runner.vllm_config, "parallel_config", None)
+        raw_enable_ep = getattr(parallel_cfg, "enable_expert_parallel", True)
+        if raw_enable_ep is None:
+            enable_expert_parallel = True
+        elif type(raw_enable_ep) is not bool:
+            raise ValueError("parallel_config.enable_expert_parallel must be a boolean")
+        else:
+            enable_expert_parallel = raw_enable_ep
+        routed_moe_tp = _opt_bool(cfg, "routed_moe_tp", False)
+        tp_size_local = len(tp_ranks_local)
+        if routed_moe_tp and enable_expert_parallel:
+            raise ValueError(
+                "routed_moe_tp=True requires --enable-expert-parallel to be OFF (enable_expert_parallel=False)"
+            )
+        if not routed_moe_tp and not enable_expert_parallel and tp_size_local > 1:
+            raise ValueError("enable_expert_parallel=False with TP > 1 requires routed_moe_tp=True")
+        if routed_moe_tp:
+            routed_tp_intermediate_width(tp_size_local)
+        ep_ranks_local = [rank] if routed_moe_tp else dist.get_process_group_ranks(get_ep_group().device_group)
         pp_world_local = get_pp_group().world_size
         dp_size, tp_size, dp_rank, tp_rank, tp_partition = validate_dp_tp_ep_topology(
             pp_world=pp_world_local,
@@ -658,6 +687,7 @@ def bootstrap(runner: Any, config_path: str):
             ep_ranks=ep_ranks_local,
             rank=rank,
             world=world,
+            routed_moe_tp=routed_moe_tp,
         )
         wrapper_tp_rank = getattr(tp_group_wrapper, "rank_in_group", None)
         if wrapper_tp_rank is not None and (type(wrapper_tp_rank) is not int or wrapper_tp_rank != tp_rank):
@@ -683,7 +713,13 @@ def bootstrap(runner: Any, config_path: str):
                 raise ValueError(
                     f"MegaKernel does not support fine-grained shared_expert_tensor_parallel_size={fg_shared_tp}"
                 )
-        replicate_shared = _opt_bool(cfg, "replicate_shared_experts", True) and tp_size > 1
+        raw_replicate_shared = _opt_optional_bool(cfg, "replicate_shared_experts")
+        if routed_moe_tp:
+            if raw_replicate_shared is True:
+                raise ValueError("routed_moe_tp=True is incompatible with replicate_shared_experts=True")
+            replicate_shared = False
+        else:
+            replicate_shared = (True if raw_replicate_shared is None else raw_replicate_shared) and tp_size > 1
         expected_protocol = PADDING_PROTOCOL if tp_size == 1 else NATIVE_SHARED_PROTOCOL
         expected_stage = 25 if tp_size == 1 else 28
         shared_tp_sharded = tp_size > 1 and not replicate_shared
@@ -701,6 +737,14 @@ def bootstrap(runner: Any, config_path: str):
         reuse_output_banks_across_buckets = _opt_bool(cfg, "reuse_output_banks_across_buckets", False)
         bypass_single_row_megakernel = _opt_bool(cfg, "bypass_single_row_megakernel", False)
         expert_interleave = _opt_bool(cfg, "expert_interleave", False)
+        if routed_moe_tp and expert_interleave:
+            raise ValueError("routed_moe_tp=True is incompatible with expert_interleave=True")
+        if routed_moe_tp and rank == 0:
+            logger.info(
+                "MegaKernel routed_moe_tp enabled (TP=%d, W_tp=%d, ep_world=1, replicate_shared_experts=False).",
+                tp_size,
+                2048 // tp_size,
+            )
         if expert_interleave and rank == 0:
             logger.info(
                 "MegaKernel expert_interleave enabled (EP=%d, logical TopK IDs). "
@@ -725,6 +769,11 @@ def bootstrap(runner: Any, config_path: str):
             manifest = None
         enable_mla = _opt_bool(cfg, "enable_mla", False)
         enable_mtp = _opt_bool(cfg, "enable_mtp", False)
+        if routed_moe_tp and (enable_mla or enable_mtp):
+            raise ValueError(
+                "routed_moe_tp Phase 1 supports KDA layers only; set enable_mla=false and enable_mtp=false "
+                "(MLA/MTP stay on native vLLM-Ascend MoE-TP)"
+            )
         mla_require_sync_status = False
         require_reviewed_mla_manifest = False
         allow_dp_mla_above_64 = False
@@ -802,10 +851,20 @@ def bootstrap(runner: Any, config_path: str):
         world=world,
         control_group=control,
         local_tp_rank=wrapper_tp_rank,
+        routed_moe_tp=routed_moe_tp,
     )
     tp_groups = [dist.new_group(ranks=g, backend="hccl") for g in tp_partition]
     tp = tp_groups[dp_rank]
-    ep = dist.new_group(ranks=members, backend="hccl")
+    if routed_moe_tp:
+        # Collectively create distinct 1-rank HCCL ep groups (0 peer HCCL buffer HBM).
+        ep_groups = [dist.new_group(ranks=[r], backend="hccl") for r in range(world)]
+        ep = ep_groups[rank]
+        ep_world = 1
+        ep_rank = 0
+    else:
+        ep = dist.new_group(ranks=members, backend="hccl")
+        ep_world = world
+        ep_rank = rank
     digest_agreement(cfg_raw + b"\0" + manifest_raw, control_device, control, "MC2 bootstrap config and manifest")
 
     def _norm_sizes(val: Any) -> tuple[int, ...] | None:
@@ -854,11 +913,14 @@ def bootstrap(runner: Any, config_path: str):
             allow_nz=cfg.get("allow_nz") is True,
             expert_postprocessed=True,
             expert_interleave=expert_interleave,
+            routed_moe_tp=routed_moe_tp,
         )
     local_error = None
     try:
         if manifest.get("schema") != "megakernel.model_manifest.v1":
             raise ValueError("unsupported checkpoint manifest schema")
+        if _opt_bool(manifest, "routed_moe_tp", False) != routed_moe_tp:
+            raise ValueError("manifest routed_moe_tp mode disagrees with runtime configuration")
         if manifest.get("protocol") != expected_protocol:
             if tp_size == 1 and manifest.get("protocol") == NATIVE_SHARED_PROTOCOL:
                 raise ValueError(
@@ -944,16 +1006,22 @@ def bootstrap(runner: Any, config_path: str):
     all_domain_names: list[Any] = [None] * world
     dist.all_gather_object(all_domain_names, (tp_name, ep_name), group=control)
     ep_names = [pair[1] for pair in all_domain_names]
-    if len(set(ep_names)) != 1:
-        raise RuntimeError("MC2 EP HCCL domain name disagrees across ranks")
     dp_tp_names = []
     for d in range(dp_size):
         grp_names = [all_domain_names[r][0] for r in tp_partition[d]]
         if len(set(grp_names)) != 1:
             raise RuntimeError(f"MC2 TP domain name disagrees within DP replica {d}")
         dp_tp_names.append(grp_names[0])
-    if len(set(dp_tp_names)) != dp_size or ep_name in dp_tp_names:
-        raise RuntimeError("MC2 TP/EP HCCL communicator domains must be distinct across DP replicas")
+    if routed_moe_tp:
+        if len(set(ep_names)) != world:
+            raise RuntimeError("MC2 1-rank EP HCCL domain names must be distinct across ranks")
+        if len(set(dp_tp_names)) != dp_size or bool(set(ep_names) & set(dp_tp_names)):
+            raise RuntimeError("MC2 TP/EP HCCL communicator domains must be distinct across DP replicas")
+    else:
+        if len(set(ep_names)) != 1:
+            raise RuntimeError("MC2 EP HCCL domain name disagrees across ranks")
+        if len(set(dp_tp_names)) != dp_size or ep_name in dp_tp_names:
+            raise RuntimeError("MC2 TP/EP HCCL communicator domains must be distinct across DP replicas")
 
     # Each device warmup collective is followed immediately by a full-EP CPU Gloo
     # agree_or_abort barrier before any subsequent device collective runs so a
@@ -975,7 +1043,7 @@ def bootstrap(runner: Any, config_path: str):
     try:
         ping = torch.ones(16, dtype=torch.float32, device=device)
         dist.all_reduce(ping, group=ep)
-        if not bool(torch.all(ping == world).item()):
+        if not bool(torch.all(ping == ep_world).item()):
             raise ValueError("HCCL EP domain warmup mismatch")
     except Exception as exc:
         ep_warmup_error = exc
@@ -1088,7 +1156,7 @@ def bootstrap(runner: Any, config_path: str):
         _gate.attach_dp_step_hooks(runner, wrap_run_fullgraph=not use_full_graph)
 
     sessions, layer_backends = [], []
-    prop_rounds = admission_control(1, tp_size, True, replicated_shared=replicate_shared)
+    prop_rounds = admission_control(1, tp_size, True, replicated_shared=replicate_shared, routed_moe_tp=routed_moe_tp)
 
     def build_kda_session(layer, ordinal, item, weights, heads, model_heads, local_range):
         sc = Mc2SessionConfig(
@@ -1118,10 +1186,11 @@ def bootstrap(runner: Any, config_path: str):
             max_cached_geometries=max_cached_geometries,
             tp_group_name=tp_name,
             ep_group_name=ep_name,
-            ep_rank=rank,
+            ep_rank=ep_rank,
             propagation_rounds=prop_rounds,
             generated_header_sha256=header_hash,
             compute_device=device,
+            routed_moe_tp=routed_moe_tp,
         )
         epoch = manifest["model_digest"] + ":" + str(layer.layer_idx)
         session = create_torch_session(
@@ -1159,13 +1228,22 @@ def bootstrap(runner: Any, config_path: str):
             local_range = (head_rank * heads, (head_rank + 1) * heads)
             weights = map_static_weights(
                 layer,
-                ep_rank=rank,
-                ep_world=world,
+                ep_rank=ep_rank,
+                ep_world=ep_world,
                 allow_nz=cfg.get("allow_nz") is True,
                 expert_postprocessed=True,
                 expert_interleave=expert_interleave,
+                routed_moe_tp=routed_moe_tp,
+                tp_size=tp_size,
+                tp_rank=tp_rank,
             )
-            weights = _reuse_or_align_weights(weights, device, check_abi_tensor, aligned_copy)
+            weights = _reuse_or_align_weights(
+                weights,
+                device,
+                check_abi_tensor,
+                aligned_copy,
+                allow_routed_tp_expert=routed_moe_tp,
+            )
             local_shared_width = int(weights["expert_down_weight"].shape[1])
             raw_shared_inter = item.get("model_shared_intermediate")
             if type(raw_shared_inter) is not int:
@@ -1188,16 +1266,17 @@ def bootstrap(runner: Any, config_path: str):
                     f"TP shards, got local_shared_width={local_shared_width}, tp_size={tp_size}, "
                     f"model_shared_intermediate={raw_shared_inter}"
                 )
-            _check_attrs(layer, item["attrs"], expected_stage, world)
+            _check_attrs(layer, item["attrs"], expected_stage, ep_world)
             rep_hash, fa_ga_digest = _verify_layer_weights_startup(
                 weights,
                 item,
                 heads=heads,
                 tp_rank=head_rank,
-                ep_rank=rank,
-                world=world,
+                ep_rank=ep_rank,
+                world=ep_world,
                 tp_size=tp_size,
                 expert_interleave=expert_interleave,
+                routed_moe_tp=routed_moe_tp,
             )
             if not replicate_shared:
                 session, backend = build_kda_session(layer, ordinal, item, weights, heads, model_heads, local_range)

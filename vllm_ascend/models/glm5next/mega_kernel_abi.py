@@ -127,8 +127,30 @@ def _is_nz(tensor):
     return int(torch_npu.get_npu_format(tensor)) == 29
 
 
-def validate_expert_bank(inputs, rank, world, layout, *, shared_width=2048, expert_interleave: bool = False):
-    """Validate the existing BF16/W8A8 expert partition and layout contract."""
+def routed_tp_intermediate_width(tp_size: int) -> int:
+    """Return local W_tp = 2048 // tp_size for valid Routed MoE-TP sizes (2, 4, 8, 16)."""
+    if (
+        type(tp_size) is not int
+        or not 2 <= tp_size <= 16
+        or _ROUTED_INTERMEDIATE % tp_size != 0
+        or (_ROUTED_INTERMEDIATE // tp_size) % 128 != 0
+    ):
+        raise ValueError(f"routed MoE-TP requires tp_size in {{2, 4, 8, 16}}, got {tp_size!r}")
+    return _ROUTED_INTERMEDIATE // tp_size
+
+
+def validate_expert_bank(
+    inputs,
+    rank,
+    world,
+    layout,
+    *,
+    shared_width=2048,
+    expert_interleave: bool = False,
+    routed_moe_tp: bool = False,
+    tp_size: int = 1,
+):
+    """Validate the BF16/W8A8 expert partition and layout contract (EP or Routed MoE-TP)."""
     if (
         isinstance(rank, bool)
         or isinstance(world, bool)
@@ -137,10 +159,19 @@ def validate_expert_bank(inputs, rank, world, layout, *, shared_width=2048, expe
         or not 1 <= world <= 256
         or not 0 <= rank < world
         or layout not in ("replicated", "sharded")
+        or type(routed_moe_tp) is not bool
     ):
         raise ValueError("invalid expert partition or layout")
-    lo, hi = expert_partition(rank, world, expert_interleave=expert_interleave)
-    count = hi - lo if layout == "sharded" else _ROUTED_EXPERTS
+    if routed_moe_tp:
+        if rank != 0 or world != 1 or expert_interleave:
+            raise ValueError("routed MoE-TP requires ep_rank=0, ep_world=1, and expert_interleave=False")
+        w_tp = routed_tp_intermediate_width(tp_size)
+        if shared_width != w_tp:
+            raise ValueError(f"routed MoE-TP requires shared_width == W_tp ({w_tp}), got {shared_width!r}")
+        count = _ROUTED_EXPERTS
+    else:
+        lo, hi = expert_partition(rank, world, expert_interleave=expert_interleave)
+        count = hi - lo if layout == "sharded" else _ROUTED_EXPERTS
     weight_names = ("expert_weight", "expert_down_weight", "batch_expert_weight", "batch_expert_down_weight")
     scale_names = (
         "expert_channel_scale",
@@ -151,6 +182,8 @@ def validate_expert_bank(inputs, rank, world, layout, *, shared_width=2048, expe
     first = inputs.get(weight_names[0])
     if not isinstance(first, torch.Tensor) or first.dtype not in (torch.bfloat16, torch.int8):
         raise ValueError("expert weights must be BF16 or INT8")
+    if routed_moe_tp and first.dtype != torch.int8:
+        raise ValueError("routed MoE-TP requires W8A8 INT8 experts (BF16 unsupported)")
     for name in weight_names:
         tensor = inputs.get(name)
         if not isinstance(tensor, torch.Tensor) or tensor.dtype != first.dtype:
@@ -176,25 +209,39 @@ def validate_expert_bank(inputs, rank, world, layout, *, shared_width=2048, expe
     up = inputs["batch_expert_weight"]
     down = inputs["batch_expert_down_weight"]
     nz_up, nz_down = _is_nz(up), _is_nz(down)
-    native = tuple(down.shape) == (count, _ROUTED_INTERMEDIATE, _MODEL_HIDDEN)
-    if nz_up != nz_down or (nz_up and not native):
-        raise ValueError("routed expert weights require paired native [E,K,N] FRACTAL_NZ or paired ND")
-    down_shape = (
-        (count, _ROUTED_INTERMEDIATE, _MODEL_HIDDEN) if native else (count, _MODEL_HIDDEN, _ROUTED_INTERMEDIATE)
-    )
-    shapes = {
-        "expert_weight": (2 * shared_width, _MODEL_HIDDEN),
-        "expert_down_weight": (_MODEL_HIDDEN, shared_width),
-        "batch_expert_weight": (count, _MODEL_HIDDEN, _MODEL_HIDDEN),
-        "batch_expert_down_weight": down_shape,
-    }
-    if first.dtype == torch.int8:
-        shapes.update(
-            expert_channel_scale=(2 * shared_width,),
-            expert_down_channel_scale=(_MODEL_HIDDEN,),
-            batch_expert_channel_scale=(count, _MODEL_HIDDEN),
-            batch_expert_down_channel_scale=(count, _MODEL_HIDDEN),
+    if routed_moe_tp:
+        if nz_up != nz_down:
+            raise ValueError("routed expert weights require paired native [E,K,N] FRACTAL_NZ or paired ND")
+        shapes = {
+            "expert_weight": (2 * w_tp, _MODEL_HIDDEN),
+            "expert_down_weight": (_MODEL_HIDDEN, w_tp),
+            "batch_expert_weight": (count, _MODEL_HIDDEN, 2 * w_tp),
+            "batch_expert_down_weight": (count, w_tp, _MODEL_HIDDEN),
+            "expert_channel_scale": (2 * w_tp,),
+            "expert_down_channel_scale": (_MODEL_HIDDEN,),
+            "batch_expert_channel_scale": (count, 2 * w_tp),
+            "batch_expert_down_channel_scale": (count, _MODEL_HIDDEN),
+        }
+    else:
+        native = tuple(down.shape) == (count, _ROUTED_INTERMEDIATE, _MODEL_HIDDEN)
+        if nz_up != nz_down or (nz_up and not native):
+            raise ValueError("routed expert weights require paired native [E,K,N] FRACTAL_NZ or paired ND")
+        down_shape = (
+            (count, _ROUTED_INTERMEDIATE, _MODEL_HIDDEN) if native else (count, _MODEL_HIDDEN, _ROUTED_INTERMEDIATE)
         )
+        shapes = {
+            "expert_weight": (2 * shared_width, _MODEL_HIDDEN),
+            "expert_down_weight": (_MODEL_HIDDEN, shared_width),
+            "batch_expert_weight": (count, _MODEL_HIDDEN, _MODEL_HIDDEN),
+            "batch_expert_down_weight": down_shape,
+        }
+        if first.dtype == torch.int8:
+            shapes.update(
+                expert_channel_scale=(2 * shared_width,),
+                expert_down_channel_scale=(_MODEL_HIDDEN,),
+                batch_expert_channel_scale=(count, _MODEL_HIDDEN),
+                batch_expert_down_channel_scale=(count, _MODEL_HIDDEN),
+            )
     for name, shape in shapes.items():
         tensor = inputs[name]
         if tuple(tensor.shape) != shape or not tensor.is_contiguous():
@@ -527,14 +574,20 @@ def state_byte_span(tensor: torch.Tensor) -> tuple[int, int]:
     return ptr, ptr + bytes_padded
 
 
-def check_abi_tensor(value: Any, device: Any, *, allow_expert_view: bool = False) -> None:
+def check_abi_tensor(
+    value: Any,
+    device: Any,
+    *,
+    allow_expert_view: bool = False,
+    allow_routed_tp_expert: bool = False,
+) -> None:
     if not isinstance(value, torch.Tensor) or value.device != device or value.dtype not in _SUPPORTED_DTYPES:
         raise ValueError("tensor device or dtype not supported")
     if value.device.type == "npu":
         import torch_npu
 
         fmt = int(torch_npu.get_npu_format(value))
-        if fmt not in (0, 2) and not (
+        is_ep_nz = (
             fmt == 29
             and allow_expert_view
             and value.dtype in (torch.int8, torch.bfloat16)
@@ -542,7 +595,23 @@ def check_abi_tensor(value: Any, device: Any, *, allow_expert_view: bool = False
             and value.shape[1] in (2048, 4096)
             and value.shape[2] == 4096
             and value.is_contiguous()
-        ):
+        )
+        is_routed_tp_nz = (
+            fmt == 29
+            and allow_expert_view
+            and allow_routed_tp_expert
+            and value.dtype == torch.int8
+            and value.ndim == 3
+            and value.shape[0] == _ROUTED_EXPERTS
+            and value.is_contiguous()
+            and (
+                (value.shape[1] == _MODEL_HIDDEN and 256 <= value.shape[2] <= 2048 and value.shape[2] % 256 == 0)
+                or (128 <= value.shape[1] <= 1024 and value.shape[1] % 128 == 0 and value.shape[2] == _MODEL_HIDDEN)
+            )
+        )
+        if is_routed_tp_nz and value.storage_offset() % (value.shape[1] * value.shape[2]) != 0:
+            raise ValueError("routed TP FRACTAL_NZ storage_offset must align to a whole expert")
+        if fmt not in (0, 2) and not (is_ep_nz or is_routed_tp_nz):
             raise ValueError("unsupported tensor format for MegaKernelMc2")
     if value.requires_grad or not value.is_contiguous() or value.data_ptr() % 512:
         raise ValueError("tensor must be contiguous, detached and 512-byte aligned")

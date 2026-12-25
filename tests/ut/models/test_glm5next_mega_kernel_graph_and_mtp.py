@@ -3125,7 +3125,8 @@ def test_kda_mla_boundary_exit_zero_copy_and_prefill_skips_gloo() -> None:
             assert step_runner.execute_model(sched_eager) is True
             assert agree_calls == [True]
 
-            # 2. Verify KDA->MLA boundary exit returns bank[37]/[15] zero-copy and contiguous compact_post/comb.
+            # 2. Verify KDA->MLA boundary exit returns zero-copy hidden/residual views and
+            #    contiguous static compact_post/compact_comb at rows > 1 (avoiding aclnnHcPost EZ1009).
             stream = h.npu_env.current_stream(torch.device("cpu"))
             plan = h.controller.prepare_capture_plan(desc_4, stream)
             assert plan is not None
@@ -3141,8 +3142,16 @@ def test_kda_mla_boundary_exit_zero_copy_and_prefill_skips_gloo() -> None:
                 h.controller._active_capture_plan.reset(tok)
             assert out_h.data_ptr() == b0.bank.non_status[37].data_ptr()
             assert out_r.data_ptr() == b0.bank.non_status[15].data_ptr()
-            assert out_p.data_ptr() == b0.bank.compact_post.data_ptr() and out_p.is_contiguous()
-            assert out_c.data_ptr() == b0.bank.compact_comb.data_ptr() and out_c.is_contiguous()
+            assert (
+                out_p.data_ptr() == b0.bank.compact_post.data_ptr()
+                and out_p.shape == (4, 4, 1)
+                and out_p.is_contiguous()
+            )
+            assert (
+                out_c.data_ptr() == b0.bank.compact_comb.data_ptr()
+                and out_c.shape == (4, 4, 4)
+                and out_c.is_contiguous()
+            )
             assert isinstance(graph_mod.MegaKernelGraphController, type)
         finally:
             real_gate.uninstall()

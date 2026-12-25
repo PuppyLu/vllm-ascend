@@ -1056,9 +1056,18 @@ def digest_agreement(raw, device, group, phase):
 FRAMEWORK_ADMISSION_TAG = 1 << 30
 REPLICATED_SHARED_TAG = 1 << 29
 ROUTED_TP_TAG = 1 << 28
+SKIP_UNUSED_DIAG_TAG = 1 << 27
 
 
-def admission_control(rounds, tp_size, framework, *, replicated_shared=False, routed_moe_tp=False):
+def admission_control(
+    rounds,
+    tp_size,
+    framework,
+    *,
+    replicated_shared=False,
+    routed_moe_tp=False,
+    skip_unused_diag_outputs=False,
+):
     """Encode the agreed session mode in the existing MC2 control attribute."""
     if type(rounds) is not int or not 1 <= rounds <= 27:
         raise ValueError("invalid topology propagation rounds")
@@ -1068,10 +1077,13 @@ def admission_control(rounds, tp_size, framework, *, replicated_shared=False, ro
         or type(framework) is not bool
         or type(replicated_shared) is not bool
         or type(routed_moe_tp) is not bool
+        or type(skip_unused_diag_outputs) is not bool
     ):
         raise ValueError("invalid framework admission control")
     if replicated_shared and not framework:
         raise ValueError("replicated shared admission requires framework mode")
+    if skip_unused_diag_outputs and not framework:
+        raise ValueError("skip_unused_diag_outputs admission requires framework mode")
     if routed_moe_tp:
         if not framework:
             raise ValueError("routed MoE-TP admission requires framework mode")
@@ -1088,6 +1100,8 @@ def admission_control(rounds, tp_size, framework, *, replicated_shared=False, ro
         control |= REPLICATED_SHARED_TAG
     if routed_moe_tp:
         control |= ROUTED_TP_TAG
+    if skip_unused_diag_outputs:
+        control |= SKIP_UNUSED_DIAG_TAG
     return control
 
 

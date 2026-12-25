@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import logging
@@ -32,6 +33,7 @@ from vllm_ascend.models.glm5next.mega_kernel_abi import (
     aligned_copy,
     check_abi_tensor,
     check_eps_close,
+    check_positive_eps,
     expert_bank_digest,
     routed_tp_intermediate_width,
     tensor_sha256,
@@ -67,6 +69,7 @@ from vllm_ascend.models.glm5next.mega_kernel_mla_session import (
     create_mla_torch_session,
     load_torch_mla_extension,
     mla_extension_capability_declared,
+    mla_extension_supports_idx_k_norm_eps,
     mla_extension_supports_tp_world_size,
 )
 from vllm_ascend.models.glm5next.mega_kernel_scheduler import V2SchedulerEvidence
@@ -78,8 +81,11 @@ from vllm_ascend.models.glm5next.mega_kernel_torch_session import (
 )
 from vllm_ascend.models.glm5next.mega_kernel_weights import (
     _reuse_or_align_weights,
+    free_native_ep_expert_storage,
+    install_kda_tp_prefill_moe_fallback,
     map_mla_static_weights,
     map_static_weights,
+    reshard_kda_ep_to_tp_weights,
 )
 
 logger = logging.getLogger(__name__)
@@ -161,6 +167,7 @@ def validate_mla_hccl_window_budgets(
     ep_exp_bytes: int | None = None,
     expert_dtype: torch.dtype | None = None,
     allow_dp_above_64: bool = False,
+    routed_moe_tp: bool = False,
 ) -> tuple[int, int]:
     """Validate TP/EP HCCL window & expansion budgets and DP2 kMaxRows=64 cap against exact A3 MTE P2P formulas."""
     if (
@@ -210,7 +217,7 @@ def validate_mla_hccl_window_budgets(
                 f"MLA TP HCCL window too small for tp_size={tp_size}, max_rows={max_admitted_rows}: "
                 f"peerSlotBytes={actual_tp_slot} < required {need_tp_slot} (set HCCL_BUFFSIZE >= {min_tp_mib} MiB)"
             )
-    if ep_world > 1:
+    if ep_world > 1 and not routed_moe_tp:
         if ep_exp_bytes is not None:
             min_ep_exp = _hccl_min_exp_bytes(ep_world)
             if int(ep_exp_bytes) < min_ep_exp:
@@ -330,22 +337,33 @@ def _build_mla_session_config(
     tp_size: int | None = None,
     mla_mode: int = 1,
     kda_heads_for_bank: int = 8,
+    routed_moe_tp: bool = False,
 ) -> MlaSessionConfig:
     attn = layer.self_attn
     indexer = getattr(attn, "indexer", None)
     is_mtp = bool(getattr(layer, "is_mtp_layer", False))
     enable_mhc = bool(getattr(layer, "mhc", False)) and not is_mtp
     eff_tp_size = ep_world if tp_size is None else int(tp_size)
-    if eff_tp_size < 1 or eff_tp_size > ep_world or ep_world % eff_tp_size != 0:
+    if routed_moe_tp:
+        if ep_world != 1 or ep_rank != 0:
+            raise ValueError(
+                f"MLA routed_moe_tp requires ep_world=1, ep_rank=0, got ep_world={ep_world}, ep_rank={ep_rank}"
+            )
+        routed_tp_intermediate_width(eff_tp_size)
+    elif eff_tp_size < 1 or eff_tp_size > ep_world or ep_world % eff_tp_size != 0:
         raise ValueError(f"MLA tp_size={eff_tp_size} must evenly divide ep_world={ep_world}")
     idx_kpool = int(getattr(indexer, "index_kpool", 4))
     if idx_kpool != 4:
         raise ValueError(f"MLA MegaKernel requires index_kpool == 4, got {idx_kpool}")
     raw_rms_norm_eps = getattr(layer, "rms_norm_eps", 1e-6)
+    rms_norm_eps = check_positive_eps(raw_rms_norm_eps, label="MLA rms_norm_eps")
     k_norm = getattr(indexer, "k_norm", None) if indexer is not None else None
-    idx_k_norm_eps = getattr(k_norm, "eps", getattr(k_norm, "variance_epsilon", 1e-6)) if k_norm is not None else 1e-6
-    check_eps_close(idx_k_norm_eps, raw_rms_norm_eps, label="MLA indexer.k_norm.eps")
-    rms_norm_eps = float(raw_rms_norm_eps)
+    raw_idx_k_norm_eps = (
+        getattr(k_norm, "eps", getattr(k_norm, "variance_epsilon", rms_norm_eps))
+        if k_norm is not None
+        else rms_norm_eps
+    )
+    idx_k_norm_eps = check_positive_eps(raw_idx_k_norm_eps, label="MLA indexer.k_norm.eps")
     for norm_name, norm_mod in (
         ("input_layernorm", getattr(layer, "input_layernorm", None)),
         ("post_attention_layernorm", getattr(layer, "post_attention_layernorm", None)),
@@ -386,6 +404,8 @@ def _build_mla_session_config(
         routed_scaling_factor=float(getattr(getattr(layer, "mlp", None), "routed_scaling_factor", 2.5)),
         softmax_scale=float(getattr(attn, "scaling", 256**-0.5)),
         kda_heads_for_bank=int(kda_heads_for_bank),
+        idx_k_norm_eps=idx_k_norm_eps,
+        routed_moe_tp=routed_moe_tp,
     )
 
 
@@ -672,11 +692,25 @@ def bootstrap(runner: Any, config_path: str):
         else:
             enable_expert_parallel = raw_enable_ep
         routed_moe_tp = _opt_bool(cfg, "routed_moe_tp", False)
+        enable_mla = _opt_bool(cfg, "enable_mla", False)
+        enable_mtp = _opt_bool(cfg, "enable_mtp", False)
+        skip_unused_diag_outputs = _opt_bool(cfg, "skip_unused_diag_outputs", routed_moe_tp)
+        zero_copy_kda_exit = _opt_bool(cfg, "zero_copy_kda_exit", True)
         tp_size_local = len(tp_ranks_local)
+        hybrid_ep_to_tp = False
         if routed_moe_tp and enable_expert_parallel:
-            raise ValueError(
-                "routed_moe_tp=True requires --enable-expert-parallel to be OFF (enable_expert_parallel=False)"
-            )
+            if enable_mla or enable_mtp:
+                raise ValueError(
+                    "routed_moe_tp=True with enable_mla/enable_mtp requires --enable-expert-parallel to be OFF "
+                    "(enable_expert_parallel=False); hybrid EP->TP resharding is KDA-only"
+                )
+            raw_ep_ranks = dist.get_process_group_ranks(get_ep_group().device_group)
+            if len(raw_ep_ranks) != tp_size_local or list(raw_ep_ranks) != list(tp_ranks_local) or tp_size_local <= 1:
+                raise ValueError(
+                    f"hybrid EP->TP routed_moe_tp requires ep_size == tp_size > 1 on matching ranks, "
+                    f"got tp_ranks={tp_ranks_local}, ep_ranks={raw_ep_ranks}"
+                )
+            hybrid_ep_to_tp = True
         if not routed_moe_tp and not enable_expert_parallel and tp_size_local > 1:
             raise ValueError("enable_expert_parallel=False with TP > 1 requires routed_moe_tp=True")
         if routed_moe_tp:
@@ -702,7 +736,8 @@ def bootstrap(runner: Any, config_path: str):
                 ascend_cfg = get_ascend_config()
             except Exception:
                 ascend_cfg = None
-        if tp_size > 1 and getattr(ascend_cfg, "enable_shared_expert_dp", False) is True:
+        shared_dp_active = tp_size > 1 and getattr(ascend_cfg, "enable_shared_expert_dp", False) is True
+        if shared_dp_active and not hybrid_ep_to_tp:
             raise ValueError(
                 "MegaKernel with TP > 1 requires TP-sharded shared experts; enable_shared_expert_dp is unsupported"
             )
@@ -743,9 +778,13 @@ def bootstrap(runner: Any, config_path: str):
             raise ValueError("routed_moe_tp=True is incompatible with expert_interleave=True")
         if routed_moe_tp and rank == 0:
             logger.info(
-                "MegaKernel routed_moe_tp enabled (TP=%d, W_tp=%d, ep_world=1, replicate_shared_experts=False).",
+                "MegaKernel routed_moe_tp enabled (TP=%d, W_tp=%d, ep_world=1, hybrid_ep_to_tp=%s, "
+                "skip_unused_diag_outputs=%s, zero_copy_kda_exit=%s, replicate_shared_experts=False).",
                 tp_size,
                 2048 // tp_size,
+                hybrid_ep_to_tp,
+                skip_unused_diag_outputs,
+                zero_copy_kda_exit,
             )
         if expert_interleave and rank == 0:
             logger.info(
@@ -769,12 +808,10 @@ def bootstrap(runner: Any, config_path: str):
                 raise ValueError("supply a reviewed manifest or explicitly accept a loaded-weight observation")
             manifest_raw = b""
             manifest = None
-        enable_mla = _opt_bool(cfg, "enable_mla", False)
-        enable_mtp = _opt_bool(cfg, "enable_mtp", False)
-        if routed_moe_tp and (enable_mla or enable_mtp):
+        if routed_moe_tp and enable_mtp:
             raise ValueError(
-                "routed_moe_tp Phase 1 supports KDA layers only; set enable_mla=false and enable_mtp=false "
-                "(MLA/MTP stay on native vLLM-Ascend MoE-TP)"
+                "routed_moe_tp currently supports KDA + backbone MLA layers; set enable_mtp=false "
+                "(MTP stays on native vLLM-Ascend MoE-TP)"
             )
         mla_require_sync_status = False
         require_reviewed_mla_manifest = False
@@ -901,6 +938,28 @@ def bootstrap(runner: Any, config_path: str):
         dist.all_gather_object(all_mtp_ids, mtp_ids, group=control)
         if any(x != mtp_ids for x in all_mtp_ids):
             raise RuntimeError("target MTP layer lists disagree across ranks")
+    pre_resharded_kda: dict[int, Any] | None = None
+    if hybrid_ep_to_tp:
+        pre_resharded_kda = {}
+        reshard_error: Exception | None = None
+        try:
+            for layer in layers:
+                pre_resharded_kda[layer.layer_idx] = reshard_kda_ep_to_tp_weights(
+                    layer,
+                    ep_rank=tp_rank,
+                    ep_world=tp_size,
+                    tp_rank=tp_rank,
+                    tp_size=tp_size,
+                    tp_group=tp,
+                    allow_nz=cfg.get("allow_nz") is True,
+                    control_group=control,
+                )
+        except Exception as exc:
+            reshard_error = exc
+        agree_or_abort(reshard_error, control_device, control, "MC2 hybrid EP->TP KDA weight reshard")
+        if reshard_error is not None:
+            raise reshard_error
+
     if manifest is None:
         from vllm_ascend.models.glm5next.mega_kernel_manifest import build_loaded_manifest
 
@@ -916,6 +975,8 @@ def bootstrap(runner: Any, config_path: str):
             expert_postprocessed=True,
             expert_interleave=expert_interleave,
             routed_moe_tp=routed_moe_tp,
+            pre_resharded_by_layer=pre_resharded_kda,
+            allow_replicated_shared_slice=shared_dp_active,
         )
     local_error = None
     try:
@@ -987,6 +1048,7 @@ def bootstrap(runner: Any, config_path: str):
                 max_total_rows=abi.max_total_rows,
                 expert_dtype=mla_expert_dtype,
                 allow_dp_above_64=allow_dp_mla_above_64,
+                routed_moe_tp=routed_moe_tp,
             )
         tp_name, ep_name = HcclDomainInspector().inspect((tp, ep), device, rank, world)
         op, prepare_fn = load_torch_mc2_extension()
@@ -1158,7 +1220,14 @@ def bootstrap(runner: Any, config_path: str):
         _gate.attach_dp_step_hooks(runner, wrap_run_fullgraph=not use_full_graph)
 
     sessions, layer_backends = [], []
-    prop_rounds = admission_control(1, tp_size, True, replicated_shared=replicate_shared, routed_moe_tp=routed_moe_tp)
+    prop_rounds = admission_control(
+        1,
+        tp_size,
+        True,
+        replicated_shared=replicate_shared,
+        routed_moe_tp=routed_moe_tp,
+        skip_unused_diag_outputs=skip_unused_diag_outputs,
+    )
 
     def build_kda_session(layer, ordinal, item, weights, heads, model_heads, local_range):
         sc = Mc2SessionConfig(
@@ -1193,6 +1262,7 @@ def bootstrap(runner: Any, config_path: str):
             generated_header_sha256=header_hash,
             compute_device=device,
             routed_moe_tp=routed_moe_tp,
+            skip_unused_diag_outputs=skip_unused_diag_outputs,
         )
         epoch = manifest["model_digest"] + ":" + str(layer.layer_idx)
         session = create_torch_session(
@@ -1238,6 +1308,10 @@ def bootstrap(runner: Any, config_path: str):
                 routed_moe_tp=routed_moe_tp,
                 tp_size=tp_size,
                 tp_rank=tp_rank,
+                pre_resharded_routed=(
+                    pre_resharded_kda.get(layer.layer_idx) if pre_resharded_kda is not None else None
+                ),
+                allow_replicated_shared_slice=shared_dp_active,
             )
             weights = _reuse_or_align_weights(
                 weights,
@@ -1250,13 +1324,14 @@ def bootstrap(runner: Any, config_path: str):
             raw_shared_inter = item.get("model_shared_intermediate")
             if type(raw_shared_inter) is not int:
                 raise ValueError("model_shared_intermediate in manifest must be an integer")
-            validate_shared_expert_tp_layout(
-                layer,
-                tp_rank=head_rank,
-                tp_size=tp_size,
-                local_shared_width=local_shared_width,
-                model_shared_intermediate=raw_shared_inter,
-            )
+            if not shared_dp_active:
+                validate_shared_expert_tp_layout(
+                    layer,
+                    tp_rank=head_rank,
+                    tp_size=tp_size,
+                    local_shared_width=local_shared_width,
+                    model_shared_intermediate=raw_shared_inter,
+                )
             if replicate_shared and (
                 raw_shared_inter <= 0
                 or raw_shared_inter > 2048
@@ -1323,6 +1398,36 @@ def bootstrap(runner: Any, config_path: str):
         digest_agreement(fa_ga_digest, control_device, control, "startup replicated f_a/g_a projection")
         sessions.append(session)
         layer_backends.append((layer, backend))
+
+    if hybrid_ep_to_tp:
+        total_freed_bytes = 0
+        for layer, backend in layer_backends:
+            w = backend.static_weights
+            total_freed_bytes += free_native_ep_expert_storage(
+                layer,
+                keep_tensors=(w["batch_expert_weight"], w["batch_expert_down_weight"]),
+            )
+            install_kda_tp_prefill_moe_fallback(
+                layer,
+                weights=w,
+                tp_group=tp,
+                tp_size=tp_size,
+                shared_replicated=shared_dp_active,
+            )
+        gc.collect()
+        empty_cache = getattr(getattr(torch, "npu", None), "empty_cache", None)
+        if callable(empty_cache):
+            empty_cache()
+        if rank == 0:
+            logger.info(
+                "MegaKernel hybrid EP%d->TP%d KDA reshard complete on %d KDA layers "
+                "(freed %.1f MiB unused KDA EP storages; native MLA layers untouched; shared_dp=%s).",
+                tp_size,
+                tp_size,
+                len(layer_backends),
+                total_freed_bytes / (1024 * 1024),
+                shared_dp_active,
+            )
 
     coordinator = StepDecodeCoordinator(
         gate=_gate,
@@ -1444,14 +1549,14 @@ def bootstrap(runner: Any, config_path: str):
                 )
             if len(MLA_INT_ATTR_NAMES) != 16:
                 raise RuntimeError(f"MLA ABI expected 16 int_attrs, found {len(MLA_INT_ATTR_NAMES)}")
-            if dp_size > 1 and not mla_extension_supports_tp_world_size():
+            if (dp_size > 1 or routed_moe_tp) and not mla_extension_supports_tp_world_size():
                 detail = (
                     "extension declared or Meta-validated < 16 int_attrs"
                     if mla_extension_capability_declared()
                     else "extension neither declared supports_tp_world_size/max_int_attrs nor passed 16-int Meta probe"
                 )
                 raise RuntimeError(
-                    "MLA/MTP MegaKernel under DP > 1 requires a torch extension with 16-int attr ABI "
+                    "MLA/MTP MegaKernel under DP > 1 or routed_moe_tp requires a torch extension with 16-int attr ABI "
                     f"(explicit tp_world_size support): {detail}"
                 )
         except Exception as exc:
@@ -1516,14 +1621,23 @@ def bootstrap(runner: Any, config_path: str):
                         raise ValueError("MLA layer tp_rank disagrees with DPxTP=EP topology")
                     m_weights = map_mla_static_weights(
                         mla_layer,
-                        ep_rank=rank,
-                        ep_world=world,
+                        ep_rank=ep_rank,
+                        ep_world=ep_world,
                         allow_nz=cfg.get("allow_nz") is True,
                         expert_postprocessed=True,
                         expert_interleave=expert_interleave,
                         validate_variant=False,
+                        routed_moe_tp=routed_moe_tp,
+                        tp_size=tp_size,
+                        tp_rank=tp_rank,
                     )
-                    m_weights = _reuse_or_align_weights(m_weights, device, check_abi_tensor, aligned_copy)
+                    m_weights = _reuse_or_align_weights(
+                        m_weights,
+                        device,
+                        check_abi_tensor,
+                        aligned_copy,
+                        allow_routed_tp_expert=routed_moe_tp,
+                    )
                     mla_variant = validate_mla_dtype_variant(m_weights)
                     mla_variant_bytes = repr(mla_variant).encode("ascii")
                     mla_shared_width = int(m_weights["shared_down_weight"].shape[1])
@@ -1564,15 +1678,18 @@ def bootstrap(runner: Any, config_path: str):
                     if isinstance(mla_item, dict):
                         exp_digests = mla_item.get("expert_shard_digests")
                         if exp_digests is not None:
+                            expected_mla_exp_digests = tp_size if routed_moe_tp else world
+                            mla_exp_digest_idx = tp_rank if routed_moe_tp else rank
                             if (
                                 not isinstance(exp_digests, list)
-                                or len(exp_digests) != world
+                                or len(exp_digests) != expected_mla_exp_digests
                                 or not all(_is_valid_sha256_hex(d) for d in exp_digests)
                             ):
                                 raise ValueError(
-                                    "MLA manifest expert_shard_digests must be a list of EP-world SHA-256 hex strings"
+                                    "MLA manifest expert_shard_digests must be a list of "
+                                    f"{expected_mla_exp_digests} SHA-256 hex strings"
                                 )
-                            if expert_bank_digest(m_weights) != exp_digests[rank]:
+                            if expert_bank_digest(m_weights) != exp_digests[mla_exp_digest_idx]:
                                 raise ValueError(
                                     f"MLA layer {mla_layer.layer_idx} local expert shard disagrees with manifest"
                                 )
@@ -1624,13 +1741,22 @@ def bootstrap(runner: Any, config_path: str):
                         ep_name=ep_name,
                         tp_alg=cfg["tp_algorithm"],
                         ep_alg=cfg["ep_algorithm"],
-                        ep_rank=rank,
-                        ep_world=world,
+                        ep_rank=ep_rank,
+                        ep_world=ep_world,
                         device=device,
                         tp_size=tp_size,
                         mla_mode=mla_mode_cfg,
                         kda_heads_for_bank=kda_heads_bank,
+                        routed_moe_tp=routed_moe_tp,
                     )
+                    if (
+                        abs(m_cfg.idx_k_norm_eps - m_cfg.rms_norm_eps) > 1e-12
+                        and not mla_extension_supports_idx_k_norm_eps()
+                    ):
+                        raise RuntimeError(
+                            f"MLA layer {mla_layer.layer_idx} has idx_k_norm_eps={m_cfg.idx_k_norm_eps} != "
+                            f"rms_norm_eps={m_cfg.rms_norm_eps}, which requires a 7-float MLA Torch extension"
+                        )
                     m_session = create_mla_torch_session(
                         m_cfg,
                         layer_idx=mla_layer.layer_idx,
@@ -1641,10 +1767,11 @@ def bootstrap(runner: Any, config_path: str):
                         prepare_fn=mla_prepare_fn,
                     )
                     int_attrs = m_session._int_attrs()
-                    if len(int_attrs) != 16 or int_attrs[-2:] != [world, tp_size]:
+                    expected_world_pair = [ep_world, tp_size]
+                    if len(int_attrs) != 16 or int_attrs[-2:] != expected_world_pair:
                         raise ValueError(
                             f"MLA layer {mla_layer.layer_idx} 16-int attr ABI mismatch: got {int_attrs[-2:]} "
-                            f"expected [{world}, {tp_size}]"
+                            f"expected {expected_world_pair}"
                         )
                     m_backend = MegaKernelMlaBackend(m_session, m_weights)
                     m_backend.validate_static_once(mla_layer)
@@ -1922,6 +2049,7 @@ def bootstrap(runner: Any, config_path: str):
             dp_compact_status=dp_compact_status,
             bypass_single_row_megakernel=bypass_single_row_megakernel,
             mla_require_sync_status=mla_require_sync_status,
+            zero_copy_kda_exit=zero_copy_kda_exit,
         )
         controller.install()
         if dp_size > 1:

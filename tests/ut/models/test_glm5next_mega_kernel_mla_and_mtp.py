@@ -109,7 +109,8 @@ def test_mla_abi_contract_counts():
     assert len(MLA_OUTPUT_NAMES) == 7
     assert len(MLA_INT_ATTR_NAMES) == 16
     assert MLA_INT_ATTR_NAMES[-2:] == ("ep_world_size", "tp_world_size")
-    assert len(MLA_FLOAT_ATTR_NAMES) == 6
+    assert len(MLA_FLOAT_ATTR_NAMES) == 7
+    assert MLA_FLOAT_ATTR_NAMES[-1] == "idx_k_norm_eps"
     specs_mhc = mla_output_specs(32, enable_mhc=True)
     specs_mtp = mla_output_specs(32, enable_mhc=False)
     assert specs_mhc[1] == ((32, 4, 4096), torch.bfloat16)
@@ -210,7 +211,7 @@ def test_mla_session_shared_pool_padding_safety_and_mtp_unsummed_return():
         assert len(inputs) == 51
         assert len(outputs) == 7
         assert len(iattrs) == 16
-        assert len(fattrs) == 6
+        assert len(fattrs) == 7
         return _FakeHandle(inputs, outputs)
 
     # 1. Backbone MLA layer sharing bucket & ping-pong bank
@@ -1803,7 +1804,8 @@ def test_mla_c07_tail_ring_bounds_storage_span_and_knorm_eps_parity():
     with pytest.raises(UnsupportedDecode, match="disagrees with live/bound"):
         ctrl._validate_mla_plan_metadata(plan, layer_t8, {**meta_ok, "tail_ring_cap": 8})
 
-    # 4. Guardrail #2: index_kpool != 4 and idx.k_norm.eps != rms_norm_eps fail closed everywhere
+    # 4. Guardrail #2: index_kpool != 4 and non-positive/NaN idx.k_norm.eps fail closed everywhere,
+    # while valid distinct idx.k_norm.eps (e.g. GLM-5.3-Flash rms_norm_eps=1e-5, k_norm.eps=1e-6) is forwarded!
     layer_bad_kpool = _make_readiness_mla_layer(index_kpool=2, ep_world=16, tp_size=8)
     with pytest.raises(WeightContractError, match="index_kpool == 4"):
         _WEIGHTS.map_mla_static_weights(layer_bad_kpool, ep_rank=0, ep_world=16, expert_postprocessed=True)
@@ -1812,16 +1814,36 @@ def test_mla_c07_tail_ring_bounds_storage_span_and_knorm_eps_parity():
             layer_bad_kpool, tp_name="tp", ep_name="ep", tp_alg="r", ep_alg="a", ep_rank=0, ep_world=16, device="cpu"
         )
 
-    layer_bad_eps = _make_readiness_mla_layer(rms_norm_eps=1e-6, k_norm_eps=1e-5, ep_world=16, tp_size=8)
+    layer_nonpos_eps = _make_readiness_mla_layer(rms_norm_eps=1e-5, k_norm_eps=0.0, ep_world=16, tp_size=8)
     with pytest.raises(WeightContractError, match=r"indexer\.k_norm\.eps"):
-        _WEIGHTS.map_mla_static_weights(layer_bad_eps, ep_rank=0, ep_world=16, expert_postprocessed=True)
+        _WEIGHTS.map_mla_static_weights(layer_nonpos_eps, ep_rank=0, ep_world=16, expert_postprocessed=True)
     with pytest.raises(ValueError, match=r"indexer\.k_norm\.eps"):
         _BOOTSTRAP._build_mla_session_config(
-            layer_bad_eps, tp_name="tp", ep_name="ep", tp_alg="r", ep_alg="a", ep_rank=0, ep_world=16, device="cpu"
+            layer_nonpos_eps, tp_name="tp", ep_name="ep", tp_alg="r", ep_alg="a", ep_rank=0, ep_world=16, device="cpu"
         )
     backend = _ADAPTER.MegaKernelMlaBackend(sess, {})
     with pytest.raises(UnsupportedDecode, match=r"indexer\.k_norm\.eps"):
-        backend.validate_static(layer_bad_eps)
+        backend.validate_static(layer_nonpos_eps)
+
+    # Distinct valid eps (GLM-5.3-Flash: rms_norm_eps=1e-5, k_norm.eps=1e-6) passes and propagates cleanly
+    layer_distinct = _make_readiness_mla_layer(rms_norm_eps=1e-5, k_norm_eps=1e-6, ep_world=16, tp_size=8)
+    mapped_d = _WEIGHTS.map_mla_static_weights(layer_distinct, ep_rank=0, ep_world=16, expert_postprocessed=True)
+    assert mapped_d["idx_compress_ape"].shape == (4, 128)
+    mcfg_d = _BOOTSTRAP._build_mla_session_config(
+        layer_distinct,
+        tp_name="tp",
+        ep_name="ep",
+        tp_alg="r",
+        ep_alg="a",
+        ep_rank=0,
+        ep_world=16,
+        device="cpu",
+        tp_size=8,
+    )
+    assert mcfg_d.index_kpool == 4 and mcfg_d.rms_norm_eps == 1e-5 and mcfg_d.idx_k_norm_eps == 1e-6
+    # Backend still rejects if layer's k_norm.eps disagrees with session's configured idx_k_norm_eps
+    with pytest.raises(UnsupportedDecode, match=r"indexer\.k_norm\.eps"):
+        backend.validate_static(_make_readiness_mla_layer(rms_norm_eps=1e-6, k_norm_eps=1e-5, ep_world=16, tp_size=8))
 
     # Matching eps=1e-6 passes cleanly
     layer_good = _make_readiness_mla_layer(rms_norm_eps=1e-6, k_norm_eps=1e-6, ep_world=16, tp_size=8)
@@ -1830,7 +1852,70 @@ def test_mla_c07_tail_ring_bounds_storage_span_and_knorm_eps_parity():
     mcfg = _BOOTSTRAP._build_mla_session_config(
         layer_good, tp_name="tp", ep_name="ep", tp_alg="r", ep_alg="a", ep_rank=0, ep_world=16, device="cpu", tp_size=8
     )
-    assert mcfg.index_kpool == 4 and mcfg.rms_norm_eps == 1e-6
+    assert mcfg.index_kpool == 4 and mcfg.rms_norm_eps == 1e-6 and mcfg.idx_k_norm_eps == 1e-6
+
+    # 5. Routed MoE-TP (ep_world=1, tp_size=16) + distinct GLM-5.3-Flash eps (1e-5 vs 1e-6) maps & builds ABI cleanly
+    layer_rtp = _make_readiness_mla_layer(rms_norm_eps=1e-5, k_norm_eps=1e-6, ep_world=1, tp_size=16)
+    moe_scheme_type = type(
+        "AscendW8A8DynamicFusedMoEMethod",
+        (),
+        {"__module__": "vllm_ascend.quantization.methods.w8a8.w8a8_dynamic", "act_quant_type": torch.int8},
+    )
+    lin_scheme_type = type(
+        "AscendW8A8DynamicLinearMethod",
+        (),
+        {"__module__": "vllm_ascend.quantization.methods.w8a8.w8a8_dynamic", "act_quant_type": torch.int8},
+    )
+    exp = layer_rtp.mlp.experts.routed_experts
+    exp.quant_method = types.SimpleNamespace(quant_method=moe_scheme_type())
+    exp.w13_weight = torch.zeros((288, 4096, 256), dtype=torch.int8)
+    exp.w13_weight_scale = torch.ones((288, 256), dtype=torch.float32)
+    exp.w2_weight = torch.zeros((288, 128, 4096), dtype=torch.int8)
+    exp.w2_weight_scale = torch.ones((288, 4096), dtype=torch.float32)
+    exp.moe_config = types.SimpleNamespace(
+        tp_size=16, tp_rank=0, ep_size=1, ep_rank=0, intermediate_size_per_partition=128
+    )
+    layer_rtp.mlp.shared_experts.gate_up_proj.quant_method = types.SimpleNamespace(quant_method=lin_scheme_type())
+    layer_rtp.mlp.shared_experts.gate_up_proj.weight = torch.zeros((4096, 256), dtype=torch.int8)
+    layer_rtp.mlp.shared_experts.gate_up_proj.weight_scale = torch.ones((256,), dtype=torch.float32)
+    layer_rtp.mlp.shared_experts.down_proj.quant_method = types.SimpleNamespace(quant_method=lin_scheme_type())
+    layer_rtp.mlp.shared_experts.down_proj.weight = torch.zeros((128, 4096), dtype=torch.int8)
+    layer_rtp.mlp.shared_experts.down_proj.weight_scale = torch.ones((4096,), dtype=torch.float32)
+    mapped_rtp = _WEIGHTS.map_mla_static_weights(
+        layer_rtp,
+        ep_rank=0,
+        ep_world=1,
+        expert_postprocessed=True,
+        routed_moe_tp=True,
+        tp_size=16,
+        tp_rank=0,
+    )
+    assert mapped_rtp["routed_gate_up_weight"].shape == (288, 4096, 256)
+    assert mapped_rtp["routed_down_weight"].shape == (288, 128, 4096)
+    mcfg_rtp = _BOOTSTRAP._build_mla_session_config(
+        layer_rtp,
+        tp_name="tp",
+        ep_name="ep0",
+        tp_alg="r",
+        ep_alg="a",
+        ep_rank=0,
+        ep_world=1,
+        device="cpu",
+        tp_size=16,
+        routed_moe_tp=True,
+    )
+    sess_rtp = _MLA_SESSION.MegaKernelMlaTorchSession(
+        mcfg_rtp,
+        layer_idx=3,
+        layer_ordinal=3,
+        static_weights=mapped_rtp,
+        buffer_pool=pool,
+        op=lambda *a: None,
+        prepare_fn=None,
+    )
+    assert sess_rtp._int_attrs()[-2:] == [1, 16]
+    fattrs_rtp = sess_rtp._float_attrs()
+    assert len(fattrs_rtp) == 7 and fattrs_rtp[0] == 1e-5 and fattrs_rtp[6] == 1e-6
 
 
 def test_mla_c06_c08_strict_active_rows_and_shrinking_block_table_invalidation():

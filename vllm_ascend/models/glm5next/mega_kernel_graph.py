@@ -41,6 +41,7 @@ from vllm_ascend.models.glm5next.mega_kernel_torch_session import (
     _is_row_contiguous_strided,
     _PendingCommit,
     _resolve_in_graph_ssm_ops,
+    reset_kda_status_slab,
 )
 
 logger = logging.getLogger(__name__)
@@ -232,6 +233,7 @@ class MegaKernelGraphController:
         mla_require_sync_status: bool = False,
         dp_compact_status: bool = False,
         bypass_single_row_megakernel: bool = False,
+        zero_copy_kda_exit: bool = True,
     ) -> None:
         self.runner = runner
         self.gate = gate
@@ -240,6 +242,15 @@ class MegaKernelGraphController:
         self.layer_entries = list(layer_entries)
         self._layer_backends: dict[int, Any] = {layer.layer_idx: backend for layer, backend in self.layer_entries}
         self._has_kda_layers: bool = any(getattr(lyr, "layer_kind", None) != "mla" for lyr, _ in self.layer_entries)
+        self._kda_skip_unused_diag: bool = any(
+            bool(
+                getattr(b, "skip_unused_diag_outputs", False)
+                or getattr(getattr(b, "session", None), "skip_unused_diag_outputs", False)
+                or getattr(getattr(getattr(b, "session", None), "config", None), "skip_unused_diag_outputs", False)
+            )
+            for lyr, b in self.layer_entries
+            if getattr(lyr, "layer_kind", None) != "mla"
+        )
         self.abi = abi
         self.world = int(world)
         self.dp_size = max(1, int(dp_size))
@@ -253,6 +264,7 @@ class MegaKernelGraphController:
         self.mla_require_sync_status = bool(mla_require_sync_status)
         self.dp_compact_status = bool(dp_compact_status)
         self.bypass_single_row_megakernel = bool(bypass_single_row_megakernel)
+        self.zero_copy_kda_exit = bool(zero_copy_kda_exit)
         if self.status_check_interval < 0:
             raise ValueError("status_check_interval must be >= 0")
 
@@ -1012,7 +1024,12 @@ class MegaKernelGraphController:
                 else None
             )
             if status_slab_view is not None:
-                status_slab_view.fill_(-(2**31))
+                reset_kda_status_slab(
+                    status_slab_view,
+                    padded_rows,
+                    skip_unused_diag=self._kda_skip_unused_diag,
+                    zero_full=True,
+                )
             if mla_status_slab_view is not None:
                 mla_status_slab_view.fill_(-(2**31))
             plan = FullGraphPlan(
@@ -2487,17 +2504,23 @@ class MegaKernelGraphController:
                     # KDA writes six 128-word blocks per row/layer, with no generation or
                     # aggregate error word. Sentinel probes only verify sampled writes.
                     # First, periodic and peer-forced synchronous checks cover every word.
-                    slab = plan.status_slab_view
-                    if self.dp_compact_status and async_status:
-                        slab = slab[::_KDA_STATUS_BLOCK_WORDS]
-                    slab.fill_(-(2**31))
+                    if self._kda_skip_unused_diag:
+                        reset_kda_status_slab(plan.status_slab_view, plan.padded_rows, skip_unused_diag=True)
+                    else:
+                        slab = plan.status_slab_view
+                        if self.dp_compact_status and async_status:
+                            slab = slab[::_KDA_STATUS_BLOCK_WORDS]
+                        slab.fill_(-(2**31))
                 else:
                     for kda_layer, _ in self.layer_entries:
                         if getattr(kda_layer, "layer_kind", None) == "mla":
                             continue
                         binding = plan.layer_bindings[kda_layer.layer_idx]
                         for status_tensor in binding.status_buffers.values():
-                            status_tensor.fill_(-(2**31))
+                            if self._kda_skip_unused_diag:
+                                status_tensor.reshape(-1)[:16].fill_(-(2**31))
+                            else:
+                                status_tensor.fill_(-(2**31))
         if actual_rows == 0:
             plan.set_inactive_capture_rows()
             return
@@ -2574,7 +2597,11 @@ class MegaKernelGraphController:
             return
         plan.bucket.set_active_rows(actual_rows)
         if plan.tokens_per_req == 1 and plan.status_slab_view is not None:
-            plan.status_slab_view.fill_(-(2**31))
+            reset_kda_status_slab(
+                plan.status_slab_view,
+                plan.padded_rows,
+                skip_unused_diag=self._kda_skip_unused_diag,
+            )
         staged_groups = set()
         for layer, decoded in kda_decoded_entries:
             group_key = plan.layer_slot_groups.get(layer.layer_idx, ("layer", layer.layer_idx))
@@ -2595,6 +2622,76 @@ class MegaKernelGraphController:
                 if actual_rows < plan.padded_rows:
                     slot_bufs.conv_offsets_i64[actual_rows:].zero_()
                     slot_bufs.spec_rec_slots_i64[actual_rows:].zero_()
+
+    def _log_full_graph_status_failure(
+        self,
+        plan: FullGraphPlan,
+        kda_entries: list[Any],
+        *,
+        local_bad: int,
+        bad_kda: bool,
+        bad_mla: bool,
+        eval_err: Exception | None,
+        pending_err: Exception | None,
+    ) -> None:
+        """Emit compact per-layer status diagnostics right before aborting a failed FULL graph step."""
+        try:
+            rank = dist.get_rank(self.control_group) if self.control_group is not None else -1
+        except Exception:
+            rank = -1
+        if not local_bad:
+            return
+        kda_details: list[str] = []
+        mla_details: list[str] = []
+        try:
+            if bad_kda:
+                for layer in kda_entries:
+                    binding = plan.layer_bindings.get(layer.layer_idx)
+                    if binding is None:
+                        continue
+                    for status_idx, status_tensor in binding.status_buffers.items():
+                        nz = torch.nonzero(status_tensor, as_tuple=False)
+                        if nz.numel() == 0:
+                            continue
+                        flat_vals = status_tensor[tuple(nz[:4].T)].detach().cpu().tolist()
+                        coords = nz[:4].detach().cpu().tolist()
+                        kda_details.append(
+                            f"L{layer.layer_idx}.out[{status_idx}](n={int(nz.shape[0])},vals={flat_vals},idx={coords})"
+                        )
+                        if len(kda_details) >= 8:
+                            break
+                    if len(kda_details) >= 8:
+                        break
+            if bad_mla:
+                for layer, _ in plan.mla_layers:
+                    binding = plan.layer_bindings.get(layer.layer_idx)
+                    if binding is None:
+                        continue
+                    st = binding.outputs[6]
+                    nz = torch.nonzero(st, as_tuple=False)
+                    if nz.numel() == 0:
+                        continue
+                    flat_vals = st[tuple(nz[:4].T)].detach().cpu().tolist()
+                    mla_details.append(f"MLA_L{layer.layer_idx}(n={int(nz.shape[0])},vals={flat_vals})")
+                    if len(mla_details) >= 8:
+                        break
+        except Exception as diag_exc:
+            kda_details.append(f"diag_err={diag_exc!r}")
+        logger.error(
+            "MC2 FULL graph status failure on rank=%d (padded_rows=%d, active_rows=%d, tpr=%d, replay=%d, "
+            "bad_kda=%s, bad_mla=%s, eval_err=%r, pending_err=%r, kda=%s, mla=%s)",
+            rank,
+            plan.padded_rows,
+            plan.last_active_rows,
+            plan.tokens_per_req,
+            plan.replay_count,
+            bad_kda,
+            bad_mla,
+            eval_err,
+            pending_err,
+            kda_details,
+            mla_details,
+        )
 
     def _commit_replay(
         self,
@@ -2662,6 +2759,15 @@ class MegaKernelGraphController:
                 flag[0] = local_bad
                 dist.all_reduce(flag, op=torch.distributed.ReduceOp.MAX, group=self.control_group)
                 if bool(flag.item()):
+                    self._log_full_graph_status_failure(
+                        plan,
+                        kda_entries,
+                        local_bad=local_bad,
+                        bad_kda=bad_kda,
+                        bad_mla=bad_mla,
+                        eval_err=eval_err,
+                        pending_err=pending_err,
+                    )
                     self.pool._mark_sessions_failed()
                     raise MegaKernelCollectiveError(
                         "MC2 FULL graph status check failed on at least one rank; abort job"

@@ -1336,10 +1336,19 @@ class DecodeLayerAdapter:
                 is_final_layer = this.layer_idx == this.num_hidden_layers - 1
                 direct_next_layers = getattr(capture_plan, "direct_next_layers", ())
                 produces_direct_next = (not is_final_layer) and (this.layer_idx in direct_next_layers)
+                zero_copy_exit = getattr(graph_controller, "zero_copy_kda_exit", True)
+                # At rows > 1, bank.non_status[17][:, :4] and [18][:, :16] have row stride 128
+                # (non-contiguous), which aclnnHcPost rejects (EZ1009) at KDA->Native-MLA exits.
+                # Keep zero-copy for all direct KDA->KDA links, custom-op output-buffer copies,
+                # and rows == 1 (where stride-128 row-0 slices are already contiguous).
                 skip_output_compact = (
                     capture_plan.tokens_per_req == 1
                     and (not is_final_layer)
-                    and (produces_direct_next or (use_custom_op and needs_output_buffer))
+                    and (
+                        produces_direct_next
+                        or (zero_copy_exit and binding.bucket.rows == 1)
+                        or (use_custom_op and needs_output_buffer)
+                    )
                 )
                 graph_kwargs: dict[str, Any] = {
                     "binding": binding,
@@ -2512,13 +2521,17 @@ class MegaKernelMlaBackend:
             raise UnsupportedDecode("FULL_MLA requires GLM-5.3-Flash KPool-4 indexer")
         if int(getattr(indexer, "index_kpool", 0)) != 4 or int(getattr(indexer, "topk_tokens", 0)) != 2048:
             raise UnsupportedDecode("FULL_MLA requires index_kpool=4 and index_topk=2048")
-        rms_norm_eps = getattr(layer, "rms_norm_eps", 1e-6)
         k_norm = getattr(indexer, "k_norm", None)
         idx_k_norm_eps = (
             getattr(k_norm, "eps", getattr(k_norm, "variance_epsilon", 1e-6)) if k_norm is not None else 1e-6
         )
         try:
-            check_eps_close(idx_k_norm_eps, rms_norm_eps, label="FULL_MLA indexer.k_norm.eps")
+            from vllm_ascend.models.glm5next.mega_kernel_abi import check_positive_eps
+
+            eps_val = check_positive_eps(idx_k_norm_eps, label="FULL_MLA indexer.k_norm.eps")
+            cfg_idx_eps = getattr(self.session.config, "idx_k_norm_eps", 0.0)
+            expected_idx_eps = cfg_idx_eps if cfg_idx_eps > 0.0 else self.session.config.rms_norm_eps
+            check_eps_close(eps_val, expected_idx_eps, label="FULL_MLA indexer.k_norm.eps")
         except ValueError as exc:
             raise UnsupportedDecode(str(exc)) from exc
         kv_cache, idx_k_cache, idx_tail_cache = _extract_mla_kv_caches(layer)

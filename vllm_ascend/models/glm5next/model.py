@@ -578,9 +578,23 @@ class Glm5NextDecoderLayer(nn.Module):
         post: torch.Tensor,
         comb: torch.Tensor,
     ):
-        return torch.ops._C_ascend.npu_hc_post(
-            x.unsqueeze(0), residual.unsqueeze(0), post.squeeze(-1).unsqueeze(0), comb.unsqueeze(0)
-        ).squeeze(0)
+        s = x.shape[0]
+        if post.ndim == 2:
+            post_3d = post.view(1, s, self.n) if post.is_contiguous() else post.contiguous().view(1, s, self.n)
+        elif post.is_contiguous():
+            post_3d = post.view(1, s, self.n)
+        else:
+            post_3d = post.squeeze(-1).contiguous().view(1, s, self.n)
+        x_3d = x.view(1, s, self.hidden_size) if x.is_contiguous() else x.contiguous().view(1, s, self.hidden_size)
+        res_4d = (
+            residual.view(1, s, self.n, self.hidden_size)
+            if residual.is_contiguous()
+            else residual.contiguous().view(1, s, self.n, self.hidden_size)
+        )
+        comb_4d = (
+            comb.view(1, s, self.n, self.n) if comb.is_contiguous() else comb.contiguous().view(1, s, self.n, self.n)
+        )
+        return torch.ops._C_ascend.npu_hc_post(x_3d, res_4d, post_3d, comb_4d)[0]
 
     def hc_post_pre(
         self,
@@ -708,13 +722,23 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         if post is None:
             return hidden_states
         assert residual is not None and comb is not None
+        s = hidden_states.shape[0]
+        hc = self.config.hc_mult
+        if post.ndim == 2:
+            post_3d = post.unsqueeze(0)
+        elif post.is_contiguous():
+            post_3d = post.view(1, s, hc)
+        else:
+            post_3d = post.squeeze(-1).unsqueeze(0)
         completed = torch.ops._C_ascend.npu_hc_post(
-            hidden_states.unsqueeze(0),
-            residual.unsqueeze(0),
-            post.squeeze(-1).unsqueeze(0),
-            comb.unsqueeze(0),
-        ).squeeze(0)
-        return hc_contract(completed, self.config.hc_mult)
+            hidden_states.view(1, s, self.config.hidden_size)
+            if hidden_states.is_contiguous()
+            else hidden_states.unsqueeze(0),
+            residual.view(1, s, hc, self.config.hidden_size) if residual.is_contiguous() else residual.unsqueeze(0),
+            post_3d,
+            comb.view(1, s, hc, hc) if comb.is_contiguous() else comb.unsqueeze(0),
+        )[0]
+        return hc_contract(completed, hc)
 
     def make_empty_intermediate_tensors(
         self,
@@ -1048,6 +1072,12 @@ class Glm5NextForCausalLM(nn.Module, HasInnerState, SupportsPP, DeepseekV2Mixtur
         logits = self.logits_processor(self.lm_head, hidden_states)
         return logits
 
+    def compute_logits_local(
+        self,
+        hidden_states: torch.Tensor,
+    ) -> torch.Tensor | None:
+        return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights)
@@ -1158,6 +1188,12 @@ class Glm5NextForConditionalGeneration(Glm4vForConditionalGeneration, HasInnerSt
 
     def set_embedding_num_tokens_padded(self, num_tokens_padded: int) -> None:
         self.language_model.set_embedding_num_tokens_padded(num_tokens_padded)
+
+    def compute_logits_local(
+        self,
+        hidden_states: torch.Tensor,
+    ) -> torch.Tensor | None:
+        return self.language_model.compute_logits_local(hidden_states)
 
     def load_weights(self, weights: Iterable[tuple[Any, ...]]) -> set[str]:
         # The visual merger's down_proj already contains the exported rotation.

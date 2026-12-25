@@ -1349,11 +1349,72 @@ class NPUModelRunner(GPUModelRunner):
                 pad_size = min(pad_size, int(dp_sync.num_tokens_across_dp.max().item()))
         return pad_size
 
+    def _try_tp_local_greedy_sample(self, hidden_states, input_batch, grammar_output):
+        """0-ULP TP local-argmax fast path for all-greedy decode steps.
+
+        Avoids full-vocab ParallelLMHead AllGather (19.5 MB BF16 at bs=64) by
+        computing local (max, global_idx) per TP shard and running a tiny
+        [tp_size, bs, 2] FP32 all_gather with exact lowest-index tie-breaking.
+        """
+        from vllm.distributed.parallel_state import get_tp_group
+        from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
+        from vllm.v1.worker.gpu.sample.output import SamplerOutput
+
+        from vllm_ascend.worker.v2.sample.tp_local_greedy import (
+            can_use_tp_local_greedy_sample,
+            tp_local_greedy_argmax,
+        )
+
+        tp_group = get_tp_group()
+        tp_size = tp_group.world_size
+        vocab_size = int(getattr(self, "vocab_size", 0))
+        if not can_use_tp_local_greedy_sample(
+            model=self.model,
+            sampler=self.sampler,
+            input_batch=input_batch,
+            grammar_output=grammar_output,
+            tp_size=tp_size,
+            vocab_size=vocab_size,
+        ):
+            return None
+
+        sample_hidden_states = hidden_states[input_batch.logits_indices]
+        local_logits = self.model.compute_logits_local(sample_hidden_states)
+        if local_logits is None:
+            return None
+
+        sampled = tp_local_greedy_argmax(
+            local_logits,
+            tp_rank=tp_group.rank_in_group,
+            tp_size=tp_size,
+            vocab_size=vocab_size,
+            tp_group=tp_group,
+        )
+        num_sampled, num_rejected = get_num_sampled_and_rejected(
+            input_batch.seq_lens.new_ones(input_batch.num_reqs),
+            input_batch.seq_lens,
+            input_batch.cu_num_logits,
+            input_batch.idx_mapping,
+            self.sampler.req_states.prefill_len.gpu,
+        )
+        sampler_output = SamplerOutput(
+            sampled_token_ids=sampled.view(-1, 1),
+            logprobs_tensors=None,
+            num_nans=None,
+            num_sampled=num_sampled,
+            num_rejected=num_rejected,
+            sampling_mask_tensors=None,
+        )
+        return sampler_output, num_sampled, num_rejected
+
     def sample(self, hidden_states, input_batch, grammar_output):
         """Override GPUModelRunner.sample for lmhead TP: every rank must feed
         compute_logits the same row count — pad up to ``_lmhead_tp_max_num_logits()``
         and trim back; prompt_logprobs stays unsupported (same as V1)."""
         if not lmhead_tp_enable():
+            fast_out = self._try_tp_local_greedy_sample(hidden_states, input_batch, grammar_output)
+            if fast_out is not None:
+                return fast_out
             return super().sample(hidden_states, input_batch, grammar_output)
 
         num_logits = input_batch.logits_indices.shape[0]

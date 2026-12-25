@@ -92,6 +92,11 @@ _MODEL_HIDDEN = 4096
 _ROUTED_INTERMEDIATE = 2048
 _ROUTED_EXPERTS = 288
 
+# Kernel-side fast-production flag (kMoeSkipUnusedDiagOutputs in moeModeFlags,
+# wired over ACLNN propagation_rounds bit 27 / SKIP_UNUSED_DIAG_TAG).
+MOE_SKIP_UNUSED_DIAG_OUTPUTS_FLAG = 1 << 8
+SKIP_UNUSED_DIAG_TAG = 1 << 27
+
 
 def aligned_empty(shape, dtype, device):
     """Allocate positive contiguous storage aligned to the Torch MC2 ABI."""
@@ -521,6 +526,7 @@ def allocate_output_buffers(
     *,
     init_non_status: bool = True,
     status_buffers: dict[int, torch.Tensor] | None = None,
+    skip_unused_diag: bool = False,
 ) -> list[torch.Tensor]:
     """Allocate 512-byte aligned MC2 outputs; optionally reuse preallocated status tensors."""
     specs = stage28_output_specs(heads, rows)
@@ -528,12 +534,20 @@ def allocate_output_buffers(
     for idx, (shape, dtype) in enumerate(specs):
         if status_buffers is not None and idx in status_buffers:
             val = status_buffers[idx]
-            val.fill_(-(2**31))
+            if skip_unused_diag:
+                val.zero_()
+                val.reshape(-1)[:16].fill_(-(2**31))
+            else:
+                val.fill_(-(2**31))
             outputs.append(val)
             continue
         val = aligned_empty(shape, dtype, device)
         if idx in STATUS_OUTPUT_INDICES:
-            val.fill_(-(2**31))
+            if skip_unused_diag:
+                val.zero_()
+                val.reshape(-1)[:16].fill_(-(2**31))
+            else:
+                val.fill_(-(2**31))
         elif init_non_status:
             if dtype in (torch.bfloat16, torch.float32):
                 val.fill_(float("nan"))
@@ -545,12 +559,19 @@ def allocate_output_buffers(
     return outputs
 
 
-def reset_status_outputs(outputs: list[torch.Tensor] | tuple[torch.Tensor, ...]) -> None:
+def reset_status_outputs(
+    outputs: list[torch.Tensor] | tuple[torch.Tensor, ...],
+    *,
+    skip_unused_diag: bool = False,
+) -> None:
     if len(outputs) != 50:
         raise ValueError("invalid prepared output set")
     sentinel = -(2**31)
     for idx in STATUS_OUTPUT_INDICES:
-        outputs[idx].fill_(sentinel)
+        if skip_unused_diag:
+            outputs[idx].reshape(-1)[:16].fill_(sentinel)
+        else:
+            outputs[idx].fill_(sentinel)
 
 
 def non_overlapping_positive_strides(tensor: Any) -> bool:
@@ -871,6 +892,7 @@ MLA_FLOAT_ATTR_NAMES = (
     "swiglu_limit",
     "routed_scaling_factor",
     "softmax_scale",
+    "idx_k_norm_eps",
 )
 
 MLA_TP_SHARDED_FIELDS = (
@@ -920,6 +942,16 @@ MLA_REGISTERED_VARIANTS: frozenset[tuple[torch.dtype, torch.dtype, str, torch.dt
         )
     )
 )
+
+
+def check_positive_eps(value: Any, *, label: str) -> float:
+    """Validate an epsilon value is a strictly positive finite float (rejects NaN, +/-inf, bool, <=0)."""
+    if isinstance(value, bool):
+        raise ValueError(f"{label} epsilon must be a positive finite float, got {value!r}")
+    eps = float(value)
+    if not math.isfinite(eps) or eps <= 0.0:
+        raise ValueError(f"{label} epsilon must be a positive finite float, got {eps!r}")
+    return eps
 
 
 def check_eps_close(actual: Any, expected: Any, *, label: str, tol: float = 1e-12) -> None:

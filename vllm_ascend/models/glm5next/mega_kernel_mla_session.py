@@ -22,6 +22,7 @@ from vllm_ascend.models.glm5next.mega_kernel_abi import (
     aligned_copy,
     aligned_empty,
     mla_output_specs,
+    routed_tp_intermediate_width,
 )
 from vllm_ascend.models.glm5next.mega_kernel_torch_session import (
     SharedStepBufferPool,
@@ -33,38 +34,48 @@ from vllm_ascend.models.glm5next.mega_kernel_torch_session import (
 
 _MLA_EXTENSION_SUPPORTS_TP_WORLD_SIZE: bool = True
 _MLA_EXTENSION_CAPABILITY_DECLARED: bool = False
+_MLA_EXTENSION_SUPPORTS_IDX_K_NORM_EPS: bool = True
 
 
-def _probe_mla_op_supports_tp_world_size(op: Any) -> tuple[bool, bool]:
-    """Probe the registered PyTorch Meta kernel (zero NPU cost) to prove 16-int attr ABI support."""
+def _probe_mla_op_supports_tp_world_size(op: Any) -> tuple[bool, bool, bool]:
+    """Probe the registered PyTorch Meta kernel (zero NPU cost) for 16-int & 7-float ABI support."""
     if not callable(op):
-        return False, False
+        return False, False, False
     num_outputs = len(mla_output_specs(1, enable_mhc=True))
     meta_in = [torch.empty((1,), dtype=torch.bfloat16, device="meta") for _ in range(len(MLA_INPUT_NAMES))]
     meta_out = [torch.empty((1,), dtype=torch.bfloat16, device="meta") for _ in range(num_outputs)]
-    floats = [0.0] * len(MLA_FLOAT_ATTR_NAMES)
+    floats6 = [0.0] * 6
+    floats7 = [0.0] * len(MLA_FLOAT_ATTR_NAMES)
     try:
-        out16 = op(meta_in, meta_out, [0] * len(MLA_INT_ATTR_NAMES), floats, "", "", "", "", 0)
+        out16 = op(meta_in, meta_out, [0] * len(MLA_INT_ATTR_NAMES), floats6, "", "", "", "", 0)
     except (NotImplementedError, TypeError, AttributeError):
-        return False, False
+        return False, False, False
     except (RuntimeError, ValueError):
         # Legacy 15-int attr Meta schema raises e.g. "expected 15 integer attributes".
-        return False, True
+        return False, True, False
     if not isinstance(out16, (list, tuple)) or len(out16) != num_outputs:
-        return False, False
+        return False, False, False
     if not all(isinstance(t, torch.Tensor) and t.device.type == "meta" for t in out16):
-        return False, False
+        return False, False, False
     # Confirm the Meta schema genuinely validates int_attrs length (rejects 17 attrs, not a blind passthrough).
     try:
-        op(meta_in, meta_out, [0] * (len(MLA_INT_ATTR_NAMES) + 1), floats, "", "", "", "", 0)
+        op(meta_in, meta_out, [0] * (len(MLA_INT_ATTR_NAMES) + 1), floats6, "", "", "", "", 0)
     except (RuntimeError, ValueError):
-        return True, True
-    return False, False
+        supports_idx_eps = False
+        try:
+            out7 = op(meta_in, meta_out, [0] * len(MLA_INT_ATTR_NAMES), floats7, "", "", "", "", 0)
+            if isinstance(out7, (list, tuple)) and len(out7) == num_outputs:
+                supports_idx_eps = True
+        except (RuntimeError, ValueError, TypeError, NotImplementedError):
+            supports_idx_eps = False
+        return True, True, supports_idx_eps
+    return False, False, False
 
 
 def load_torch_mla_extension(*, load_module: bool = True):
     """Load the custom MegakernelMhcMlaMoe Torch NPU extension once per worker."""
     global _MLA_EXTENSION_SUPPORTS_TP_WORLD_SIZE, _MLA_EXTENSION_CAPABILITY_DECLARED
+    global _MLA_EXTENSION_SUPPORTS_IDX_K_NORM_EPS
     try:
         module = importlib.import_module(
             "cann_ops_transformer_custom.ops.megakernel.megakernel_mhc_mla_moe.megakernel_mhc_mla_moe"
@@ -82,6 +93,13 @@ def load_torch_mla_extension(*, load_module: bool = True):
     max_int_attrs = getattr(module, "max_int_attrs", None)
     if type(max_int_attrs) is not int and cpp_mod is not None:
         max_int_attrs = getattr(cpp_mod, "max_int_attrs", None)
+    supports_idx_eps_fn = getattr(module, "supports_idx_k_norm_eps", None)
+    if not callable(supports_idx_eps_fn) and cpp_mod is not None:
+        supports_idx_eps_fn = getattr(cpp_mod, "supports_idx_k_norm_eps", None)
+    max_float_attrs = getattr(module, "max_float_attrs", None)
+    if type(max_float_attrs) is not int and cpp_mod is not None:
+        max_float_attrs = getattr(cpp_mod, "max_float_attrs", None)
+    probe_op = getattr(module, "megakernel_mhc_mla_moe_out", op)
     if callable(supports_tp_fn):
         _MLA_EXTENSION_SUPPORTS_TP_WORLD_SIZE = bool(supports_tp_fn())
         _MLA_EXTENSION_CAPABILITY_DECLARED = True
@@ -89,10 +107,17 @@ def load_torch_mla_extension(*, load_module: bool = True):
         _MLA_EXTENSION_SUPPORTS_TP_WORLD_SIZE = max_int_attrs >= len(MLA_INT_ATTR_NAMES)
         _MLA_EXTENSION_CAPABILITY_DECLARED = True
     else:
-        probe_op = getattr(module, "megakernel_mhc_mla_moe_out", op)
-        _MLA_EXTENSION_SUPPORTS_TP_WORLD_SIZE, _MLA_EXTENSION_CAPABILITY_DECLARED = (
-            _probe_mla_op_supports_tp_world_size(probe_op)
-        )
+        (
+            _MLA_EXTENSION_SUPPORTS_TP_WORLD_SIZE,
+            _MLA_EXTENSION_CAPABILITY_DECLARED,
+            _MLA_EXTENSION_SUPPORTS_IDX_K_NORM_EPS,
+        ) = _probe_mla_op_supports_tp_world_size(probe_op)
+    if callable(supports_idx_eps_fn):
+        _MLA_EXTENSION_SUPPORTS_IDX_K_NORM_EPS = bool(supports_idx_eps_fn())
+    elif type(max_float_attrs) is int:
+        _MLA_EXTENSION_SUPPORTS_IDX_K_NORM_EPS = max_float_attrs >= len(MLA_FLOAT_ATTR_NAMES)
+    elif callable(supports_tp_fn) or type(max_int_attrs) is int:
+        _, _, _MLA_EXTENSION_SUPPORTS_IDX_K_NORM_EPS = _probe_mla_op_supports_tp_world_size(probe_op)
     if load_module and prepare_fn is not None:
         supports_fn = getattr(module, "supports_repeatable_executor", None)
         if callable(supports_fn) and not supports_fn():
@@ -108,6 +133,11 @@ def mla_extension_supports_tp_world_size() -> bool:
 def mla_extension_capability_declared() -> bool:
     """Return True if the loaded MLA Torch extension explicitly declared its int_attrs capability."""
     return bool(_MLA_EXTENSION_CAPABILITY_DECLARED)
+
+
+def mla_extension_supports_idx_k_norm_eps() -> bool:
+    """Return True if the loaded MLA Torch extension supports the 7-float attr ABI (idx_k_norm_eps)."""
+    return bool(_MLA_EXTENSION_SUPPORTS_IDX_K_NORM_EPS)
 
 
 @dataclass(frozen=True)
@@ -144,6 +174,8 @@ class MlaSessionConfig:
     kda_heads_for_bank: int = 8
     protocol: str = MLA_PROTOCOL
     tp_world: int = 0
+    idx_k_norm_eps: float = 0.0
+    routed_moe_tp: bool = False
 
 
 @dataclass
@@ -295,7 +327,14 @@ class MegaKernelMlaTorchSession:
             raise ValueError(f"MegaKernelMlaTorchSession requires mla_mode=1 (FULL_MLA), got {config.mla_mode!r}")
         if type(config.tp_world) is not int or config.tp_world < 0:
             raise ValueError(f"invalid MLA tp_world={config.tp_world!r}")
-        if config.tp_world > 0 and (config.tp_world > config.ep_world or config.ep_world % config.tp_world != 0):
+        if config.routed_moe_tp:
+            if config.ep_world != 1 or config.ep_rank != 0:
+                raise ValueError(
+                    f"MLA routed_moe_tp requires ep_world=1 and ep_rank=0, "
+                    f"got ep_world={config.ep_world}, ep_rank={config.ep_rank}"
+                )
+            routed_tp_intermediate_width(config.tp_world)
+        elif config.tp_world > 0 and (config.tp_world > config.ep_world or config.ep_world % config.tp_world != 0):
             raise ValueError(f"MLA tp_world={config.tp_world} must evenly divide ep_world={config.ep_world}")
         self.layer_idx = int(layer_idx)
         self.layer_ordinal = int(layer_ordinal)
@@ -349,6 +388,7 @@ class MegaKernelMlaTorchSession:
 
     def _float_attrs(self) -> list[float]:
         c = self.config
+        eff_idx_eps = float(c.idx_k_norm_eps) if float(c.idx_k_norm_eps) > 0.0 else float(c.rms_norm_eps)
         values = {
             "rms_norm_eps": float(c.rms_norm_eps),
             "hc_eps": float(c.hc_eps),
@@ -356,7 +396,15 @@ class MegaKernelMlaTorchSession:
             "swiglu_limit": float(c.swiglu_limit),
             "routed_scaling_factor": float(c.routed_scaling_factor),
             "softmax_scale": float(c.softmax_scale),
+            "idx_k_norm_eps": eff_idx_eps,
         }
+        if not mla_extension_supports_idx_k_norm_eps():
+            if abs(eff_idx_eps - float(c.rms_norm_eps)) > 1e-12:
+                raise RuntimeError(
+                    f"Loaded MLA Torch extension does not support 7-float ABI (idx_k_norm_eps={eff_idx_eps} "
+                    f"!= rms_norm_eps={c.rms_norm_eps}); rebuild cann_ops_transformer_custom"
+                )
+            return [values[name] for name in MLA_FLOAT_ATTR_NAMES[:6]]
         return [values[name] for name in MLA_FLOAT_ATTR_NAMES]
 
     def ensure_geometry(

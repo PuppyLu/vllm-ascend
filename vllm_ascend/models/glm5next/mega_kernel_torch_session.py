@@ -47,6 +47,7 @@ from vllm_ascend.models.glm5next.mega_kernel_abi import (
 from vllm_ascend.models.glm5next.mega_kernel_collectives import (
     REPLICATED_SHARED_TAG,
     ROUTED_TP_TAG,
+    SKIP_UNUSED_DIAG_TAG,
     MegaKernelCollectiveError,
     admission_control,
     agree_or_abort,
@@ -209,6 +210,39 @@ def _slice_status_layer_buffers(layer_slab: torch.Tensor, rows: int) -> dict[int
         status_buffers[idx] = layer_slab[offset : offset + count].view(rows, *tail_shape)
         offset += count
     return status_buffers
+
+
+def reset_kda_status_slab(
+    slab: torch.Tensor,
+    rows: int,
+    *,
+    skip_unused_diag: bool = False,
+    zero_full: bool = False,
+) -> None:
+    """Poison KDA status slab words before kernel execution.
+
+    When ``skip_unused_diag=True`` (``SKIP_UNUSED_DIAG_TAG``), the KDA kernel only
+    zeroes the row-0 64-byte (16-int32) header of each of the 5 status outputs
+    ``(8, 25, 29, 41, 49)`` (and 1024 B of output 8). Poisoning only those 5 header
+    slices while keeping the remaining slab zeroed preserves single-op
+    ``torch.any(slab)`` verification without false positives on unwritten tails.
+    """
+    sentinel = -(2**31)
+    if not skip_unused_diag:
+        slab.fill_(sentinel)
+        return
+    if zero_full:
+        slab.zero_()
+    layer_stride = _STATUS_SLAB_ELEMS_PER_ROW * rows
+    if layer_stride <= 0 or slab.numel() % layer_stride != 0:
+        raise ValueError(f"invalid KDA status slab size {slab.numel()} for rows={rows}")
+    num_layers = slab.numel() // layer_stride
+    # Layout per layer: 6 equal blocks of (128 * rows) int32s:
+    #   block 0..1 -> out[8] (rows, 2, 128), header at block 0 [:16]
+    #   block 2..5 -> out[25], out[29], out[41], out[49] (rows, 128), headers at [:16]
+    slab_3d = slab.view(num_layers, 6, 128 * rows)
+    slab_3d[:, 0, :16].fill_(sentinel)
+    slab_3d[:, 2:6, :16].fill_(sentinel)
 
 
 def _contiguous_status_slab_view(
@@ -423,6 +457,7 @@ class Mc2SessionConfig:
     generated_header_sha256: str | None = None
     compute_device: Any = None
     routed_moe_tp: bool = False
+    skip_unused_diag_outputs: bool = False
 
 
 class _TorchBoundBuffers:
@@ -686,9 +721,11 @@ class _GeometryBucket:
             self._status_slab_used += 1
             start = slot * layer_stride
             layer_slab = self._status_slab[start : start + layer_stride]
+            layer_slab.zero_()
             return _slice_status_layer_buffers(layer_slab, self.rows), layer_slab, self._status_slab
         with torch.inference_mode(False):
             layer_slab = aligned_empty((layer_stride,), torch.int32, self.device)
+            layer_slab.zero_()
         return _slice_status_layer_buffers(layer_slab, self.rows), layer_slab, None
 
     def set_active_rows(self, active_rows: int) -> None:
@@ -1405,6 +1442,7 @@ class MegaKernelTorchSession:
         self.layer_idx = layer_idx
         self.layer_ordinal = layer_ordinal
         self.heads_per_shard = config.heads_per_shard
+        self.skip_unused_diag_outputs = bool(getattr(config, "skip_unused_diag_outputs", False))
         self.stage_limit = stage_limit
         self.protocol = protocol
         compute_dev = config.compute_device if config.compute_device is not None else config.control_device
@@ -1457,11 +1495,22 @@ class MegaKernelTorchSession:
             type(config.propagation_rounds) is int and (config.propagation_rounds & REPLICATED_SHARED_TAG) != 0
         )
         routed_tp_admitted = type(config.propagation_rounds) is int and (config.propagation_rounds & ROUTED_TP_TAG) != 0
+        skip_unused_diag_admitted = (
+            type(config.propagation_rounds) is int and (config.propagation_rounds & SKIP_UNUSED_DIAG_TAG) != 0
+        )
         if config.routed_moe_tp is not routed_tp_admitted:
             raise ValueError("routed_moe_tp must agree with ROUTED_TP_TAG in propagation_rounds")
+        if config.skip_unused_diag_outputs is not skip_unused_diag_admitted:
+            raise ValueError("skip_unused_diag_outputs must agree with SKIP_UNUSED_DIAG_TAG in propagation_rounds")
         if config.routed_moe_tp:
             tp_size = torch.distributed.get_world_size(config.tp_group)
-            expected = admission_control(1, tp_size, config.framework_admission, routed_moe_tp=True)
+            expected = admission_control(
+                1,
+                tp_size,
+                config.framework_admission,
+                routed_moe_tp=True,
+                skip_unused_diag_outputs=config.skip_unused_diag_outputs,
+            )
             if config.propagation_rounds != expected:
                 raise ValueError("invalid routed_moe_tp admission control for TP group")
             if not config.native_shared or not config.padding_supported or not config.shared_tp_sharded:
@@ -1899,9 +1948,13 @@ class MegaKernelTorchSession:
                     _gather_compact_slots(binding.prov_rec, recurrent_state, rec_slots_i64, is_conv=False)
             if reset_status:
                 if binding.status_slab_slice is not None:
-                    binding.status_slab_slice.fill_(-(2**31))
+                    reset_kda_status_slab(
+                        binding.status_slab_slice,
+                        rows,
+                        skip_unused_diag=self.skip_unused_diag_outputs,
+                    )
                 else:
-                    reset_status_outputs(binding.outputs)
+                    reset_status_outputs(binding.outputs, skip_unused_diag=self.skip_unused_diag_outputs)
             out = self._invoke_binding_runner(binding, sync=sync, allow_dynamic_stream_op=allow_dynamic_stream_op)
             if in_graph_ssm_commit and not binding.direct_live_ssm:
                 assert in_graph_conv_view is not None and in_graph_scatter_op is not None
@@ -1957,9 +2010,13 @@ class MegaKernelTorchSession:
                 shared["post_h_post"][:, :4].copy_(post_4d[:, t].squeeze(-1))
                 shared["post_h_res"][:, :16].unflatten(1, (4, 4)).copy_(comb_4d[:, t])
             if binding.status_slab_slice is not None:
-                binding.status_slab_slice.fill_(-(2**31))
+                reset_kda_status_slab(
+                    binding.status_slab_slice,
+                    rows,
+                    skip_unused_diag=self.skip_unused_diag_outputs,
+                )
             else:
-                reset_status_outputs(binding.outputs)
+                reset_status_outputs(binding.outputs, skip_unused_diag=self.skip_unused_diag_outputs)
             out = self._invoke_binding_runner(binding, sync=sync, allow_dynamic_stream_op=allow_dynamic_stream_op)
             if readback:
                 _ = out[37].detach().cpu()
@@ -2186,9 +2243,13 @@ class MegaKernelTorchSession:
             _gather_compact_slots(binding.prov_conv, conv, conv_slots, is_conv=True)
             _gather_compact_slots(binding.prov_rec, rec, rec_slots, is_conv=False)
             if binding.status_slab_slice is not None:
-                binding.status_slab_slice.fill_(-(2**31))
+                reset_kda_status_slab(
+                    binding.status_slab_slice,
+                    rows,
+                    skip_unused_diag=self.skip_unused_diag_outputs,
+                )
             else:
-                reset_status_outputs(binding.outputs)
+                reset_status_outputs(binding.outputs, skip_unused_diag=self.skip_unused_diag_outputs)
             out = binding.runner.run(sync=True)
             entry = _PendingCommit(
                 session=self,

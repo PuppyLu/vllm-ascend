@@ -1017,8 +1017,12 @@ def test_v4_bootstrap_rejects_invalid_routed_moe_tp_combinations(tmp_path: Path,
             _run_mock_bootstrap(tmp_path, monkeypatch, **kwargs)
         assert expected in str(exc_info.value.__cause__), f"got cause: {exc_info.value.__cause__!r}"
 
-    # 1. routed_moe_tp=True with enable_expert_parallel=True
-    _assert_cause("enable_expert_parallel=False", enable_expert_parallel=True, cfg_overrides={"routed_moe_tp": True})
+    # 1. routed_moe_tp=True with enable_expert_parallel=True + enable_mla=True (hybrid EP->TP is KDA-only)
+    _assert_cause(
+        "enable_expert_parallel=False",
+        enable_expert_parallel=True,
+        cfg_overrides={"routed_moe_tp": True, "enable_mla": True},
+    )
     # 2. routed_moe_tp=True with replicate_shared_experts=True
     _assert_cause(
         "incompatible with replicate_shared_experts=True",
@@ -1031,15 +1035,15 @@ def test_v4_bootstrap_rejects_invalid_routed_moe_tp_combinations(tmp_path: Path,
         enable_expert_parallel=False,
         cfg_overrides={"routed_moe_tp": True, "expert_interleave": True},
     )
-    # 4. routed_moe_tp=True with enable_mla=True (Phase 1 is KDA only)
+    # 4. routed_moe_tp=True with enable_mla=True is admitted when MLA layers exist (fails cleanly when absent)
     _assert_cause(
-        "Phase 1 supports KDA layers only",
+        "enable_mla=True requires at least one target MLA+MoE+mHC layer",
         enable_expert_parallel=False,
         cfg_overrides={"routed_moe_tp": True, "enable_mla": True},
     )
-    # 5. routed_moe_tp=True with enable_mtp=True (Phase 1 is KDA only)
+    # 5. routed_moe_tp=True with enable_mtp=True stays gated until MTP routed_moe_tp is enabled
     _assert_cause(
-        "Phase 1 supports KDA layers only",
+        "set enable_mtp=false",
         enable_expert_parallel=False,
         cfg_overrides={"routed_moe_tp": True, "enable_mtp": True},
     )
@@ -1102,7 +1106,7 @@ def test_v7_full_graph_controller_bootstrap_with_routed_moe_tp(tmp_path: Path, m
     assert (len(inputs), len(outputs), len(ints), len(floats)) == (45, 50, 9, 9)
     assert tp != ep and tp_alg.startswith("AllReduce=") and ep_alg.startswith("AlltoAll=")
     assert (ep_rank, ints[_ABI.INT_ATTR_NAMES.index("ep_world_size")]) == (0, 1)
-    assert control == 0x50000801
+    assert control == (0x50000801 | _COLLECTIVES.SKIP_UNUSED_DIAG_TAG)
     controller.uninstall()
 
 

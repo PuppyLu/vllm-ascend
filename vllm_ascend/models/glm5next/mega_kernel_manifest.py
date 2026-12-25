@@ -258,6 +258,8 @@ def _local_layer(
     expert_postprocessed,
     expert_interleave=False,
     routed_moe_tp=False,
+    pre_resharded_routed=None,
+    allow_replicated_shared_slice=False,
 ):
     eff_ep_rank = 0 if routed_moe_tp else rank
     eff_ep_world = 1 if routed_moe_tp else world
@@ -271,6 +273,8 @@ def _local_layer(
         routed_moe_tp=routed_moe_tp,
         tp_size=tp_size,
         tp_rank=tp_rank,
+        pre_resharded_routed=pre_resharded_routed,
+        allow_replicated_shared_slice=allow_replicated_shared_slice,
     )
     heads = _int(layer.self_attn.local_num_heads, "local_num_heads")
     total = _int(layer.self_attn.num_heads, "num_heads")
@@ -281,12 +285,13 @@ def _local_layer(
     if not isinstance(down, torch.Tensor) or down.ndim != 2 or down.shape[1] <= 0:
         raise ValueError("shared expert down projection has no local intermediate width")
     local_shared_width = int(down.shape[1])
-    validate_shared_expert_tp_layout(
-        layer,
-        tp_rank=tp_rank,
-        tp_size=tp_size,
-        local_shared_width=local_shared_width,
-    )
+    if not allow_replicated_shared_slice:
+        validate_shared_expert_tp_layout(
+            layer,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
+            local_shared_width=local_shared_width,
+        )
     return {
         "rank": rank,
         "dp_rank": rank // tp_size,
@@ -318,6 +323,8 @@ def build_loaded_manifest(
     expert_postprocessed: bool = False,
     expert_interleave: bool = False,
     routed_moe_tp: bool = False,
+    pre_resharded_by_layer: dict[int, Any] | None = None,
+    allow_replicated_shared_slice: bool = False,
 ) -> dict[str, Any]:
     """Observe actual shards and return the same self-consistency manifest on all ranks.
 
@@ -402,6 +409,10 @@ def build_loaded_manifest(
                 expert_postprocessed=expert_postprocessed,
                 expert_interleave=expert_interleave,
                 routed_moe_tp=routed_moe_tp,
+                pre_resharded_routed=(
+                    pre_resharded_by_layer.get(layer.layer_idx) if pre_resharded_by_layer is not None else None
+                ),
+                allow_replicated_shared_slice=allow_replicated_shared_slice,
             )
         except Exception as exc:
             local_error = f"{type(exc).__name__}: {exc}"

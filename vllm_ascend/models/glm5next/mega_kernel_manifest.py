@@ -155,9 +155,18 @@ def validate_shared_expert_tp_layout(
                 f"local_shared_width={local_shared_width} * tp_size={tp_size}"
             )
     mlp = getattr(layer, "mlp", None)
-    shared = getattr(mlp, "shared_experts", None)
-    if shared is None:
-        raise ValueError("layer lacks shared_experts")
+    if getattr(layer, "_mlp_is_moe", True):
+        shared = getattr(mlp, "shared_experts", None)
+        if shared is None:
+            raise ValueError("layer lacks shared_experts")
+    else:
+        shared = mlp
+        if (
+            shared is None
+            or getattr(shared, "gate_up_proj", None) is None
+            or getattr(shared, "down_proj", None) is None
+        ):
+            raise ValueError("dense KDA layer lacks MLP gate_up_proj/down_proj")
     has_sharding_proof = tp_size == 1
     for proj_name in ("gate_up_proj", "down_proj"):
         proj = getattr(shared, proj_name, None)
@@ -260,9 +269,11 @@ def _local_layer(
     routed_moe_tp=False,
     pre_resharded_routed=None,
     allow_replicated_shared_slice=False,
+    allow_dense_mlp=False,
 ):
     eff_ep_rank = 0 if routed_moe_tp else rank
     eff_ep_world = 1 if routed_moe_tp else world
+    is_dense_kda = bool(allow_dense_mlp and routed_moe_tp and not getattr(layer, "_mlp_is_moe", False))
     weights = map_static_weights(
         layer,
         ep_rank=eff_ep_rank,
@@ -275,6 +286,7 @@ def _local_layer(
         tp_rank=tp_rank,
         pre_resharded_routed=pre_resharded_routed,
         allow_replicated_shared_slice=allow_replicated_shared_slice,
+        allow_dense_mlp=allow_dense_mlp,
     )
     heads = _int(layer.self_attn.local_num_heads, "local_num_heads")
     total = _int(layer.self_attn.num_heads, "num_heads")
@@ -285,7 +297,7 @@ def _local_layer(
     if not isinstance(down, torch.Tensor) or down.ndim != 2 or down.shape[1] <= 0:
         raise ValueError("shared expert down projection has no local intermediate width")
     local_shared_width = int(down.shape[1])
-    if not allow_replicated_shared_slice:
+    if not allow_replicated_shared_slice or is_dense_kda:
         validate_shared_expert_tp_layout(
             layer,
             tp_rank=tp_rank,
@@ -297,6 +309,7 @@ def _local_layer(
         "dp_rank": rank // tp_size,
         "tp_rank": tp_rank,
         "layer": _int(layer.layer_idx, "layer_idx"),
+        "dense_tp": is_dense_kda,
         "attrs": model_attributes(
             layer, eff_ep_world, stage_limit=stage_limit, tp_size=tp_size, routed_moe_tp=routed_moe_tp
         ),
@@ -325,6 +338,7 @@ def build_loaded_manifest(
     routed_moe_tp: bool = False,
     pre_resharded_by_layer: dict[int, Any] | None = None,
     allow_replicated_shared_slice: bool = False,
+    allow_dense_mlp: bool = False,
 ) -> dict[str, Any]:
     """Observe actual shards and return the same self-consistency manifest on all ranks.
 
@@ -347,10 +361,11 @@ def build_loaded_manifest(
     protocol = PADDING_PROTOCOL
     stage_limit = 25
     try:
+        ep_ranks = [rank] if (routed_moe_tp and ep_group is None) else dist.get_process_group_ranks(ep_group)
         dp_size, tp_size, dp_rank, tp_rank, tp_partition = validate_dp_tp_ep_topology(
             pp_world=1,
             tp_ranks=dist.get_process_group_ranks(tp_group),
-            ep_ranks=dist.get_process_group_ranks(ep_group),
+            ep_ranks=ep_ranks,
             rank=rank,
             world=world,
             routed_moe_tp=routed_moe_tp,
@@ -413,6 +428,7 @@ def build_loaded_manifest(
                     pre_resharded_by_layer.get(layer.layer_idx) if pre_resharded_by_layer is not None else None
                 ),
                 allow_replicated_shared_slice=allow_replicated_shared_slice,
+                allow_dense_mlp=allow_dense_mlp,
             )
         except Exception as exc:
             local_error = f"{type(exc).__name__}: {exc}"

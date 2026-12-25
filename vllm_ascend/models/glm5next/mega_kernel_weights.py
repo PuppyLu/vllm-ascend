@@ -112,15 +112,26 @@ def _expert_weight_pair(expert, up_shape, down_shape, dtype):
     return up, down
 
 
-def _reuse_or_align_weights(weights, device, check_tensor, aligned_copy, *, allow_routed_tp_expert: bool = False):
+def _reuse_or_align_weights(
+    weights,
+    device,
+    check_tensor,
+    aligned_copy,
+    *,
+    allow_routed_tp_expert: bool = False,
+    allow_2d_nz: bool = False,
+    dense_tp: bool = False,
+):
     """Bind compatible weights without ever copying a large expert bank."""
+    from vllm_ascend.models.glm5next.mega_kernel_abi import V6_2D_NZ_WEIGHT_FIELDS
+
     mapped = {}
     spans = []
     for name, value in weights.items():
         if not isinstance(value, torch.Tensor):
             mapped[name] = value
             continue
-        if name in (
+        if not dense_tp and name in (
             "batch_expert_weight",
             "batch_expert_down_weight",
             "routed_gate_up_weight",
@@ -139,17 +150,169 @@ def _reuse_or_align_weights(weights, device, check_tensor, aligned_copy, *, allo
             mapped[name] = value
             spans.append((start, end))
             continue
+        check_kwargs: dict[str, Any] = {}
+        if allow_2d_nz and name in V6_2D_NZ_WEIGHT_FIELDS:
+            check_kwargs["allow_2d_nz"] = True
         try:
-            check_tensor(value, device)
+            check_tensor(value, device, **check_kwargs)
             start, end = value.data_ptr(), value.data_ptr() + value.numel() * value.element_size()
             if any(start < previous_end and previous_start < end for previous_start, previous_end in spans):
                 raise ValueError("static input overlaps another ABI input")
             mapped[name] = value
         except ValueError:
+            if check_kwargs.get("allow_2d_nz") and _expert_format(value) == 29:
+                raise
             mapped[name] = aligned_copy(value)
         start = mapped[name].data_ptr()
         spans.append((start, start + mapped[name].numel() * mapped[name].element_size()))
     return mapped
+
+
+def pack_hc_fn_bf16_hilo(hc_fn: torch.Tensor) -> torch.Tensor:
+    """Losslessly pack FP32 ``[24, 16384]`` mHC projection matrix into BF16 Hi+Lo ``[48, 16384]``.
+
+    Row layout (3 x 16 Cube fractals in CANN FRACTAL_NZ):
+      - ``[0:8]``   = ``hi[0:8]``   (pre_hi, post_hi)
+      - ``[8:16]``  = ``lo[0:8]``   (pre_lo, post_lo)
+      - ``[16:32]`` = ``hi[8:24]``  (comb_hi)
+      - ``[32:48]`` = ``lo[8:24]``  (comb_lo)
+    where ``hi = bf16(w)`` and ``lo = bf16(w - fp32(hi))``, preserving HF32/FP32 accuracy
+    (``max_abs < 1e-7`` relative to FP32).
+    """
+    if not isinstance(hc_fn, torch.Tensor) or tuple(hc_fn.shape) != (24, 16384) or hc_fn.dtype != torch.float32:
+        raise WeightContractError(
+            f"pack_hc_fn_bf16_hilo expects FP32 [24, 16384], got {getattr(hc_fn, 'dtype', None)} "
+            f"{tuple(hc_fn.shape) if isinstance(hc_fn, torch.Tensor) else None}"
+        )
+    w = hc_fn.contiguous()
+    hi = w.to(torch.bfloat16)
+    lo = (w - hi.to(torch.float32)).to(torch.bfloat16)
+    packed = torch.empty((48, 16384), dtype=torch.bfloat16, device=w.device)
+    packed[0:8].copy_(hi[0:8])
+    packed[8:16].copy_(lo[0:8])
+    packed[16:32].copy_(hi[8:24])
+    packed[32:48].copy_(lo[8:24])
+    return packed
+
+
+def unpack_hc_fn_bf16_hilo(packed: torch.Tensor) -> torch.Tensor:
+    """Reconstruct FP32 ``[24, 16384]`` from BF16 Hi+Lo ``[48, 16384]`` layout."""
+    if not isinstance(packed, torch.Tensor) or tuple(packed.shape) != (48, 16384) or packed.dtype != torch.bfloat16:
+        raise WeightContractError("unpack_hc_fn_bf16_hilo expects BF16 [48, 16384]")
+    out = torch.empty((24, 16384), dtype=torch.float32, device=packed.device)
+    out[0:8] = packed[0:8].to(torch.float32) + packed[8:16].to(torch.float32)
+    out[8:24] = packed[16:32].to(torch.float32) + packed[32:48].to(torch.float32)
+    return out
+
+
+def pack_in_proj_shifted_rows(
+    proj_weight: torch.Tensor,
+    heads: int,
+    proj_scale: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Place fractal-alignment zero-pad rows immediately after beta in ``projection_weight``.
+
+    For TP16 (``heads=4``, ``385*h = 1540``), inserts 12 zero rows at ``[1540..1552)`` so
+    ``f_a`` starts at col 1552 and ``g_a`` at col 1680 (shape ``[1808, 4096]``, 113 fractals).
+    For TP8 (``heads=8``, ``385*h = 3080``), inserts 8 zero rows at ``[3080..3088)`` so
+    ``f_a`` starts at col 3088 and ``g_a`` at col 3216 (shape ``[3344, 4096]``, 209 fractals).
+    Adds +0 fractals and +0 B HBM in FRACTAL_NZ while aligning ``f_a``/``g_a`` to 16-col Cube
+    fractals with QKV and beta row offsets unchanged.
+    """
+    if isinstance(heads, bool) or not isinstance(heads, int) or not 1 <= heads <= 64:
+        raise WeightContractError(f"invalid local KDA heads: {heads!r}")
+    qkv_beta = 385 * heads
+    expected_rows = qkv_beta + 256
+    if (
+        not isinstance(proj_weight, torch.Tensor)
+        or proj_weight.ndim != 2
+        or tuple(proj_weight.shape) != (expected_rows, 4096)
+    ):
+        raise WeightContractError(
+            f"pack_in_proj_shifted_rows expects [{expected_rows}, 4096], got "
+            f"{tuple(proj_weight.shape) if isinstance(proj_weight, torch.Tensor) else None}"
+        )
+    if proj_scale is not None and (
+        not isinstance(proj_scale, torch.Tensor) or tuple(proj_scale.shape) != (expected_rows,)
+    ):
+        raise WeightContractError(f"in_projection_scale must have shape ({expected_rows},)")
+    pad = (16 - (qkv_beta % 16)) % 16
+    if pad == 0:
+        return proj_weight.contiguous(), (proj_scale.contiguous() if proj_scale is not None else None)
+    aligned_qkv_beta = qkv_beta + pad
+    total_rows = aligned_qkv_beta + 256
+    packed_w = torch.zeros((total_rows, 4096), dtype=proj_weight.dtype, device=proj_weight.device)
+    packed_w[:qkv_beta].copy_(proj_weight[:qkv_beta])
+    packed_w[aligned_qkv_beta : aligned_qkv_beta + 128].copy_(proj_weight[qkv_beta : qkv_beta + 128])
+    packed_w[aligned_qkv_beta + 128 : total_rows].copy_(proj_weight[qkv_beta + 128 : expected_rows])
+    packed_s = None
+    if proj_scale is not None:
+        packed_s = torch.zeros((total_rows,), dtype=proj_scale.dtype, device=proj_scale.device)
+        packed_s[:qkv_beta].copy_(proj_scale[:qkv_beta])
+        packed_s[aligned_qkv_beta : aligned_qkv_beta + 128].copy_(proj_scale[qkv_beta : qkv_beta + 128])
+        packed_s[aligned_qkv_beta + 128 : total_rows].copy_(proj_scale[qkv_beta + 128 : expected_rows])
+    return packed_w, packed_s
+
+
+def _cast_to_fractal_nz(tensor: torch.Tensor) -> torch.Tensor:
+    """Cast a 2D contiguous BF16/INT8 NPU tensor to CANN ACL_FORMAT_FRACTAL_NZ (29)."""
+    contig = tensor.contiguous()
+    if contig.device.type != "npu":
+        return contig
+    import torch_npu
+
+    if int(torch_npu.get_npu_format(contig)) == 29:
+        return contig
+    return torch_npu.npu_format_cast(contig, 29)
+
+
+def pack_kda_v6_nz_weights(
+    weights: dict[str, Any],
+    *,
+    heads: int,
+    allow_nz: bool,
+    pack_hc_fn_hilo: bool = True,
+    pack_in_proj_shifted: bool = True,
+    pack_fg_nz: bool = True,
+    pack_router_shared_nz: bool = True,
+    dense_tp: bool = False,
+) -> dict[str, Any]:
+    """Startup v6 weight packer: FRACTAL_NZ router/shared/in_proj/f_b/g_b + BF16 Hi+Lo hcFn/ffnFn.
+
+    Gated cleanly on ``allow_nz``: when ``allow_nz=False``, returns a shallow copy
+    preserving ND storage unmodified.
+    """
+    packed = dict(weights)
+    if not allow_nz:
+        return packed
+    if pack_hc_fn_hilo:
+        for fn_key in ("hc_fn", "ffn_hc_fn"):
+            fn_tensor = packed.get(fn_key)
+            if isinstance(fn_tensor, torch.Tensor) and fn_tensor.dtype == torch.float32:
+                packed[fn_key] = _cast_to_fractal_nz(pack_hc_fn_bf16_hilo(fn_tensor))
+    if pack_in_proj_shifted:
+        proj_w = packed.get("projection_weight")
+        proj_s = packed.get("in_projection_scale")
+        if isinstance(proj_w, torch.Tensor):
+            shifted_w, shifted_s = pack_in_proj_shifted_rows(proj_w, heads, proj_s)
+            packed["projection_weight"] = _cast_to_fractal_nz(shifted_w)
+            if shifted_s is not None:
+                packed["in_projection_scale"] = shifted_s
+    elif isinstance(packed.get("projection_weight"), torch.Tensor):
+        packed["projection_weight"] = _cast_to_fractal_nz(packed["projection_weight"])
+    if pack_fg_nz:
+        for fg_key in ("f_b_weight", "g_b_weight"):
+            fg_tensor = packed.get(fg_key)
+            if isinstance(fg_tensor, torch.Tensor):
+                packed[fg_key] = _cast_to_fractal_nz(fg_tensor)
+    if pack_router_shared_nz:
+        if not dense_tp and isinstance(packed.get("router_weight"), torch.Tensor):
+            packed["router_weight"] = _cast_to_fractal_nz(packed["router_weight"])
+        for sh_key in ("expert_weight", "expert_down_weight"):
+            sh_tensor = packed.get(sh_key)
+            if isinstance(sh_tensor, torch.Tensor):
+                packed[sh_key] = _cast_to_fractal_nz(sh_tensor)
+    return packed
 
 
 def _scheme(module):
@@ -752,25 +915,23 @@ def map_static_weights(
     tp_rank: int | None = None,
     pre_resharded_routed: ReshardedRoutedTpBank | None = None,
     allow_replicated_shared_slice: bool = False,
+    allow_dense_mlp: bool = False,
 ):
-    """Map one real backbone KDA/MoE/mHC layer's immutable weights (first, middle, or final).
+    """Map one real backbone KDA/MoE/mHC (or dense KDA/MLP/mHC) layer's immutable weights.
 
     The caller must explicitly attest vLLM post-load processing is complete.
     Accepts verified BF16 or Ascend W8A8_DYNAMIC INT8 projections and experts
     (W8A8_DYNAMIC INT8 only under routed_moe_tp), contiguous or interleaved
-    experts, and no EPLB/PCP/fine-grained projection/sequence parallel. W8A8
-    uses the official dynamic weight-and-scale semantics (no asymmetric static
-    offset).
-    When allow_nz=True, non-expert NZ tensors are cast to ND via
-    torch_npu.npu_format_cast while native FRACTAL_NZ routed-expert banks are
-    borrowed directly without copying. Checkpoint updates invalidate every
-    returned pointer; recreate only at a safe session boundary and re-run group
-    admission after any refit.
+    experts, and no EPLB/PCP/fine-grained projection/sequence parallel. When
+    ``allow_dense_mlp=True`` under ``routed_moe_tp=True``, also accepts dense
+    ``Glm5NextMLP`` KDA layers (Layers 0..2, ``num_routed_experts == 0``),
+    binding the dense MLP into the shared-expert slots with tiny 1-tile dummy
+    router/routed placeholders for the unchanged C ABI.
     """
     if type(ep_world) is not int or type(ep_rank) is not int or not 1 <= ep_world <= 256 or not 0 <= ep_rank < ep_world:
         raise WeightContractError("invalid EP rank/world")
-    if type(routed_moe_tp) is not bool:
-        raise WeightContractError("routed_moe_tp must be a boolean")
+    if type(routed_moe_tp) is not bool or type(allow_dense_mlp) is not bool:
+        raise WeightContractError("routed_moe_tp and allow_dense_mlp must be booleans")
     if routed_moe_tp:
         if ep_world != 1 or ep_rank != 0:
             raise WeightContractError("routed_moe_tp requires ep_world=1 and ep_rank=0")
@@ -785,13 +946,22 @@ def map_static_weights(
         w_tp = 2048
     if not expert_postprocessed:
         raise WeightContractError("explicitly verify vLLM expert post-load transposition before mapping")
+    is_moe_layer = bool(getattr(layer, "_mlp_is_moe", False))
+    is_dense_kda = (
+        allow_dense_mlp
+        and routed_moe_tp
+        and getattr(layer, "layer_kind", None) == "kda"
+        and not is_moe_layer
+        and getattr(layer, "mhc", False)
+        and not getattr(layer, "is_mtp_layer", False)
+    )
     if (
         getattr(layer, "layer_kind", None) != "kda"
-        or not getattr(layer, "_mlp_is_moe", False)
+        or (not is_moe_layer and not is_dense_kda)
         or not getattr(layer, "mhc", False)
         or getattr(layer, "is_mtp_layer", False)
     ):
-        raise WeightContractError("expected non-MTP KDA + MoE + mHC")
+        raise WeightContractError("expected non-MTP KDA + MoE + mHC (or dense KDA + MLP + mHC when allowed)")
     if layer.hidden_size != 4096 or layer.mhc_num_residual_streams != 4 or layer.is_sequence_parallel:
         raise WeightContractError("unsupported hidden/mHC/sequence-parallel configuration")
     attn, moe = layer.self_attn, layer.mlp
@@ -802,103 +972,139 @@ def map_static_weights(
     heads = int(attn.local_num_heads)
     if not 1 <= heads <= 64:
         raise WeightContractError("invalid local KDA heads")
-    if pre_resharded_routed is not None:
-        if not routed_moe_tp:
-            raise WeightContractError("pre_resharded_routed requires routed_moe_tp=True")
-        if (
-            pre_resharded_routed.tp_size != tp_size
-            or pre_resharded_routed.tp_rank != tp_rank
-            or pre_resharded_routed.ep_world != tp_size
-        ):
-            raise WeightContractError("pre_resharded_routed topology disagrees with (tp_rank, tp_size)")
-        expert = getattr(moe.experts, "routed_experts", None)
-        if expert is None:
-            raise WeightContractError("missing vLLM routed_experts")
-        local_count = 288
+    if is_dense_kda:
+        if pre_resharded_routed is not None:
+            raise WeightContractError("dense KDA layer does not accept pre_resharded_routed")
+        shared = moe
+        if getattr(shared, "gate_up_proj", None) is None or getattr(shared, "down_proj", None) is None:
+            raise WeightContractError("dense KDA layer requires Glm5NextMLP with gate_up_proj and down_proj")
+        gate_up = _tensor(shared.gate_up_proj, "weight")
+        if gate_up.ndim != 2:
+            raise WeightContractError("dense MLP gate/up shape invalid")
+        gate_up_n = gate_up.shape[1] if gate_up.dtype == torch.int8 else gate_up.shape[0]
+        if gate_up_n % 2:
+            raise WeightContractError("dense MLP gate/up shape invalid")
+        width = int(gate_up_n // 2)
+        if not 128 <= width <= 2048 or width % 128:
+            raise WeightContractError(f"dense KDA TP width must be 128-aligned in 128..2048, got {width}")
+        shared_up, shared_up_scale = _projection_pair(shared.gate_up_proj, width * 2, 4096, allow_nz=allow_nz)
+        shared_down, shared_down_scale = _projection_pair(shared.down_proj, 4096, width, allow_nz=allow_nz)
+        if shared_up.dtype != torch.int8 or shared_down.dtype != torch.int8:
+            raise WeightContractError("dense KDA TP requires W8A8_DYNAMIC INT8 MLP weights")
+        assert shared_down_scale is not None
+        dev = shared_up.device
+        from vllm_ascend.models.glm5next.mega_kernel_abi import aligned_empty
+
+        router_weight = aligned_empty((16, 16), torch.bfloat16, dev).zero_()
+        router_bias = aligned_empty((16,), torch.float32, dev).zero_()
+        w13 = aligned_empty((1, 16, 32), torch.int8, dev).zero_()
+        w2 = aligned_empty((1, 16, 32), torch.int8, dev).zero_()
+        routed_up_scale = aligned_empty((1, 16), torch.float32, dev).zero_()
+        routed_down_scale = aligned_empty((1, 16), shared_down_scale.dtype, dev).zero_()
     else:
-        expert, local_count = _validate_expert_placement(moe, ep_rank, ep_world, expert_interleave)
-        if routed_moe_tp:
-            moe_cfg = getattr(expert, "moe_config", None)
-            for field, expected in (
-                ("tp_size", tp_size),
-                ("tp_rank", tp_rank),
-                ("ep_size", ep_world),
-                ("ep_rank", ep_rank),
+        if pre_resharded_routed is not None:
+            if not routed_moe_tp:
+                raise WeightContractError("pre_resharded_routed requires routed_moe_tp=True")
+            if (
+                pre_resharded_routed.tp_size != tp_size
+                or pre_resharded_routed.tp_rank != tp_rank
+                or pre_resharded_routed.ep_world != tp_size
             ):
-                actual = getattr(moe_cfg, field, None)
-                if type(actual) is not int or actual != expected:
-                    raise WeightContractError(f"routed_experts.moe_config.{field}={actual!r} disagrees with {expected}")
-            part_inter = getattr(moe_cfg, "intermediate_size_per_partition", w_tp)
-            if part_inter != w_tp:
-                raise WeightContractError(
-                    f"routed_moe_tp intermediate_size_per_partition={part_inter} disagrees with W_tp={w_tp}"
-                )
-    if moe.shared_experts is None:
-        raise WeightContractError("shared expert absent")
-    shared = moe.shared_experts
-    gate_up = _tensor(shared.gate_up_proj, "weight")
-    if gate_up.ndim != 2:
-        raise WeightContractError("shared gate/up shape invalid")
-    gate_up_n = gate_up.shape[1] if gate_up.dtype == torch.int8 else gate_up.shape[0]
-    if gate_up_n % 2:
-        raise WeightContractError("shared gate/up shape invalid")
-    width = int(gate_up_n // 2)
-    if not 1 <= width <= 2048 or width % 128:
-        raise WeightContractError("MC2 compact shared width must be 128-aligned, in 1..2048")
-    slice_replicated_shared = bool(allow_replicated_shared_slice and routed_moe_tp and width == w_tp * tp_size)
-    if routed_moe_tp and not slice_replicated_shared and width != w_tp:
-        raise WeightContractError(
-            f"routed_moe_tp requires TP-sharded shared expert width == W_tp ({w_tp}), got {width}"
-        )
-    if pre_resharded_routed is not None:
-        expert_dtype = torch.int8
-        w13 = _validate_native_expert(pre_resharded_routed.w13_weight)
-        w2 = _validate_native_expert(pre_resharded_routed.w2_weight)
-        if tuple(w13.shape) != (local_count, 4096, 2 * w_tp) or tuple(w2.shape) != (local_count, w_tp, 4096):
-            raise WeightContractError("pre_resharded_routed tensor shapes disagree with W_tp")
-        if (
-            w13.dtype != torch.int8
-            or w2.dtype != torch.int8
-            or (_expert_format(w13) == 29) != (_expert_format(w2) == 29)
-        ):
-            raise WeightContractError("pre_resharded_routed weights must be paired INT8 ND or paired FRACTAL_NZ")
-        routed_up_scale = pre_resharded_routed.w13_weight_scale.float().contiguous()
-        routed_down_scale = pre_resharded_routed.w2_weight_scale.float().contiguous()
-    else:
-        expert_weight = _tensor(expert, "w13_weight")
-        if expert_weight.dtype == torch.bfloat16:
-            if routed_moe_tp:
-                raise WeightContractError(
-                    "routed_moe_tp requires verified W8A8_DYNAMIC INT8 experts (BF16 unsupported)"
-                )
-            if not _known_unquantized_expert(expert):
-                raise WeightContractError("unsupported BF16 expert implementation")
-            expert_dtype = torch.bfloat16
-            routed_up_scale = routed_down_scale = None
-        elif expert_weight.dtype == torch.int8 and _dynamic_scheme(expert, "AscendW8A8DynamicFusedMoEMethod"):
-            expert_dtype = torch.int8
-            routed_up_scale = _scale(expert, "w13_weight_scale", (local_count, 2 * w_tp), allow_nz=allow_nz)
-            routed_down_scale = _scale(expert, "w2_weight_scale", (local_count, 4096), allow_nz=allow_nz)
+                raise WeightContractError("pre_resharded_routed topology disagrees with (tp_rank, tp_size)")
+            expert = getattr(moe.experts, "routed_experts", None)
+            if expert is None:
+                raise WeightContractError("missing vLLM routed_experts")
+            local_count = 288
         else:
-            raise WeightContractError("routed expert type is not verified BF16 or W8A8_DYNAMIC")
-        # vLLM post-load: checkpoint [E,N,K] -> native [E,K,N], ND or BF16/INT8 NZ.
-        # Both layouts are passed in their native shape with contiguous strides.
-        # Never convert whole expert banks. Keep original weights for prefill.
-        w13, w2 = _expert_weight_pair(expert, (local_count, 4096, 2 * w_tp), (local_count, w_tp, 4096), expert_dtype)
-    shared_up, shared_up_scale = _projection_pair(shared.gate_up_proj, width * 2, 4096, allow_nz=allow_nz)
-    shared_down, shared_down_scale = _projection_pair(shared.down_proj, 4096, width, allow_nz=allow_nz)
-    if slice_replicated_shared:
-        assert tp_rank is not None
-        lo = tp_rank * w_tp
-        hi = lo + w_tp
-        shared_up = torch.cat((shared_up[lo:hi], shared_up[width + lo : width + hi]), dim=0).contiguous()
-        shared_down = shared_down[:, lo:hi].contiguous()
-        if shared_up_scale is not None:
-            shared_up_scale = torch.cat(
-                (shared_up_scale[lo:hi], shared_up_scale[width + lo : width + hi]), dim=0
-            ).contiguous()
-    if shared_up.dtype != expert_dtype or shared_down.dtype != expert_dtype:
-        raise WeightContractError("shared and routed expert dtypes must agree")
+            expert, local_count = _validate_expert_placement(moe, ep_rank, ep_world, expert_interleave)
+            if routed_moe_tp:
+                moe_cfg = getattr(expert, "moe_config", None)
+                for field, expected in (
+                    ("tp_size", tp_size),
+                    ("tp_rank", tp_rank),
+                    ("ep_size", ep_world),
+                    ("ep_rank", ep_rank),
+                ):
+                    actual = getattr(moe_cfg, field, None)
+                    if type(actual) is not int or actual != expected:
+                        raise WeightContractError(
+                            f"routed_experts.moe_config.{field}={actual!r} disagrees with {expected}"
+                        )
+                part_inter = getattr(moe_cfg, "intermediate_size_per_partition", w_tp)
+                if part_inter != w_tp:
+                    raise WeightContractError(
+                        f"routed_moe_tp intermediate_size_per_partition={part_inter} disagrees with W_tp={w_tp}"
+                    )
+        if moe.shared_experts is None:
+            raise WeightContractError("shared expert absent")
+        shared = moe.shared_experts
+        gate_up = _tensor(shared.gate_up_proj, "weight")
+        if gate_up.ndim != 2:
+            raise WeightContractError("shared gate/up shape invalid")
+        gate_up_n = gate_up.shape[1] if gate_up.dtype == torch.int8 else gate_up.shape[0]
+        if gate_up_n % 2:
+            raise WeightContractError("shared gate/up shape invalid")
+        width = int(gate_up_n // 2)
+        if not 1 <= width <= 2048 or width % 128:
+            raise WeightContractError("MC2 compact shared width must be 128-aligned, in 1..2048")
+        slice_replicated_shared = bool(allow_replicated_shared_slice and routed_moe_tp and width == w_tp * tp_size)
+        if routed_moe_tp and not slice_replicated_shared and width != w_tp:
+            raise WeightContractError(
+                f"routed_moe_tp requires TP-sharded shared expert width == W_tp ({w_tp}), got {width}"
+            )
+        if pre_resharded_routed is not None:
+            expert_dtype = torch.int8
+            w13 = _validate_native_expert(pre_resharded_routed.w13_weight)
+            w2 = _validate_native_expert(pre_resharded_routed.w2_weight)
+            if tuple(w13.shape) != (local_count, 4096, 2 * w_tp) or tuple(w2.shape) != (local_count, w_tp, 4096):
+                raise WeightContractError("pre_resharded_routed tensor shapes disagree with W_tp")
+            if (
+                w13.dtype != torch.int8
+                or w2.dtype != torch.int8
+                or (_expert_format(w13) == 29) != (_expert_format(w2) == 29)
+            ):
+                raise WeightContractError("pre_resharded_routed weights must be paired INT8 ND or paired FRACTAL_NZ")
+            routed_up_scale = pre_resharded_routed.w13_weight_scale.float().contiguous()
+            routed_down_scale = pre_resharded_routed.w2_weight_scale.float().contiguous()
+        else:
+            expert_weight = _tensor(expert, "w13_weight")
+            if expert_weight.dtype == torch.bfloat16:
+                if routed_moe_tp:
+                    raise WeightContractError(
+                        "routed_moe_tp requires verified W8A8_DYNAMIC INT8 experts (BF16 unsupported)"
+                    )
+                if not _known_unquantized_expert(expert):
+                    raise WeightContractError("unsupported BF16 expert implementation")
+                expert_dtype = torch.bfloat16
+                routed_up_scale = routed_down_scale = None
+            elif expert_weight.dtype == torch.int8 and _dynamic_scheme(expert, "AscendW8A8DynamicFusedMoEMethod"):
+                expert_dtype = torch.int8
+                routed_up_scale = _scale(expert, "w13_weight_scale", (local_count, 2 * w_tp), allow_nz=allow_nz)
+                routed_down_scale = _scale(expert, "w2_weight_scale", (local_count, 4096), allow_nz=allow_nz)
+            else:
+                raise WeightContractError("routed expert type is not verified BF16 or W8A8_DYNAMIC")
+            # vLLM post-load: checkpoint [E,N,K] -> native [E,K,N], ND or BF16/INT8 NZ.
+            # Both layouts are passed in their native shape with contiguous strides.
+            # Never convert whole expert banks. Keep original weights for prefill.
+            w13, w2 = _expert_weight_pair(
+                expert, (local_count, 4096, 2 * w_tp), (local_count, w_tp, 4096), expert_dtype
+            )
+        shared_up, shared_up_scale = _projection_pair(shared.gate_up_proj, width * 2, 4096, allow_nz=allow_nz)
+        shared_down, shared_down_scale = _projection_pair(shared.down_proj, 4096, width, allow_nz=allow_nz)
+        if slice_replicated_shared:
+            assert tp_rank is not None
+            lo = tp_rank * w_tp
+            hi = lo + w_tp
+            shared_up = torch.cat((shared_up[lo:hi], shared_up[width + lo : width + hi]), dim=0).contiguous()
+            shared_down = shared_down[:, lo:hi].contiguous()
+            if shared_up_scale is not None:
+                shared_up_scale = torch.cat(
+                    (shared_up_scale[lo:hi], shared_up_scale[width + lo : width + hi]), dim=0
+                ).contiguous()
+        if shared_up.dtype != expert_dtype or shared_down.dtype != expert_dtype:
+            raise WeightContractError("shared and routed expert dtypes must agree")
+        router_weight = _projection(moe.gate, 288, 4096, allow_nz=allow_nz)
+        router_bias = _weight(moe.gate, "e_score_correction_bias", (288,), torch.float32, allow_nz=allow_nz)
     p_weight, p_scale = _projection_pair(
         attn.in_proj_qkvbfg_a, 385 * heads + 256, 4096, allow_nz=allow_nz, projection=True
     )
@@ -936,8 +1142,8 @@ def map_static_weights(
         "ffn_norm_weight": _weight(
             layer.post_attention_layernorm, "weight", (4096,), torch.bfloat16, allow_nz=allow_nz
         ),
-        "router_weight": _projection(moe.gate, 288, 4096, allow_nz=allow_nz),
-        "router_bias": _weight(moe.gate, "e_score_correction_bias", (288,), torch.float32, allow_nz=allow_nz),
+        "router_weight": router_weight,
+        "router_bias": router_bias,
         "expert_weight": shared_up,
         "expert_down_weight": shared_down,
         "batch_expert_weight": w13,

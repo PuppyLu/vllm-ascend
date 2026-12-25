@@ -1404,7 +1404,14 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             # Layers in this group consume the same decode rows in sequence.
             # Clear once per step, including inactive captured branches: rows
             # that were active on the previous replay can now be padding.
-            if not fused:
+            # Skip the dead zero_() when MegaKernel owns every layer in this GDN
+            # group on pure-decode steps (eager fallback explicitly re-zeroes it).
+            skip_zero = (
+                bool(getattr(self, "_megakernel_skip_conv_output_zero", False))
+                and metadata.num_prefills == 0
+                and metadata.num_spec_decodes == 0
+            )
+            if not fused and not skip_zero:
                 self._conv_output_buffer.zero_()
             if metadata.spec_decode_metadata is not None:
                 metadata.spec_decode_metadata.spec_causal_conv1d.output_buffer = self._conv_output_buffer

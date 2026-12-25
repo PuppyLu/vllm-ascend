@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Triton categorical sampling operator for Ascend NPU."""
 
+import os
 from collections.abc import Callable
 
 import torch
@@ -14,6 +15,11 @@ from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_
 _COARSE_BLOCK_SIZE = 8192
 _FINE_BLOCK_SIZE = 1024
 _NUM_FINE_BLOCKS = _COARSE_BLOCK_SIZE // _FINE_BLOCK_SIZE
+_FAST_TOPP_SPARSE_ATTR = "_vllm_ascend_fast_topp_sparse"
+
+
+def _fast_topp_128_enabled() -> bool:
+    return os.environ.get("VLLM_ASCEND_FAST_TOPP_128", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
 def _get_vectorcore_num() -> int:
@@ -300,6 +306,262 @@ def _categorical_sample_kernel(
         tl.store(sampled_ptr + token_idx, sampled_token)
 
 
+@triton.jit(
+    do_not_specialize=[
+        "block_max_stride",
+        "block_mass_stride",
+        "logits_stride",
+        "num_tokens",
+        "vocab_size",
+        "num_blocks",
+    ]
+)
+def _topp_128_online_mass_kernel(
+    block_max_ptr,
+    block_max_stride,
+    block_mass_ptr,
+    block_mass_stride,
+    logits_ptr,
+    logits_stride,
+    num_tokens,
+    vocab_size,
+    num_blocks,
+    COARSE_BLOCK_SIZE: tl.constexpr,
+):
+    """40-AIV single-pass online-softmax (block_max, block_mass) over full vocab."""
+    worker_id = tl.program_id(0).to(tl.int64)
+    num_workers = tl.num_programs(0).to(tl.int64)
+    num_tokens_i64 = num_tokens.to(tl.int64)
+    num_blocks_i64 = num_blocks.to(tl.int64)
+    total_tasks = num_tokens_i64 * num_blocks_i64
+    tasks_per_worker = total_tasks // num_workers
+    extra_tasks = total_tasks % num_workers
+    task_start = worker_id * tasks_per_worker + tl.minimum(worker_id, extra_tasks)
+    task_count = tasks_per_worker + (worker_id < extra_tasks)
+    lanes = tl.arange(0, COARSE_BLOCK_SIZE)
+
+    for task_idx in tl.range(task_start, task_start + task_count):
+        token_idx = task_idx // num_blocks_i64
+        block_idx = task_idx - token_idx * num_blocks_i64
+        offsets = block_idx * COARSE_BLOCK_SIZE + lanes
+        mask = offsets < vocab_size
+        vals = tl.load(logits_ptr + token_idx * logits_stride + offsets, mask=mask, other=float("-inf")).to(tl.float32)
+        block_max = tl.max(vals, axis=0)
+        has_mass = block_max > float("-inf")
+        safe_max = tl.where(has_mass, block_max, 0.0)
+        weights = tl.where(mask & has_mass, tl.exp(vals - safe_max), 0.0)
+        block_mass = tl.sum(weights, axis=0)
+        tl.store(block_max_ptr + token_idx * block_max_stride + block_idx, block_max)
+        tl.store(block_mass_ptr + token_idx * block_mass_stride + block_idx, block_mass)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "top_vals_stride",
+        "top_ids_stride",
+        "num_tokens",
+        "k_size",
+    ]
+)
+def _sparse_top128_sample_kernel(
+    sampled_ptr,
+    top_vals_ptr,
+    top_vals_stride,
+    top_ids_ptr,
+    top_ids_stride,
+    expanded_idx_mapping_ptr,
+    seeds_ptr,
+    pos_ptr,
+    temp_ptr,
+    num_tokens,
+    k_size,
+    BLOCK_K: tl.constexpr,
+    APPLY_TEMPERATURE: tl.constexpr,
+    IS_DRAFTING: tl.constexpr,
+):
+    """Sample directly from a compact <=128-element nucleus candidate set."""
+    worker_id = tl.program_id(0).to(tl.int64)
+    num_workers = tl.num_programs(0).to(tl.int64)
+    num_tokens_i64 = num_tokens.to(tl.int64)
+    tokens_per_worker = num_tokens_i64 // num_workers
+    extra_tokens = num_tokens_i64 % num_workers
+    token_start = worker_id * tokens_per_worker + tl.minimum(worker_id, extra_tokens)
+    token_count = tokens_per_worker + (worker_id < extra_tokens)
+    lanes = tl.arange(0, BLOCK_K)
+
+    for token_idx in tl.range(token_start, token_start + token_count):
+        req_state_idx = tl.load(expanded_idx_mapping_ptr + token_idx).to(tl.int64)
+        is_valid_req = req_state_idx >= 0
+        temp = tl.load(temp_ptr + req_state_idx, mask=is_valid_req, other=0.0).to(tl.float32)
+        is_random = temp != 0.0
+
+        mask = lanes < k_size
+        vals = tl.load(top_vals_ptr + token_idx * top_vals_stride + lanes, mask=mask, other=float("-inf")).to(
+            tl.float32
+        )
+        greedy_pos = tl.argmax(vals, axis=0)
+        greedy_token = tl.load(top_ids_ptr + token_idx * top_ids_stride + greedy_pos).to(tl.int64)
+
+        if APPLY_TEMPERATURE:
+            safe_temp = tl.where(is_random, temp, 1.0)
+            vals = vals / safe_temp
+
+        row_max = tl.max(vals, axis=0)
+        has_mass = row_max > float("-inf")
+        safe_max = tl.where(has_mass, row_max, 0.0)
+        weights = tl.where(mask & is_random & has_mass, tl.exp(vals - safe_max), 0.0)
+        total_mass = tl.sum(weights, axis=0)
+        has_total_mass = total_mass > 0.0
+
+        seed = tl.load(seeds_ptr + req_state_idx, mask=is_valid_req & is_random, other=0)
+        position = tl.load(pos_ptr + token_idx).to(tl.int32)
+        if IS_DRAFTING:
+            DRAFT_NOISE_SALT: tl.constexpr = 1 << 30
+            position += DRAFT_NOISE_SALT
+        uniform = tl.max(
+            tl.rand(tl.randint(seed, position), tl.arange(0, 1)).to(tl.float32),
+            axis=0,
+        )
+        threshold = uniform * total_mass
+
+        prefix = tl.cumsum(weights, axis=0)
+        candidates = tl.where((prefix > threshold) & mask & has_total_mass, lanes, BLOCK_K)
+        selected_lane = tl.min(candidates, axis=0)
+        fallback_lane = tl.max(tl.where(mask & (weights > 0.0), lanes, 0), axis=0)
+        selected_lane = tl.where(selected_lane < BLOCK_K, selected_lane, fallback_lane)
+        categorical_token = tl.load(top_ids_ptr + token_idx * top_ids_stride + selected_lane).to(tl.int64)
+        categorical_token = tl.where(has_total_mass, categorical_token, 0)
+        sampled_token = tl.where(is_random, categorical_token, greedy_token)
+        tl.store(sampled_ptr + token_idx, sampled_token)
+
+
+def compute_row_softmax_stats(logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute exact per-row ``(row_max, row_z)`` where ``row_z = sum_j exp(logits_j - row_max)``.
+
+    Uses all 40 AIVs on NPU via ``_topp_128_online_mass_kernel`` in a single BF16/FP32 pass,
+    with an exact FP32 PyTorch reference path on CPU.
+    """
+    num_tokens, vocab_size = logits.shape
+    if num_tokens == 0:
+        empty = torch.empty(0, dtype=torch.float32, device=logits.device)
+        return empty, empty
+    if logits.device.type != "npu":
+        logits_f32 = logits.to(torch.float32)
+        row_max = logits_f32.max(dim=-1).values
+        safe_max = torch.where(torch.isfinite(row_max), row_max, torch.zeros_like(row_max))
+        row_z = torch.where(
+            torch.isfinite(row_max).unsqueeze(-1),
+            torch.exp(logits_f32 - safe_max.unsqueeze(-1)),
+            torch.zeros_like(logits_f32),
+        ).sum(dim=-1)
+        return row_max, row_z
+
+    num_blocks = triton.cdiv(vocab_size, _COARSE_BLOCK_SIZE)
+    block_max = torch.empty((num_tokens, num_blocks), dtype=torch.float32, device=logits.device)
+    block_mass = torch.empty((num_tokens, num_blocks), dtype=torch.float32, device=logits.device)
+    total_tasks = num_tokens * num_blocks
+    num_workers = min(_get_vectorcore_num(), total_tasks)
+    _topp_128_online_mass_kernel[(num_workers,)](
+        block_max,
+        block_max.stride(0),
+        block_mass,
+        block_mass.stride(0),
+        logits,
+        logits.stride(0),
+        num_tokens,
+        vocab_size,
+        num_blocks,
+        COARSE_BLOCK_SIZE=_COARSE_BLOCK_SIZE,
+    )
+    row_max = block_max.max(dim=-1).values
+    has_mass = row_max > float("-inf")
+    safe_max = torch.where(has_mass, row_max, torch.zeros_like(row_max))
+    scaled_mass = torch.where(
+        block_max > float("-inf"),
+        block_mass * torch.exp(block_max - safe_max.unsqueeze(-1)),
+        torch.zeros_like(block_mass),
+    )
+    row_z = scaled_mass.sum(dim=-1)
+    return row_max, row_z
+
+
+def sample_from_sparse_top128(
+    top_vals: torch.Tensor,
+    top_ids: torch.Tensor,
+    expanded_idx_mapping: torch.Tensor,
+    temperature: torch.Tensor,
+    seed: torch.Tensor,
+    pos: torch.Tensor,
+    apply_temperature: bool,
+    *,
+    is_drafting: bool = False,
+) -> torch.Tensor:
+    """Sample one token per row from exact compact <=128 nucleus candidates."""
+    num_tokens, k_size = top_vals.shape
+    if num_tokens == 0:
+        return torch.empty(0, dtype=torch.int64, device=top_vals.device)
+    if top_vals.device.type != "npu":
+        idx_map = expanded_idx_mapping.to(torch.int64)
+        valid_req = idx_map >= 0
+        safe_idx = idx_map.clamp(min=0)
+        temp = torch.where(valid_req, temperature.index_select(0, safe_idx).to(torch.float32), 0.0)
+        vals = top_vals.to(torch.float32)
+        greedy_pos = vals.argmax(dim=-1)
+        greedy_tok = top_ids.gather(1, greedy_pos.unsqueeze(-1)).squeeze(-1).to(torch.int64)
+        is_random = temp != 0.0
+        if not bool(is_random.any().item()):
+            return greedy_tok
+        if apply_temperature:
+            safe_temp = torch.where(is_random, temp, torch.ones_like(temp)).unsqueeze(-1)
+            vals = vals / safe_temp
+        row_max = vals.max(dim=-1).values
+        has_mass = row_max > float("-inf")
+        safe_max = torch.where(has_mass, row_max, torch.zeros_like(row_max)).unsqueeze(-1)
+        weights = torch.where(has_mass.unsqueeze(-1), torch.exp(vals - safe_max), torch.zeros_like(vals))
+        total_mass = weights.sum(dim=-1)
+        sampled = greedy_tok.clone()
+        for r in range(num_tokens):
+            if not bool(is_random[r].item()) or float(total_mass[r].item()) <= 0.0:
+                continue
+            row_seed = int(seed[int(safe_idx[r].item())].item()) if bool(valid_req[r].item()) else 0
+            row_pos = int(pos[r].item()) + ((1 << 30) if is_drafting else 0)
+            gen = torch.Generator(device="cpu")
+            gen.manual_seed(((row_seed * 0x9E3779B97F4A7C15) ^ (row_pos * 0xBF58476D1CE4E5B9)) & 0x7FFFFFFFFFFFFFFF)
+            u = float(torch.rand((), generator=gen).item()) * float(total_mass[r].item())
+            cdf = torch.cumsum(weights[r], dim=0)
+            cand = torch.nonzero(cdf > u, as_tuple=False)
+            if cand.numel() > 0:
+                lane = int(cand[0].item())
+            else:
+                nz = torch.nonzero(weights[r] > 0.0, as_tuple=False)
+                lane = int(nz[-1].item()) if nz.numel() > 0 else 0
+            sampled[r] = top_ids[r, lane].to(torch.int64)
+        return sampled
+
+    top_vals_c = top_vals.contiguous()
+    top_ids_c = top_ids.to(torch.int64).contiguous()
+    sampled = torch.empty(num_tokens, dtype=torch.int64, device=top_vals.device)
+    block_k = triton.next_power_of_2(max(1, k_size))
+    workers = min(_get_vectorcore_num(), num_tokens)
+    _sparse_top128_sample_kernel[(workers,)](
+        sampled,
+        top_vals_c,
+        top_vals_c.stride(0),
+        top_ids_c,
+        top_ids_c.stride(0),
+        expanded_idx_mapping,
+        seed,
+        pos,
+        temperature,
+        num_tokens,
+        k_size,
+        BLOCK_K=block_k,
+        APPLY_TEMPERATURE=apply_temperature,
+        IS_DRAFTING=is_drafting,
+    )
+    return sampled
+
+
 def _categorical_sample(
     logits: torch.Tensor,
     expanded_idx_mapping: torch.Tensor,
@@ -335,6 +597,25 @@ def _categorical_sample(
         )
     if num_tokens == 0:
         return torch.empty(0, dtype=torch.int64, device=logits.device)
+
+    if logits_cache is None and _fast_topp_128_enabled():
+        sparse_meta = getattr(logits, _FAST_TOPP_SPARSE_ATTR, None)
+        if (
+            isinstance(sparse_meta, dict)
+            and sparse_meta.get("ptr") == int(logits.data_ptr())
+            and sparse_meta.get("version") == getattr(logits, "_version", -1)
+            and sparse_meta.get("shape") == tuple(logits.shape)
+        ):
+            return sample_from_sparse_top128(
+                sparse_meta["vals"],
+                sparse_meta["ids"],
+                expanded_idx_mapping,
+                temperature,
+                seed,
+                pos,
+                apply_temperature,
+                is_drafting=is_drafting,
+            )
 
     num_blocks = triton.cdiv(vocab_size, _COARSE_BLOCK_SIZE)
     padded_num_blocks = triton.next_power_of_2(num_blocks)

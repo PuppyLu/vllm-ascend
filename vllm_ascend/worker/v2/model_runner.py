@@ -911,7 +911,7 @@ class NPUModelRunner(GPUModelRunner):
                 dtype=torch.int64,
                 device=self.device,
             )
-            self.model.compute_logits(self.execute_model_state.hidden_states[dummy_indices])
+            self.model.compute_logits(torch.index_select(self.execute_model_state.hidden_states, 0, dummy_indices))
         self.kvpp.complete_forward()
 
         if dump_forward:
@@ -1023,8 +1023,22 @@ class NPUModelRunner(GPUModelRunner):
         # EPLB and decoder replay also consume validity when MoE padding skipping is off.
         mask = self.input_buffers.is_padding[:num_tokens_after_padding]
         mask[:num_tokens].fill_(False)
-        mask[num_tokens:].fill_(True)
+        if num_tokens < num_tokens_after_padding:
+            mask[num_tokens:].fill_(True)
         return mask
+
+    def _get_static_no_draft_logit_buffers(self, num_reqs: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return pre-allocated ``(cu_num_logits, expanded_local_pos)`` slices for non-spec steps."""
+        cap = max(num_reqs, int(getattr(self, "max_num_reqs", num_reqs)))
+        arange_buf = getattr(self, "_static_cu_num_logits_arange", None)
+        zeros_buf = getattr(self, "_static_expanded_local_pos_zeros", None)
+        if arange_buf is None or int(arange_buf.numel()) < num_reqs + 1 or arange_buf.device != self.device:
+            arange_buf = torch.arange(cap + 1, device=self.device, dtype=torch.int32)
+            self._static_cu_num_logits_arange = arange_buf
+        if zeros_buf is None or int(zeros_buf.numel()) < num_reqs or zeros_buf.device != self.device:
+            zeros_buf = torch.zeros(cap, device=self.device, dtype=torch.int32)
+            self._static_expanded_local_pos_zeros = zeros_buf
+        return arange_buf[: num_reqs + 1], zeros_buf[:num_reqs]
 
     def _prepare_inputs_impl(
         self,
@@ -1084,9 +1098,8 @@ class NPUModelRunner(GPUModelRunner):
             total_num_draft_tokens = 0
             total_num_logits = num_reqs
             cu_num_logits_np = np.arange(num_reqs + 1, dtype=np.int32)
-            cu_num_logits = torch.arange(num_reqs + 1, device=self.device, dtype=torch.int32)
+            cu_num_logits, expanded_local_pos = self._get_static_no_draft_logit_buffers(num_reqs)
             expanded_idx_mapping = idx_mapping
-            expanded_local_pos = torch.zeros(num_reqs, dtype=torch.int32, device=self.device)
         else:
             num_draft_tokens_per_req = np.fromiter(
                 (len(draft_tokens.get(req_id, ())) for req_id in req_ids),
@@ -1378,7 +1391,7 @@ class NPUModelRunner(GPUModelRunner):
         ):
             return None
 
-        sample_hidden_states = hidden_states[input_batch.logits_indices]
+        sample_hidden_states = torch.index_select(hidden_states, 0, input_batch.logits_indices)
         local_logits = self.model.compute_logits_local(sample_hidden_states)
         if local_logits is None:
             return None
@@ -1427,7 +1440,7 @@ class NPUModelRunner(GPUModelRunner):
             capacity,
             "max_num_reqs * decode_query_len",
         )
-        logits = self.model.compute_logits(hidden_states[sample_indices])
+        logits = self.model.compute_logits(torch.index_select(hidden_states, 0, sample_indices))
         logits = logits[:num_logits]
 
         # A diffusion prefill has no logit rows even when a bitmask row arrived.

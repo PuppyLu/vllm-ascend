@@ -92,10 +92,39 @@ _MODEL_HIDDEN = 4096
 _ROUTED_INTERMEDIATE = 2048
 _ROUTED_EXPERTS = 288
 
-# Kernel-side fast-production flag (kMoeSkipUnusedDiagOutputs in moeModeFlags,
-# wired over ACLNN propagation_rounds bit 27 / SKIP_UNUSED_DIAG_TAG).
+# Kernel-side fast-production flags wired over ACLNN propagation_rounds.
 MOE_SKIP_UNUSED_DIAG_OUTPUTS_FLAG = 1 << 8
 SKIP_UNUSED_DIAG_TAG = 1 << 27
+DENSE_TP_TAG = 1 << 26
+IN_PROJ_SHIFTED_FAGA_TAG = 1 << 23
+
+# Non-status outputs consumed by model execution vs. 41 unused diagnostic outputs
+# eligible for 1-tile stubbing when skip_unused_diag_outputs=True.
+KDA_CONSUMED_NON_STATUS_OUTPUT_INDICES = frozenset((15, 17, 18, 37))
+# 17 diagnostic outputs never written by the kernel under routed_moe_tp && skip_unused_diag_outputs
+# (1.28 MiB/row = 82 MiB/bank at rows=64); safe to stub with distinct 512B-aligned 1-tile tensors.
+KDA_UNWRITTEN_DIAG_OUTPUT_INDICES = (28, 30, 31, 32, 33, 34, 36, 38, 39, 40, 42, 43, 44, 45, 46, 47, 48)
+V6_2D_NZ_WEIGHT_FIELDS = frozenset(
+    (
+        "hc_fn",
+        "ffn_hc_fn",
+        "projection_weight",
+        "f_b_weight",
+        "g_b_weight",
+        "router_weight",
+        "expert_weight",
+        "expert_down_weight",
+    )
+)
+
+
+def shifted_in_proj_rows(heads: int) -> int:
+    """Return 16-col fractal-aligned in_proj row count with zero-pad placed right after beta."""
+    if isinstance(heads, bool) or not isinstance(heads, int) or not 1 <= heads <= 64:
+        raise ValueError("heads must be in 1..64")
+    qkv_beta = 385 * heads
+    aligned_qkv_beta = ((qkv_beta + 15) // 16) * 16
+    return aligned_qkv_beta + 256
 
 
 def aligned_empty(shape, dtype, device):
@@ -154,8 +183,9 @@ def validate_expert_bank(
     expert_interleave: bool = False,
     routed_moe_tp: bool = False,
     tp_size: int = 1,
+    dense_tp: bool = False,
 ):
-    """Validate the BF16/W8A8 expert partition and layout contract (EP or Routed MoE-TP)."""
+    """Validate the BF16/W8A8 expert partition and layout contract (EP, Routed MoE-TP, or Dense KDA TP)."""
     if (
         isinstance(rank, bool)
         or isinstance(world, bool)
@@ -165,13 +195,19 @@ def validate_expert_bank(
         or not 0 <= rank < world
         or layout not in ("replicated", "sharded")
         or type(routed_moe_tp) is not bool
+        or type(dense_tp) is not bool
     ):
         raise ValueError("invalid expert partition or layout")
+    if dense_tp and not routed_moe_tp:
+        raise ValueError("dense_tp requires routed_moe_tp=True")
     if routed_moe_tp:
         if rank != 0 or world != 1 or expert_interleave:
             raise ValueError("routed MoE-TP requires ep_rank=0, ep_world=1, and expert_interleave=False")
         w_tp = routed_tp_intermediate_width(tp_size)
-        if shared_width != w_tp:
+        if dense_tp:
+            if not (128 <= shared_width <= 2048 and shared_width % 128 == 0):
+                raise ValueError(f"dense KDA TP requires 128-aligned shared_width in 128..2048, got {shared_width!r}")
+        elif shared_width != w_tp:
             raise ValueError(f"routed MoE-TP requires shared_width == W_tp ({w_tp}), got {shared_width!r}")
         count = _ROUTED_EXPERTS
     else:
@@ -214,7 +250,23 @@ def validate_expert_bank(
     up = inputs["batch_expert_weight"]
     down = inputs["batch_expert_down_weight"]
     nz_up, nz_down = _is_nz(up), _is_nz(down)
-    if routed_moe_tp:
+    if dense_tp:
+        shapes = {
+            "expert_weight": (2 * shared_width, _MODEL_HIDDEN),
+            "expert_down_weight": (_MODEL_HIDDEN, shared_width),
+            "expert_channel_scale": (2 * shared_width,),
+            "expert_down_channel_scale": (_MODEL_HIDDEN,),
+        }
+        for dummy_name in (
+            "batch_expert_weight",
+            "batch_expert_down_weight",
+            "batch_expert_channel_scale",
+            "batch_expert_down_channel_scale",
+        ):
+            dummy = inputs[dummy_name]
+            if dummy.ndim < 1 or dummy.numel() < 1 or not dummy.is_contiguous():
+                raise ValueError(f"invalid dense_tp placeholder tensor: {dummy_name}")
+    elif routed_moe_tp:
         if nz_up != nz_down:
             raise ValueError("routed expert weights require paired native [E,K,N] FRACTAL_NZ or paired ND")
         shapes = {
@@ -294,6 +346,9 @@ FLOAT_ATTR_NAMES = tuple(name for name in ATTR_NAMES if name not in INT_ATTR_NAM
 
 STATUS_OUTPUT_INDICES = (8, 25, 29, 41, 49)
 NON_STATUS_OUTPUT_INDICES = tuple(idx for idx in range(50) if idx not in STATUS_OUTPUT_INDICES)
+KDA_UNUSED_DIAG_OUTPUT_INDICES = tuple(
+    idx for idx in NON_STATUS_OUTPUT_INDICES if idx not in KDA_CONSUMED_NON_STATUS_OUTPUT_INDICES
+)
 
 MODEL_FIELDS = (
     "hc_fn",
@@ -601,6 +656,7 @@ def check_abi_tensor(
     *,
     allow_expert_view: bool = False,
     allow_routed_tp_expert: bool = False,
+    allow_2d_nz: bool = False,
 ) -> None:
     if not isinstance(value, torch.Tensor) or value.device != device or value.dtype not in _SUPPORTED_DTYPES:
         raise ValueError("tensor device or dtype not supported")
@@ -630,9 +686,16 @@ def check_abi_tensor(
                 or (128 <= value.shape[1] <= 1024 and value.shape[1] % 128 == 0 and value.shape[2] == _MODEL_HIDDEN)
             )
         )
+        is_2d_nz = (
+            fmt == 29
+            and allow_2d_nz
+            and value.dtype in (torch.int8, torch.bfloat16)
+            and value.ndim == 2
+            and value.is_contiguous()
+        )
         if is_routed_tp_nz and value.storage_offset() % (value.shape[1] * value.shape[2]) != 0:
             raise ValueError("routed TP FRACTAL_NZ storage_offset must align to a whole expert")
-        if fmt not in (0, 2) and not (is_ep_nz or is_routed_tp_nz):
+        if fmt not in (0, 2) and not (is_ep_nz or is_routed_tp_nz or is_2d_nz):
             raise ValueError("unsupported tensor format for MegaKernelMc2")
     if value.requires_grad or not value.is_contiguous() or value.data_ptr() % 512:
         raise ValueError("tensor must be contiguous, detached and 512-byte aligned")
@@ -708,20 +771,21 @@ def validate_projection_shapes(inputs: dict[str, Any], heads: int) -> tuple[str,
     if isinstance(heads, bool) or not isinstance(heads, int) or not 1 <= heads <= 64:
         raise ValueError("heads must be in 1..64")
     modes = projection_modes(inputs)
-    shapes = (
-        (385 * heads + 256, 4096),
-        (heads * 128, 128),
-        (4096, heads * 128),
-        (heads * 128, 128),
+    in_proj_valid = ((385 * heads + 256, 4096), (shifted_in_proj_rows(heads), 4096))
+    shapes: tuple[tuple[tuple[int, int], ...], ...] = (
+        in_proj_valid,
+        ((heads * 128, 128),),
+        ((4096, heads * 128),),
+        ((heads * 128, 128),),
     )
-    for (weight_name, scale_name), shape, mode in zip(PROJECTION_PAIRS, shapes, modes):
+    for (weight_name, scale_name), allowed_shapes, mode in zip(PROJECTION_PAIRS, shapes, modes):
         weight = inputs[weight_name]
-        if tuple(weight.shape) != shape or not weight.is_contiguous():
-            raise ValueError(f"{weight_name} must be contiguous ND {shape}")
+        if tuple(weight.shape) not in allowed_shapes or not weight.is_contiguous():
+            raise ValueError(f"{weight_name} must be contiguous {allowed_shapes}")
         if mode == "w8a8_dynamic":
             scale = inputs[scale_name]
-            if tuple(scale.shape) != (shape[0],) or not scale.is_contiguous():
-                raise ValueError(f"{scale_name} must be contiguous [{shape[0]}]")
+            if tuple(scale.shape) != (weight.shape[0],) or not scale.is_contiguous():
+                raise ValueError(f"{scale_name} must be contiguous [{weight.shape[0]}]")
     return modes
 
 

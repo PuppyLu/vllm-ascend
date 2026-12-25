@@ -16,6 +16,7 @@
 #
 
 
+import os
 from dataclasses import dataclass
 from enum import Enum, auto
 from math import lcm
@@ -54,7 +55,31 @@ from vllm_ascend.utils import (
     get_potential_max_tokens,
     lmhead_tp_enable,
     lmhead_tp_pad_rows,
+    maybe_trans_nz,
 )
+
+
+def _lmhead_nz_enabled() -> bool:
+    return os.environ.get("VLLM_ASCEND_LMHEAD_NZ", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+class _AscendUnquantizedLMHeadMethod(UnquantizedEmbeddingMethod):
+    """Convert untied BF16/FP16 ParallelLMHead weights to FRACTAL_NZ after loading."""
+
+    def process_weights_after_loading(self, layer: nn.Module) -> None:
+        super().process_weights_after_loading(layer)
+        if not _lmhead_nz_enabled() or getattr(layer, "_is_tied_weight", False):
+            return
+        try:
+            vllm_cfg = get_current_vllm_config()
+            hf_cfg = getattr(getattr(vllm_cfg, "model_config", None), "hf_config", None)
+            if bool(getattr(hf_cfg, "tie_word_embeddings", False)):
+                return
+        except Exception:
+            pass
+        weight = getattr(layer, "weight", None)
+        if isinstance(weight, torch.Tensor) and weight.ndim == 2 and weight.dtype in (torch.bfloat16, torch.float16):
+            weight.data = maybe_trans_nz(weight.data)
 
 
 class VocabParallelMode(Enum):
@@ -489,6 +514,13 @@ class AscendParallelLMHead(ParallelLMHead):
             )
         else:
             self.register_parameter("bias", None)
+        self._is_tied_weight = False
+        if type(self.quant_method) is UnquantizedEmbeddingMethod:
+            self.quant_method = _AscendUnquantizedLMHeadMethod()
+
+    def tie_weights(self, embed_tokens: VocabParallelEmbedding) -> "AscendParallelLMHead":
+        self._is_tied_weight = True
+        return super().tie_weights(embed_tokens)
 
 
 def lmhead_all_to_all(

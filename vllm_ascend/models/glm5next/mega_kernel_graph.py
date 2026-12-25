@@ -234,6 +234,9 @@ class MegaKernelGraphController:
         dp_compact_status: bool = False,
         bypass_single_row_megakernel: bool = False,
         zero_copy_kda_exit: bool = True,
+        zero_copy_kda_entry: bool = False,
+        compact_mhc_boundary: bool = False,
+        share_kda_state_indices: bool = False,
     ) -> None:
         self.runner = runner
         self.gate = gate
@@ -265,6 +268,9 @@ class MegaKernelGraphController:
         self.dp_compact_status = bool(dp_compact_status)
         self.bypass_single_row_megakernel = bool(bypass_single_row_megakernel)
         self.zero_copy_kda_exit = bool(zero_copy_kda_exit)
+        self.zero_copy_kda_entry = bool(zero_copy_kda_entry)
+        self.compact_mhc_boundary = bool(compact_mhc_boundary)
+        self.share_kda_state_indices = bool(share_kda_state_indices)
         if self.status_check_interval < 0:
             raise ValueError("status_check_interval must be >= 0")
 
@@ -823,7 +829,27 @@ class MegaKernelGraphController:
             dev = self.pool.device
             layer_slot_groups, group_keys = self._resolve_layer_slot_groups()
             slot_groups: dict[Any, SlotGroupBuffers] = {}
+            shared_state_indices_by_cap: dict[tuple[int, int], torch.Tensor] = {}
+            group_caps: dict[Any, tuple[int, int]] = {}
+            if use_direct and self.share_kda_state_indices:
+                for layer, _ in self.layer_entries:
+                    if getattr(layer, "layer_kind", None) == "mla":
+                        continue
+                    gkey = layer_slot_groups[layer.layer_idx]
+                    if gkey not in group_caps:
+                        cs, rs = layer.self_attn.kv_cache
+                        group_caps[gkey] = (int(cs.shape[0]), int(rs.shape[0]))
             for gkey in group_keys:
+                state_idx_buf: torch.Tensor | None = None
+                if use_direct:
+                    if self.share_kda_state_indices and gkey in group_caps:
+                        cap_key = group_caps[gkey]
+                        state_idx_buf = shared_state_indices_by_cap.get(cap_key)
+                        if state_idx_buf is None:
+                            state_idx_buf = aligned_empty((padded_rows, 2), torch.int32, dev).fill_(-1)
+                            shared_state_indices_by_cap[cap_key] = state_idx_buf
+                    else:
+                        state_idx_buf = aligned_empty((padded_rows, 2), torch.int32, dev).fill_(-1)
                 slot_groups[gkey] = SlotGroupBuffers(
                     conv_slots_i64=torch.zeros(padded_rows, dtype=torch.int64, device=dev),
                     rec_init_slots_i64=torch.zeros(padded_rows, dtype=torch.int64, device=dev),
@@ -835,9 +861,7 @@ class MegaKernelGraphController:
                         if tokens_per_req > 1
                         else None
                     ),
-                    state_indices_i32=(
-                        aligned_empty((padded_rows, 2), torch.int32, dev).fill_(-1) if use_direct else None
-                    ),
+                    state_indices_i32=state_idx_buf,
                 )
             seen_rep_groups: set[Any] = set()
             group_rep_layers: list[tuple[Any, Any]] = []
@@ -2556,6 +2580,7 @@ class MegaKernelGraphController:
             if getattr(plan, "in_graph_ssm_commit", False):
                 plan.bucket.set_active_rows(actual_rows)
             staged_groups: set[Any] = set()
+            staged_state_i32_ptrs: dict[int, tuple[int, int]] = {}
             prev_active = plan.last_active_rows
             for layer, decoded in kda_decoded_entries:
                 group_key = plan.layer_slot_groups.get(layer.layer_idx, ("layer", layer.layer_idx))
@@ -2567,6 +2592,16 @@ class MegaKernelGraphController:
                 rec_src = decoded.recurrent_slots_i64[:actual_rows]
                 if plan.direct_live_ssm:
                     assert slot_bufs.state_indices_i32 is not None
+                    dst_ptr = int(slot_bufs.state_indices_i32.data_ptr())
+                    src_ptrs = (int(conv_src.data_ptr()), int(rec_src.data_ptr()))
+                    prev_ptrs = staged_state_i32_ptrs.get(dst_ptr)
+                    if prev_ptrs is not None:
+                        if prev_ptrs != src_ptrs:
+                            raise UnsupportedDecode(
+                                "shared state_indices_i32 received distinct slot pointers across GDN groups"
+                            )
+                        continue
+                    staged_state_i32_ptrs[dst_ptr] = src_ptrs
                     conv_cap = getattr(decoded, "conv_cap", None)
                     rec_cap = getattr(decoded, "rec_cap", None)
                     same_src = (
@@ -2914,7 +2949,25 @@ class MegaKernelGraphController:
             drop_input_ids = not getattr(self.runner.model, "requires_raw_input_tokens", False)
         return inputs_embeds, drop_input_ids
 
+    def _zero_skipped_gdn_conv_output_buffers(self) -> None:
+        """Restore zeroed GDN _conv_output_buffer before eager fallback when skip-zero is active."""
+        attn_groups = getattr(self.runner, "attn_groups", None)
+        if not attn_groups:
+            return
+        for groups in attn_groups:
+            for group in groups:
+                get_builder = getattr(group, "get_metadata_builder", None)
+                if not callable(get_builder):
+                    continue
+                with suppress(Exception):
+                    builder = get_builder(0)
+                    if getattr(builder, "_megakernel_skip_conv_output_zero", False):
+                        buf = getattr(builder, "_conv_output_buffer", None)
+                        if isinstance(buf, torch.Tensor):
+                            buf.zero_()
+
     def _run_eager_fallback(self, manager: Any, desc: Any, *, local_reason: Exception | None = None) -> Any:
+        self._zero_skipped_gdn_conv_output_buffers()
         step_reason = self.gate.current_step_reason()
         self.gate.force_step_fallback("full_graph_eager_fallback")
         is_all_dp_dummy = step_reason == "all_dp_ranks_dummy"

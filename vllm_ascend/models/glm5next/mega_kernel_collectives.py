@@ -1057,6 +1057,8 @@ FRAMEWORK_ADMISSION_TAG = 1 << 30
 REPLICATED_SHARED_TAG = 1 << 29
 ROUTED_TP_TAG = 1 << 28
 SKIP_UNUSED_DIAG_TAG = 1 << 27
+DENSE_TP_TAG = 1 << 26
+IN_PROJ_SHIFTED_FAGA_TAG = 1 << 23
 
 
 def admission_control(
@@ -1067,6 +1069,8 @@ def admission_control(
     replicated_shared=False,
     routed_moe_tp=False,
     skip_unused_diag_outputs=False,
+    dense_tp=False,
+    in_proj_shifted_faga=False,
 ):
     """Encode the agreed session mode in the existing MC2 control attribute."""
     if type(rounds) is not int or not 1 <= rounds <= 27:
@@ -1078,12 +1082,18 @@ def admission_control(
         or type(replicated_shared) is not bool
         or type(routed_moe_tp) is not bool
         or type(skip_unused_diag_outputs) is not bool
+        or type(dense_tp) is not bool
+        or type(in_proj_shifted_faga) is not bool
     ):
         raise ValueError("invalid framework admission control")
     if replicated_shared and not framework:
         raise ValueError("replicated shared admission requires framework mode")
     if skip_unused_diag_outputs and not framework:
         raise ValueError("skip_unused_diag_outputs admission requires framework mode")
+    if in_proj_shifted_faga and not framework:
+        raise ValueError("in_proj_shifted_faga admission requires framework mode")
+    if dense_tp and not (framework and routed_moe_tp):
+        raise ValueError("dense_tp admission requires framework and routed_moe_tp mode")
     if routed_moe_tp:
         if not framework:
             raise ValueError("routed MoE-TP admission requires framework mode")
@@ -1102,6 +1112,10 @@ def admission_control(
         control |= ROUTED_TP_TAG
     if skip_unused_diag_outputs:
         control |= SKIP_UNUSED_DIAG_TAG
+    if dense_tp:
+        control |= DENSE_TP_TAG
+    if in_proj_shifted_faga:
+        control |= IN_PROJ_SHIFTED_FAGA_TAG
     return control
 
 
@@ -1120,8 +1134,8 @@ class HcclDomainInspector:
         self._libs = (fwk, lib)
 
     def inspect(self, groups, device, rank, world):
-        if len(groups) < 2:
-            raise ValueError("HCCL domain inspection requires at least TP and EP groups")
+        if len(groups) < 1:
+            raise ValueError("HCCL domain inspection requires at least one HCCL group")
         names, handles = [], []
         if len(groups) == 3:
             expected_pairs = (

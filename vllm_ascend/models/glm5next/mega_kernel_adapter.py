@@ -502,14 +502,16 @@ def prepare_decode_inputs(
         raise UnsupportedDecode("scheduler did not prove a pure decode or uniform verify batch")
     if execution_mode not in ("eager", "piecewise_graph", "full_graph"):
         raise UnsupportedDecode("only verified eager, piecewise_graph, or full_graph execution is supported")
+    is_moe_kda = getattr(layer, "_mlp_is_moe", False) is True
+    is_dense_kda = getattr(layer, "_megakernel_dense_tp", False) is True
     if (
         getattr(layer, "layer_kind", None) != "kda"
-        or getattr(layer, "_mlp_is_moe", False) is not True
+        or (not is_moe_kda and not is_dense_kda)
         or getattr(layer, "mhc", False) is not True
         or getattr(layer, "is_mtp_layer", True) is not False
         or getattr(layer, "is_sequence_parallel", True) is not False
     ):
-        raise UnsupportedDecode("layer is not a supported KDA+MoE+mHC layer")
+        raise UnsupportedDecode("layer is not a supported KDA+MoE+mHC or dense KDA+mHC layer")
     idx = _int_attr(layer, "layer_idx")
     total = _int_attr(layer, "num_hidden_layers")
     if total <= 0 or idx >= total:
@@ -1334,9 +1336,18 @@ class DecodeLayerAdapter:
                 if getattr(this.self_attn, "_conv_state_dim_first", False):
                     conv_state = conv_state.transpose(-1, -2)
                 is_final_layer = this.layer_idx == this.num_hidden_layers - 1
+                direct_prev_layers = getattr(capture_plan, "direct_prev_layers", ())
                 direct_next_layers = getattr(capture_plan, "direct_next_layers", ())
+                consumes_direct_prev = this.layer_idx in direct_prev_layers
                 produces_direct_next = (not is_final_layer) and (this.layer_idx in direct_next_layers)
                 zero_copy_exit = getattr(graph_controller, "zero_copy_kda_exit", True)
+                zero_copy_entry = (
+                    capture_plan.tokens_per_req == 1
+                    and (not consumes_direct_prev)
+                    and not (this.layer_idx == 0 and post is None)
+                    and bool(getattr(graph_controller, "zero_copy_kda_entry", False))
+                )
+                compact_mhc_boundary = bool(getattr(graph_controller, "compact_mhc_boundary", False))
                 # At rows > 1, bank.non_status[17][:, :4] and [18][:, :16] have row stride 128
                 # (non-contiguous), which aclnnHcPost rejects (EZ1009) at KDA->Native-MLA exits.
                 # Keep zero-copy for all direct KDA->KDA links, custom-op output-buffer copies,
@@ -1349,6 +1360,14 @@ class DecodeLayerAdapter:
                         or (zero_copy_exit and binding.bucket.rows == 1)
                         or (use_custom_op and needs_output_buffer)
                     )
+                )
+                compact_mhc_exit = (
+                    capture_plan.tokens_per_req == 1
+                    and (not is_final_layer)
+                    and (not produces_direct_next)
+                    and (not skip_output_compact)
+                    and zero_copy_exit
+                    and compact_mhc_boundary
                 )
                 graph_kwargs: dict[str, Any] = {
                     "binding": binding,
@@ -1369,6 +1388,12 @@ class DecodeLayerAdapter:
                 }
                 if skip_output_compact:
                     graph_kwargs["skip_output_compact"] = True
+                if zero_copy_entry:
+                    graph_kwargs["zero_copy_entry"] = True
+                    if compact_mhc_boundary:
+                        graph_kwargs["compact_mhc_entry"] = True
+                if compact_mhc_exit:
+                    graph_kwargs["compact_mhc_exit"] = True
                 if getattr(capture_plan, "in_graph_ssm_commit", False) and capture_plan.tokens_per_req == 1:
                     graph_kwargs["in_graph_ssm_commit"] = True
                 out = adapter.backend.session.forward_layer_graph(**graph_kwargs)
@@ -1838,6 +1863,13 @@ class MegaKernelModelBackend:
             raise UnsupportedDecode("MC2 static weights are unavailable")
         if self.attrs.get("stage_limit") != self.session.bridge.stage_limit:
             raise UnsupportedDecode("MC2 stage limit differs from the configured bridge")
+        if getattr(self.session, "dense_tp", False) and not getattr(layer, "_mlp_is_moe", False):
+            mlp = getattr(layer, "mlp", None)
+            if mlp is None or getattr(mlp, "gate_up_proj", None) is None or getattr(mlp, "down_proj", None) is None:
+                raise UnsupportedDecode("dense KDA layer requires Glm5NextMLP with gate_up_proj and down_proj")
+            if getattr(mlp, "swiglu_limit", None) != 10.0:
+                raise UnsupportedDecode("dense KDA MLP activation clamp differs from MC2 limit 10")
+            return
         runner = layer.mlp.experts
         routed = getattr(runner, "routed_experts", None)
         if not callable(getattr(routed, "_select_experts", None)):

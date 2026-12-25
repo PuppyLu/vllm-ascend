@@ -1,27 +1,33 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Turn-key 16-card KDA-only (enable_mla=false) v5 whole-net benchmark harness.
+# Turn-key 16-card KDA-only (enable_mla=false) v5/v6 whole-net benchmark harness.
 # Modeled on overnight_20261224/run_arm_fast.sh for worker24 (mk_r3_test).
 #
 # Usage:
-#   bash tools/run_v5_16card_kda_only.sh <arm_native_tp16|arm_a|arm_v5_hybrid|arm_v5_tp16|tp_fair|all>
+#   bash tools/run_v5_16card_kda_only.sh <arm_native_tp16|arm_a|arm_v5_hybrid|arm_v5_tp16|arm_v51b_tp16|arm_v6_tp16|tp_fair|v6_tp_fair|all>
 #
 # Optional env overrides:
-#   WORK            (default: /opt/dpc_om/log/mk_verify/v5_kda_only)
-#   CONTAINER       (default: mk_r3_test)
-#   MODEL_PATH      (default: /opt/dpc_om/log/models-weights/GLM-5.3-Flash-w8a8)
-#   PORT            (default: 8016)
-#   CANN_ENV        (default: /usr/local/Ascend/cann-9.3.0.P257/set_env.sh)
-#   VLLM_SRC        (default: $WORK/src_vllm)
-#   V5_PYPKG        (default: $WORK/pypkg_v5)
-#   V5_INSTALL      (default: $WORK/install_v5/vendors/custom_transformer)
-#   RUN_E2E_128     (default: 1)
-#   RUN_E2E_1024    (default: 1)
-#   RUN_ACC         (default: 1)
-#   REUSE_LIVE      (default: 0)
+#   WORK                     (default: /opt/dpc_om/log/mk_verify/v5_kda_only)
+#   CONTAINER                (default: mk_r3_test)
+#   MODEL_PATH               (default: /opt/dpc_om/log/models-weights/GLM-5.3-Flash-w8a8)
+#   PORT                     (default: 8016)
+#   CANN_ENV                 (default: /usr/local/Ascend/cann-9.3.0.P257/set_env.sh)
+#   VLLM_SRC                 (default: $WORK/src_vllm)
+#   V5_PYPKG                 (default: $WORK/pypkg_v5)
+#   V5_INSTALL               (default: $WORK/install_v5/vendors/custom_transformer)
+#   V6_PYPKG                 (default: $WORK/pypkg_v6)
+#   V6_INSTALL               (default: $WORK/install_v6/vendors/custom_transformer)
+#   FAIR_HCCL_AIV            (default: 1 — exports HCCL_OP_EXPANSION_MODE=AIV identically on ALL fair arms)
+#   VLLM_ASCEND_FAST_TOPP_128 (default: 1 — mirrored identically on arm_native_tp16 and arm_v6_tp16)
+#   VLLM_ASCEND_LMHEAD_NZ    (default: 1 — mirrored identically on arm_native_tp16 and arm_v6_tp16)
+#   FAIR_NATIVE_FLAGS        (default: 1 — mirrors async/batch-sharded/log flags on arm_native_tp16)
+#   RUN_E2E_128              (default: 1)
+#   RUN_E2E_1024             (default: 1)
+#   RUN_ACC                  (default: 1)
+#   REUSE_LIVE               (default: 0)
 
-TARGET_ARM="${1:?usage: run_v5_16card_kda_only.sh <arm_native_tp16|arm_a|arm_v5_hybrid|arm_v5_tp16|tp_fair|all>}"
+TARGET_ARM="${1:?usage: run_v5_16card_kda_only.sh <arm_native_tp16|arm_a|arm_v5_hybrid|arm_v5_tp16|arm_v51b_tp16|arm_v6_tp16|tp_fair|v6_tp_fair|all>}"
 
 WORK="${WORK:-/opt/dpc_om/log/mk_verify/v5_kda_only}"
 CONTAINER="${CONTAINER:-mk_r3_test}"
@@ -31,6 +37,12 @@ CANN_ENV="${CANN_ENV:-/usr/local/Ascend/cann-9.3.0.P257/set_env.sh}"
 VLLM_SRC="${VLLM_SRC:-$WORK/src_vllm}"
 V5_PYPKG="${V5_PYPKG:-$WORK/pypkg_v5}"
 V5_INSTALL="${V5_INSTALL:-$WORK/install_v5/vendors/custom_transformer}"
+V6_PYPKG="${V6_PYPKG:-$WORK/pypkg_v6}"
+V6_INSTALL="${V6_INSTALL:-$WORK/install_v6/vendors/custom_transformer}"
+FAIR_HCCL_AIV="${FAIR_HCCL_AIV:-1}"
+VLLM_ASCEND_FAST_TOPP_128="${VLLM_ASCEND_FAST_TOPP_128:-1}"
+VLLM_ASCEND_LMHEAD_NZ="${VLLM_ASCEND_LMHEAD_NZ:-1}"
+FAIR_NATIVE_FLAGS="${FAIR_NATIVE_FLAGS:-1}"
 RUN_E2E_128="${RUN_E2E_128:-1}"
 RUN_E2E_1024="${RUN_E2E_1024:-1}"
 RUN_ACC="${RUN_ACC:-1}"
@@ -49,6 +61,11 @@ source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1 || true
 export ASCEND_CUSTOM_OPP_PATH="\${ASCEND_CUSTOM_OPP_PATH:+\$ASCEND_CUSTOM_OPP_PATH:}/vllm-workspace/vllm-ascend/vllm_ascend/_cann_ops_custom/vendors/custom_transformer"
 export PYTHONPATH=$PYPATH\${PYTHONPATH:+:\$PYTHONPATH}
 EOF
+  if [ "$FAIR_HCCL_AIV" = "1" ]; then
+    echo "export HCCL_OP_EXPANSION_MODE=AIV"
+  fi
+  echo "export VLLM_ASCEND_FAST_TOPP_128=$VLLM_ASCEND_FAST_TOPP_128"
+  echo "export VLLM_ASCEND_LMHEAD_NZ=$VLLM_ASCEND_LMHEAD_NZ"
 }
 
 probe_cli_flags() {
@@ -58,13 +75,20 @@ probe_cli_flags() {
 vllm serve --help 2>&1 || true" || true)
   PROBE_ASYNC_FLAG=""
   PROBE_BSS_FLAG=""
+  PROBE_QUIET_FLAGS=""
   if printf '%s\n' "$HELP_TEXT" | grep -q -- "--async-scheduling"; then
     PROBE_ASYNC_FLAG="--async-scheduling"
   fi
   if printf '%s\n' "$HELP_TEXT" | grep -q -- "--enable-batch-sharded-sampling"; then
     PROBE_BSS_FLAG="--enable-batch-sharded-sampling"
   fi
-  echo "[$(date '+%F %T')] [probe] cli flags: async='${PROBE_ASYNC_FLAG:-unsupported}' batch_sharded='${PROBE_BSS_FLAG:-unsupported}'"
+  if printf '%s\n' "$HELP_TEXT" | grep -q -- "--disable-uvicorn-access-log"; then
+    PROBE_QUIET_FLAGS="${PROBE_QUIET_FLAGS} --disable-uvicorn-access-log"
+  fi
+  if printf '%s\n' "$HELP_TEXT" | grep -q -- "--disable-log-stats"; then
+    PROBE_QUIET_FLAGS="${PROBE_QUIET_FLAGS} --disable-log-stats"
+  fi
+  echo "[$(date '+%F %T')] [probe] cli flags: async='${PROBE_ASYNC_FLAG:-unsupported}' batch_sharded='${PROBE_BSS_FLAG:-unsupported}' quiet='${PROBE_QUIET_FLAGS:-none}'"
 }
 
 probe_megamoe_support() {
@@ -88,6 +112,48 @@ write_v5_mk_config() {
   "weights_and_groups_static_for_process": true,
   "accept_loaded_weight_self_consistency": true,
   "allow_nz": true,
+  "pack_v6_nz_weights": false,
+  "fuse_dense_kda_layers": false,
+  "skip_singleton_ep_groups": false,
+  "stub_unused_diag_outputs": false,
+  "max_rows_per_source": 64,
+  "max_total_rows": 1024,
+  "tp_algorithm": "AllReduce=level0:fullmesh",
+  "ep_algorithm": "AlltoAll=level0:fullmesh;level1:pairwise",
+  "enable_mla": false,
+  "enable_mtp": false,
+  "routed_moe_tp": true,
+  "replicate_shared_experts": false,
+  "skip_unused_diag_outputs": true,
+  "zero_copy_kda_exit": true,
+  "direct_live_ssm": true,
+  "fast_full_graph_replay": true,
+  "skip_steady_state_step_agreement": true,
+  "status_check_interval": 0
+}
+EOF
+}
+
+write_v6_mk_config() {
+  local OUT_JSON="$1"
+  cat > "$OUT_JSON" <<EOF
+{
+  "opapi_path": "$V6_INSTALL/op_api/lib/libcust_opapi.so",
+  "generated_header_path": "$V6_INSTALL/op_api/include/aclnnop/aclnn_megakernel_mhc_kda_moe.h",
+  "reviewed_generated_header": true,
+  "expert_postprocessed": true,
+  "weights_and_groups_static_for_process": true,
+  "accept_loaded_weight_self_consistency": true,
+  "allow_nz": true,
+  "pack_v6_nz_weights": true,
+  "fuse_dense_kda_layers": true,
+  "zero_copy_kda_entry": true,
+  "compact_mhc_boundary": true,
+  "reuse_output_banks_across_buckets": true,
+  "stub_unused_diag_outputs": true,
+  "skip_singleton_ep_groups": true,
+  "share_kda_state_indices": true,
+  "skip_gdn_conv_output_zero": true,
   "max_rows_per_source": 64,
   "max_total_rows": 1024,
   "tp_algorithm": "AllReduce=level0:fullmesh",
@@ -290,9 +356,18 @@ run_one_arm() {
       OPP_ENV=""
       EXT_ENV=""
       EP_FLAG=""
-      OPT_FLAGS=""
       USE_MK=0
-      EXTRA_CFG_CANDIDATES=("{}")
+      if [ "$FAIR_NATIVE_FLAGS" = "1" ]; then
+        probe_cli_flags "$PYPATH"
+        OPT_FLAGS="${PROBE_ASYNC_FLAG} ${PROBE_BSS_FLAG} ${PROBE_QUIET_FLAGS}"
+        EXTRA_CFG_CANDIDATES=(
+          "{\"multistream_overlap_shared_expert\":true}"
+          "{}"
+        )
+      else
+        OPT_FLAGS=""
+        EXTRA_CFG_CANDIDATES=("{}")
+      fi
       ;;
     arm_a)
       PYPATH="$VLLM_SRC"
@@ -311,20 +386,34 @@ run_one_arm() {
       USE_MK=1
       write_v5_mk_config "$MK_CFG"
       probe_cli_flags "$PYPATH"
-      OPT_FLAGS="${PROBE_ASYNC_FLAG} ${PROBE_BSS_FLAG}"
+      OPT_FLAGS="${PROBE_ASYNC_FLAG} ${PROBE_BSS_FLAG} ${PROBE_QUIET_FLAGS}"
       EXTRA_CFG_CANDIDATES=(
         "{\"decode_layer_kernel_config_path\":\"$MK_CFG\"}"
       )
       ;;
-    arm_v5_tp16)
+    arm_v5_tp16|arm_v51b_tp16)
       PYPATH="$V5_PYPKG:$VLLM_SRC"
       OPP_ENV="export ASCEND_CUSTOM_OPP_PATH=$V5_INSTALL\${ASCEND_CUSTOM_OPP_PATH:+:\$ASCEND_CUSTOM_OPP_PATH}; export LD_LIBRARY_PATH=$V5_INSTALL/op_api/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
-      EXT_ENV="export TORCH_EXTENSIONS_DIR=/tmp/torch_ext_v5_tp16"
+      EXT_ENV="export TORCH_EXTENSIONS_DIR=/tmp/torch_ext_${ARM}"
       EP_FLAG=""
       USE_MK=1
       write_v5_mk_config "$MK_CFG"
       probe_cli_flags "$PYPATH"
-      OPT_FLAGS="${PROBE_ASYNC_FLAG} ${PROBE_BSS_FLAG}"
+      OPT_FLAGS="${PROBE_ASYNC_FLAG} ${PROBE_BSS_FLAG} ${PROBE_QUIET_FLAGS}"
+      EXTRA_CFG_CANDIDATES=(
+        "{\"decode_layer_kernel_config_path\":\"$MK_CFG\",\"multistream_overlap_shared_expert\":true}"
+        "{\"decode_layer_kernel_config_path\":\"$MK_CFG\"}"
+      )
+      ;;
+    arm_v6_tp16)
+      PYPATH="$V6_PYPKG:$VLLM_SRC"
+      OPP_ENV="export ASCEND_CUSTOM_OPP_PATH=$V6_INSTALL\${ASCEND_CUSTOM_OPP_PATH:+:\$ASCEND_CUSTOM_OPP_PATH}; export LD_LIBRARY_PATH=$V6_INSTALL/op_api/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
+      EXT_ENV="export TORCH_EXTENSIONS_DIR=/tmp/torch_ext_v6_tp16"
+      EP_FLAG=""
+      USE_MK=1
+      write_v6_mk_config "$MK_CFG"
+      probe_cli_flags "$PYPATH"
+      OPT_FLAGS="${PROBE_ASYNC_FLAG} ${PROBE_BSS_FLAG} ${PROBE_QUIET_FLAGS}"
       EXTRA_CFG_CANDIDATES=(
         "{\"decode_layer_kernel_config_path\":\"$MK_CFG\",\"multistream_overlap_shared_expert\":true}"
         "{\"decode_layer_kernel_config_path\":\"$MK_CFG\"}"
@@ -410,7 +499,11 @@ print_comparison_summary() {
 import json, os, sys
 
 res_root = sys.argv[1]
-arms = [a for a in ("arm_native_tp16", "arm_a", "arm_v5_hybrid", "arm_v5_tp16") if os.path.isdir(os.path.join(res_root, a))]
+arms = [
+    a
+    for a in ("arm_native_tp16", "arm_a", "arm_v5_hybrid", "arm_v5_tp16", "arm_v51b_tp16", "arm_v6_tp16")
+    if os.path.isdir(os.path.join(res_root, a))
+]
 if not arms:
     sys.exit(0)
 base_arm = "arm_native_tp16" if "arm_native_tp16" in arms else "arm_a"
@@ -444,11 +537,17 @@ if [ "$TARGET_ARM" = "tp_fair" ]; then
   run_one_arm arm_native_tp16
   run_one_arm arm_v5_tp16
   print_comparison_summary
+elif [ "$TARGET_ARM" = "v6_tp_fair" ]; then
+  run_one_arm arm_native_tp16
+  run_one_arm arm_v51b_tp16
+  run_one_arm arm_v6_tp16
+  print_comparison_summary
 elif [ "$TARGET_ARM" = "all" ]; then
   run_one_arm arm_native_tp16
   run_one_arm arm_a
   run_one_arm arm_v5_hybrid
   run_one_arm arm_v5_tp16
+  run_one_arm arm_v6_tp16
   print_comparison_summary
 else
   run_one_arm "$TARGET_ARM"

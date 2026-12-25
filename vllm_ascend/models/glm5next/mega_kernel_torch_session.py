@@ -28,6 +28,7 @@ from vllm_ascend.models.glm5next.mega_kernel_abi import (
 from vllm_ascend.models.glm5next.mega_kernel_abi import (
     FLOAT_ATTR_NAMES,
     INT_ATTR_NAMES,
+    KDA_UNWRITTEN_DIAG_OUTPUT_INDICES,
     MC2_INPUT_NAMES,
     NATIVE_SHARED_PROTOCOL,
     NON_STATUS_OUTPUT_INDICES,
@@ -45,6 +46,8 @@ from vllm_ascend.models.glm5next.mega_kernel_abi import (
     STATUS_OUTPUT_INDICES as STATUS_OUTPUT_INDICES,
 )
 from vllm_ascend.models.glm5next.mega_kernel_collectives import (
+    DENSE_TP_TAG,
+    IN_PROJ_SHIFTED_FAGA_TAG,
     REPLICATED_SHARED_TAG,
     ROUTED_TP_TAG,
     SKIP_UNUSED_DIAG_TAG,
@@ -188,6 +191,46 @@ def _is_row_contiguous_strided(tensor: torch.Tensor) -> bool:
             return False
         expected_stride *= size
     return int(tensor.stride(0)) >= expected_stride
+
+
+_MC2_INPUT_INDEX = {name: idx for idx, name in enumerate(MC2_INPUT_NAMES)}
+_KDA_UNWRITTEN_DIAG_SET = frozenset(KDA_UNWRITTEN_DIAG_OUTPUT_INDICES)
+
+
+def _tensor_byte_span(tensor: torch.Tensor) -> tuple[int, int]:
+    ptr = int(tensor.data_ptr())
+    nbytes = ((int(tensor.numel()) * int(tensor.element_size()) + 31) // 32) * 32
+    return ptr, ptr + nbytes
+
+
+def _can_zero_copy_graph_tensor(
+    tensor: Any,
+    expected_shape: tuple[int, ...],
+    expected_dtype: torch.dtype,
+    device: torch.device,
+    forbidden_spans: list[tuple[int, int]],
+) -> bool:
+    """Return True iff ``tensor`` satisfies the C++ MC2 DMA alignment/padding/non-overlap contract."""
+    if not isinstance(tensor, torch.Tensor):
+        return False
+    if (
+        tensor.device != device
+        or tensor.dtype != expected_dtype
+        or tensor.requires_grad
+        or tuple(tensor.shape) != expected_shape
+        or not tensor.is_contiguous()
+    ):
+        return False
+    ptr = int(tensor.data_ptr())
+    if ptr == 0 or (ptr % 512) != 0:
+        return False
+    elem_size = int(tensor.element_size())
+    required = ((int(tensor.numel()) * elem_size + 31) // 32) * 32
+    available = int(tensor.untyped_storage().nbytes()) - int(tensor.storage_offset()) * elem_size
+    if required <= 0 or available < required:
+        return False
+    end = ptr + required
+    return not any(ptr < f_end and f_start < end for f_start, f_end in forbidden_spans)
 
 
 def _stage_input(dst: torch.Tensor, src: torch.Tensor) -> None:
@@ -458,6 +501,11 @@ class Mc2SessionConfig:
     compute_device: Any = None
     routed_moe_tp: bool = False
     skip_unused_diag_outputs: bool = False
+    dense_tp: bool = False
+    in_proj_shifted_faga: bool = False
+    stub_unused_diag_outputs: bool = False
+    zero_copy_kda_entry: bool = False
+    compact_mhc_boundary: bool = False
 
 
 class _TorchBoundBuffers:
@@ -576,19 +624,37 @@ class _SpecOutputBuffers:
 class _OutputBank:
     """Reusable non-status outputs and compact incoming mHC views for one ping-pong slot."""
 
-    def __init__(self, heads: int, rows: int, device: Any, *, backing: _OutputBank | None = None):
+    def __init__(
+        self,
+        heads: int,
+        rows: int,
+        device: Any,
+        *,
+        backing: _OutputBank | None = None,
+        stub_unused_diag: bool = False,
+    ):
         self.heads = heads
         self.rows = rows
         self.device = device
+        self.stub_unused_diag = bool(stub_unused_diag)
         self._spec_outputs: dict[int, _SpecOutputBuffers] = {}
         if backing is not None:
-            # All non-status specs are row-major. Prefixes retain the aligned base and DMA tail.
-            self.non_status = {idx: tensor[:rows] for idx, tensor in backing.non_status.items()}
+            # All non-status specs are row-major (or 1-tile stubs). Prefixes retain the aligned base and DMA tail.
+            self.non_status = {
+                idx: (tensor if (self.stub_unused_diag and idx in _KDA_UNWRITTEN_DIAG_SET) else tensor[:rows])
+                for idx, tensor in backing.non_status.items()
+            }
         else:
             specs = stage28_output_specs(heads, rows)
-            self.non_status = {
-                idx: aligned_empty(specs[idx][0], specs[idx][1], device) for idx in NON_STATUS_OUTPUT_INDICES
-            }
+            self.non_status = {}
+            for idx in NON_STATUS_OUTPUT_INDICES:
+                shape, dtype = specs[idx]
+                if self.stub_unused_diag and idx in _KDA_UNWRITTEN_DIAG_SET:
+                    # Distinct 512B-aligned 1-tile stub for never-written diagnostic outputs
+                    # (reclaims 82 MiB/bank at rows=64 while preserving disjoint C++ DMA spans).
+                    self.non_status[idx] = aligned_empty((1, 16), dtype, device)
+                else:
+                    self.non_status[idx] = aligned_empty(shape, dtype, device)
             # Initialize padding only on the owning bank, never on a captured prefix.
             self.non_status[17].zero_()
             self.non_status[18].zero_()
@@ -648,11 +714,18 @@ class _GeometryBucket:
     """Shared dynamic inputs, Layer-0 constants, ping-pong output banks, and workspace per (rows, stream)."""
 
     def __init__(
-        self, rows: int, stream_ptr: int, device: Any, *, stream_banks: dict[tuple[int, int], _OutputBank] | None = None
+        self,
+        rows: int,
+        stream_ptr: int,
+        device: Any,
+        *,
+        stream_banks: dict[tuple[int, int], _OutputBank] | None = None,
+        stub_unused_diag_outputs: bool = False,
     ):
         self.rows = rows
         self.stream_ptr = stream_ptr
         self.device = device
+        self.stub_unused_diag_outputs = bool(stub_unused_diag_outputs)
         self.pinned: bool = False
         self._default_state_indices = (
             torch.arange(rows, dtype=torch.int32, device=device).unsqueeze(1).expand(rows, 2).contiguous()
@@ -757,11 +830,26 @@ class _GeometryBucket:
         bank = self.output_banks.get(key)
         if bank is None:
             backing = self._stream_banks.get(key) if self._stream_banks is not None else None
-            if backing is not None and backing.rows >= self.rows:
-                bank = _OutputBank(heads, self.rows, self.device, backing=backing)
+            if (
+                backing is not None
+                and backing.rows >= self.rows
+                and backing.stub_unused_diag == self.stub_unused_diag_outputs
+            ):
+                bank = _OutputBank(
+                    heads,
+                    self.rows,
+                    self.device,
+                    backing=backing,
+                    stub_unused_diag=self.stub_unused_diag_outputs,
+                )
             else:
                 # Never resize an existing bank. Earlier captures keep their original tensors.
-                bank = _OutputBank(heads, self.rows, self.device)
+                bank = _OutputBank(
+                    heads,
+                    self.rows,
+                    self.device,
+                    stub_unused_diag=self.stub_unused_diag_outputs,
+                )
                 if self._stream_banks is not None:
                     self._stream_banks[key] = bank
             self.output_banks[key] = bank
@@ -826,6 +914,7 @@ class SharedStepBufferPool:
         *,
         control_device: Any = None,
         reuse_output_banks_across_buckets: bool = False,
+        stub_unused_diag_outputs: bool = False,
     ):
         if type(max_cached_geometries) is not int or max_cached_geometries < 1:
             raise ValueError("max_cached_geometries must be a positive integer")
@@ -833,6 +922,7 @@ class SharedStepBufferPool:
         self.control_device = torch.device(self.device if control_device is None else control_device)
         self.max_cached_geometries = max_cached_geometries
         self.reuse_output_banks_across_buckets = reuse_output_banks_across_buckets
+        self.stub_unused_diag_outputs = bool(stub_unused_diag_outputs)
         self._stream_banks: dict[int, dict[tuple[int, int], _OutputBank]] = {}
         self._buckets: OrderedDict[tuple[int, int], _GeometryBucket] = OrderedDict()
         self._sessions: list[Any] = []
@@ -998,7 +1088,13 @@ class SharedStepBufferPool:
                 self._retire_stream_workspaces(evicted_stream_ptr)
                 self._stream_banks.pop(evicted_stream_ptr, None)
         banks = self._stream_banks.setdefault(stream_ptr, {}) if self.reuse_output_banks_across_buckets else None
-        bucket = _GeometryBucket(rows, stream_ptr, self.device, stream_banks=banks)
+        bucket = _GeometryBucket(
+            rows,
+            stream_ptr,
+            self.device,
+            stream_banks=banks,
+            stub_unused_diag_outputs=self.stub_unused_diag_outputs,
+        )
         self._buckets[key] = bucket
         return bucket
 
@@ -1443,6 +1539,9 @@ class MegaKernelTorchSession:
         self.layer_ordinal = layer_ordinal
         self.heads_per_shard = config.heads_per_shard
         self.skip_unused_diag_outputs = bool(getattr(config, "skip_unused_diag_outputs", False))
+        self.dense_tp = bool(getattr(config, "dense_tp", False))
+        self.zero_copy_kda_entry = bool(getattr(config, "zero_copy_kda_entry", False))
+        self.compact_mhc_boundary = bool(getattr(config, "compact_mhc_boundary", False))
         self.stage_limit = stage_limit
         self.protocol = protocol
         compute_dev = config.compute_device if config.compute_device is not None else config.control_device
@@ -1498,10 +1597,22 @@ class MegaKernelTorchSession:
         skip_unused_diag_admitted = (
             type(config.propagation_rounds) is int and (config.propagation_rounds & SKIP_UNUSED_DIAG_TAG) != 0
         )
+        dense_tp_admitted = type(config.propagation_rounds) is int and (config.propagation_rounds & DENSE_TP_TAG) != 0
+        shifted_faga_admitted = (
+            type(config.propagation_rounds) is int and (config.propagation_rounds & IN_PROJ_SHIFTED_FAGA_TAG) != 0
+        )
         if config.routed_moe_tp is not routed_tp_admitted:
             raise ValueError("routed_moe_tp must agree with ROUTED_TP_TAG in propagation_rounds")
         if config.skip_unused_diag_outputs is not skip_unused_diag_admitted:
             raise ValueError("skip_unused_diag_outputs must agree with SKIP_UNUSED_DIAG_TAG in propagation_rounds")
+        if config.dense_tp is not dense_tp_admitted:
+            raise ValueError("invalid routed_moe_tp admission control: dense_tp must agree with DENSE_TP_TAG")
+        if config.in_proj_shifted_faga is not shifted_faga_admitted:
+            raise ValueError(
+                "invalid routed_moe_tp admission control: in_proj_shifted_faga must agree with IN_PROJ_SHIFTED_FAGA_TAG"
+            )
+        if config.dense_tp and not config.routed_moe_tp:
+            raise ValueError("dense_tp requires routed_moe_tp=True")
         if config.routed_moe_tp:
             tp_size = torch.distributed.get_world_size(config.tp_group)
             expected = admission_control(
@@ -1510,6 +1621,8 @@ class MegaKernelTorchSession:
                 config.framework_admission,
                 routed_moe_tp=True,
                 skip_unused_diag_outputs=config.skip_unused_diag_outputs,
+                dense_tp=config.dense_tp,
+                in_proj_shifted_faga=config.in_proj_shifted_faga,
             )
             if config.propagation_rounds != expected:
                 raise ValueError("invalid routed_moe_tp admission control for TP group")
@@ -1552,13 +1665,26 @@ class MegaKernelTorchSession:
     def _resolve_comm_groups(self) -> tuple[str, str, str, str, int, int]:
         if all(x is not None for x in self._groups):
             return self._groups  # type: ignore[return-value]
-        tp_name = self.config.tp_group._get_backend(self.device).get_hccl_comm_name(
-            torch.distributed.get_rank(self.config.tp_group)
+        tp_name = (
+            self.config.tp_group_name
+            if self.config.tp_group_name is not None
+            else self.config.tp_group._get_backend(self.device).get_hccl_comm_name(
+                torch.distributed.get_rank(self.config.tp_group)
+            )
         )
-        ep_name = self.config.ep_group._get_backend(self.device).get_hccl_comm_name(
-            torch.distributed.get_rank(self.config.ep_group)
+        if self.config.ep_group_name is not None:
+            ep_name = self.config.ep_group_name
+        elif self.config.ep_group is not None:
+            ep_name = self.config.ep_group._get_backend(self.device).get_hccl_comm_name(
+                torch.distributed.get_rank(self.config.ep_group)
+            )
+        else:
+            ep_name = f"routed_tp_unused_ep_{tp_name}"
+        ep_rank = (
+            self.config.ep_rank
+            if self.config.ep_rank is not None
+            else (0 if self.config.ep_group is None else torch.distributed.get_rank(self.config.ep_group))
         )
-        ep_rank = torch.distributed.get_rank(self.config.ep_group)
         self._groups = (
             tp_name,
             ep_name,
@@ -1846,7 +1972,25 @@ class MegaKernelTorchSession:
         *,
         sync: bool,
         allow_dynamic_stream_op: bool,
+        override_inputs: list[Any] | None = None,
+        override_outputs: list[torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, ...]:
+        if override_inputs is not None or override_outputs is not None:
+            eff_inputs = override_inputs if override_inputs is not None else binding.input_list
+            eff_outputs = override_outputs if override_outputs is not None else binding.outputs
+            if callable(self._op):
+                assert self._int_attrs is not None and self._float_attrs is not None
+                result = self._op(
+                    eff_inputs,
+                    eff_outputs,
+                    self._int_attrs,
+                    self._float_attrs,
+                    *self._resolve_comm_groups(),
+                )
+                if len(result) != len(eff_outputs):
+                    raise RuntimeError("MC2 Torch operator returned an invalid output set")
+                return tuple(eff_outputs)
+            raise RuntimeError("zero-copy graph boundary binding requires callable MC2 Torch operator")
         if allow_dynamic_stream_op and callable(self._op):
             _, cur_ptr = _current_npu_stream_ptr(self.device)
             if cur_ptr is not None and cur_ptr != binding.bucket.stream_ptr:
@@ -1894,6 +2038,9 @@ class MegaKernelTorchSession:
         reset_status: bool = True,
         skip_output_compact: bool = False,
         in_graph_ssm_commit: bool = False,
+        zero_copy_entry: bool = False,
+        compact_mhc_entry: bool = False,
+        compact_mhc_exit: bool = False,
     ) -> tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], _LayerSpecBuffers | None]:
         """Run one bound MC2 decode step (single-token or uniform MTP verify) on pre-allocated geometry buffers."""
         rows = binding.bucket.rows
@@ -1901,6 +2048,23 @@ class MegaKernelTorchSession:
         bank = binding.bank
 
         if tokens_per_req == 1:
+            override_inputs: list[Any] | None = None
+            override_outputs: list[torch.Tensor] | None = None
+            compact_exit_active = False
+            if compact_mhc_exit and not skip_output_compact and callable(self._op):
+                compact_post_2d = bank.compact_post.view(rows, 4)
+                compact_comb_2d = bank.compact_comb.view(rows, 16)
+                if (
+                    compact_post_2d.is_contiguous()
+                    and compact_comb_2d.is_contiguous()
+                    and (int(compact_post_2d.data_ptr()) % 512) == 0
+                    and (int(compact_comb_2d.data_ptr()) % 512) == 0
+                ):
+                    override_outputs = list(binding.outputs)
+                    override_outputs[17] = compact_post_2d
+                    override_outputs[18] = compact_comb_2d
+                    compact_exit_active = True
+
             if binding.direct_prev_bank is None:
                 if is_first_layer:
                     # Layer 0 has no prior deferred hc_post: synthesize identity inputs so fused
@@ -1912,10 +2076,50 @@ class MegaKernelTorchSession:
                 else:
                     if residual is None or post is None or comb is None:
                         raise ValueError("non-first layer requires residual, post, and comb")
-                    _stage_input(shared["x"], residual)
-                    _stage_input(shared["post_h_out"], hidden_states)
-                    _stage_input(shared["post_h_post"][:, :4], post.reshape(rows, 4))
-                    _stage_input(shared["post_h_res"][:, :16], comb.reshape(rows, 16))
+                    eff_out_list = override_outputs if override_outputs is not None else binding.outputs
+                    out_spans = (
+                        [_tensor_byte_span(t) for t in eff_out_list] if (zero_copy_entry and callable(self._op)) else []
+                    )
+                    x_bound = False
+                    out_bound = False
+                    post_bound = False
+                    comb_bound = False
+                    if zero_copy_entry and callable(self._op):
+                        cand_inputs = list(binding.input_list)
+                        if _can_zero_copy_graph_tensor(
+                            residual, (rows, 4, 4096), torch.bfloat16, self.device, out_spans
+                        ):
+                            cand_inputs[_MC2_INPUT_INDEX["x"]] = residual
+                            x_bound = True
+                        if _can_zero_copy_graph_tensor(
+                            hidden_states, (rows, 4096), torch.bfloat16, self.device, out_spans
+                        ):
+                            cand_inputs[_MC2_INPUT_INDEX["post_h_out"]] = hidden_states
+                            out_bound = True
+                        if compact_mhc_entry:
+                            post_2d = post.reshape(rows, 4)
+                            comb_2d = comb.reshape(rows, 16)
+                            if (
+                                _can_zero_copy_graph_tensor(post_2d, (rows, 4), torch.float32, self.device, out_spans)
+                                and _can_zero_copy_graph_tensor(
+                                    comb_2d, (rows, 16), torch.float32, self.device, out_spans
+                                )
+                                and int(post_2d.data_ptr()) != int(comb_2d.data_ptr())
+                            ):
+                                cand_inputs[_MC2_INPUT_INDEX["post_h_post"]] = post_2d
+                                cand_inputs[_MC2_INPUT_INDEX["post_h_res"]] = comb_2d
+                                post_bound = True
+                                comb_bound = True
+                        if x_bound or out_bound or post_bound or comb_bound:
+                            override_inputs = cand_inputs
+                    if not x_bound:
+                        _stage_input(shared["x"], residual)
+                    if not out_bound:
+                        _stage_input(shared["post_h_out"], hidden_states)
+                    if not post_bound:
+                        _stage_input(shared["post_h_post"][:, :4], post.reshape(rows, 4))
+                    if not comb_bound:
+                        _stage_input(shared["post_h_res"][:, :16], comb.reshape(rows, 16))
             in_graph_conv_view: torch.Tensor | None = None
             in_graph_scatter_op: Any = None
             if not binding.direct_live_ssm:
@@ -1955,7 +2159,13 @@ class MegaKernelTorchSession:
                     )
                 else:
                     reset_status_outputs(binding.outputs, skip_unused_diag=self.skip_unused_diag_outputs)
-            out = self._invoke_binding_runner(binding, sync=sync, allow_dynamic_stream_op=allow_dynamic_stream_op)
+            out = self._invoke_binding_runner(
+                binding,
+                sync=sync,
+                allow_dynamic_stream_op=allow_dynamic_stream_op,
+                override_inputs=override_inputs,
+                override_outputs=override_outputs,
+            )
             if in_graph_ssm_commit and not binding.direct_live_ssm:
                 assert in_graph_conv_view is not None and in_graph_scatter_op is not None
                 in_graph_scatter_op(in_graph_conv_view, conv_slots_i64, binding.prov_conv)
@@ -1967,6 +2177,10 @@ class MegaKernelTorchSession:
             if skip_output_compact:
                 out_post = out[17][:, :4].unsqueeze(-1)
                 out_comb = out[18][:, :16].unflatten(1, (4, 4))
+            elif compact_exit_active:
+                # Kernel wrote directly to contiguous bank.compact_post / bank.compact_comb.
+                out_post = bank.compact_post
+                out_comb = bank.compact_comb
             else:
                 if rows > 1:
                     bank.compact_post.reshape(rows, 4).copy_(out[17][:, :4])
@@ -2059,8 +2273,14 @@ class MegaKernelTorchSession:
         reset_status: bool = True,
         skip_output_compact: bool = False,
         in_graph_ssm_commit: bool = False,
+        zero_copy_entry: bool | None = None,
+        compact_mhc_entry: bool | None = None,
+        compact_mhc_exit: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Pure-device layer execution for FULL ACLGraph capture (no locks, sync, or host reads)."""
+        use_zc_entry = self.zero_copy_kda_entry if zero_copy_entry is None else bool(zero_copy_entry)
+        use_compact_in = self.compact_mhc_boundary if compact_mhc_entry is None else bool(compact_mhc_entry)
+        use_compact_out = self.compact_mhc_boundary if compact_mhc_exit is None else bool(compact_mhc_exit)
         outputs, _ = self._run_bound_step(
             binding=binding,
             hidden_states=hidden_states,
@@ -2081,6 +2301,9 @@ class MegaKernelTorchSession:
             reset_status=reset_status,
             skip_output_compact=skip_output_compact,
             in_graph_ssm_commit=in_graph_ssm_commit,
+            zero_copy_entry=use_zc_entry,
+            compact_mhc_entry=use_compact_in,
+            compact_mhc_exit=use_compact_out,
         )
         return outputs
 

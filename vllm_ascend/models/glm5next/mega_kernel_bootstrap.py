@@ -36,6 +36,7 @@ from vllm_ascend.models.glm5next.mega_kernel_abi import (
     check_positive_eps,
     expert_bank_digest,
     routed_tp_intermediate_width,
+    shifted_in_proj_rows,
     tensor_sha256,
     validate_expert_bank,
     validate_mla_dtype_variant,
@@ -85,6 +86,7 @@ from vllm_ascend.models.glm5next.mega_kernel_weights import (
     install_kda_tp_prefill_moe_fallback,
     map_mla_static_weights,
     map_static_weights,
+    pack_kda_v6_nz_weights,
     reshard_kda_ep_to_tp_weights,
 )
 
@@ -269,7 +271,7 @@ def _all_true(local, device, group):
     return bool(flag.item())
 
 
-def _layer_list(model):
+def _layer_list(model, *, include_dense_kda: bool = False):
     from vllm_ascend.models.glm5next.model import Glm5NextDecoderLayer
 
     found = [
@@ -277,7 +279,7 @@ def _layer_list(model):
         for _, m in model.named_modules()
         if isinstance(m, Glm5NextDecoderLayer)
         and getattr(m, "layer_kind", None) == "kda"
-        and getattr(m, "_mlp_is_moe", False)
+        and (getattr(m, "_mlp_is_moe", False) or include_dense_kda)
         and getattr(m, "mhc", False)
         and not getattr(m, "is_mtp_layer", True)
     ]
@@ -471,6 +473,7 @@ def _verify_layer_weights_startup(
     tp_size: int | None = None,
     expert_interleave: bool = False,
     routed_moe_tp: bool = False,
+    dense_tp: bool = False,
 ) -> tuple[str, bytes]:
     eff_tp_size = world if tp_size is None else int(tp_size)
     validate_projection_shapes(weights, heads)
@@ -511,6 +514,7 @@ def _verify_layer_weights_startup(
         expert_interleave=expert_interleave,
         routed_moe_tp=routed_moe_tp,
         tp_size=eff_tp_size,
+        dense_tp=dense_tp,
     )
     expert_digest_idx = tp_rank if routed_moe_tp else ep_rank
     if expert_bank_digest(weights) != manifest_item["expert_shard_digests"][expert_digest_idx]:
@@ -696,6 +700,22 @@ def bootstrap(runner: Any, config_path: str):
         enable_mtp = _opt_bool(cfg, "enable_mtp", False)
         skip_unused_diag_outputs = _opt_bool(cfg, "skip_unused_diag_outputs", routed_moe_tp)
         zero_copy_kda_exit = _opt_bool(cfg, "zero_copy_kda_exit", True)
+        fuse_dense_kda_layers = _opt_bool(cfg, "fuse_dense_kda_layers", False)
+        if fuse_dense_kda_layers and not routed_moe_tp:
+            raise ValueError("fuse_dense_kda_layers=True requires routed_moe_tp=True")
+        pack_v6_nz_weights = _opt_bool(cfg, "pack_v6_nz_weights", False)
+        zero_copy_kda_entry = _opt_bool(cfg, "zero_copy_kda_entry", routed_moe_tp)
+        compact_mhc_boundary = _opt_bool(cfg, "compact_mhc_boundary", pack_v6_nz_weights)
+        skip_singleton_ep_groups = _opt_bool(
+            cfg,
+            "skip_singleton_ep_groups",
+            pack_v6_nz_weights and routed_moe_tp and not enable_mla and not enable_mtp,
+        )
+        stub_unused_diag_outputs = _opt_bool(
+            cfg,
+            "stub_unused_diag_outputs",
+            pack_v6_nz_weights and skip_unused_diag_outputs,
+        )
         tp_size_local = len(tp_ranks_local)
         hybrid_ep_to_tp = False
         if routed_moe_tp and enable_expert_parallel:
@@ -771,7 +791,9 @@ def bootstrap(runner: Any, config_path: str):
         skip_steady_state_step_agreement = _opt_bool(cfg, "skip_steady_state_step_agreement", fast_full_graph_replay)
         dp_async_status_check = _opt_bool(cfg, "dp_async_status_check", fast_full_graph_replay)
         dp_compact_status = _opt_bool(cfg, "dp_compact_status", False)
-        reuse_output_banks_across_buckets = _opt_bool(cfg, "reuse_output_banks_across_buckets", False)
+        reuse_output_banks_across_buckets = _opt_bool(cfg, "reuse_output_banks_across_buckets", routed_moe_tp)
+        share_kda_state_indices = _opt_bool(cfg, "share_kda_state_indices", direct_live_ssm and routed_moe_tp)
+        skip_gdn_conv_output_zero = _opt_bool(cfg, "skip_gdn_conv_output_zero", use_full_graph)
         bypass_single_row_megakernel = _opt_bool(cfg, "bypass_single_row_megakernel", False)
         expert_interleave = _opt_bool(cfg, "expert_interleave", False)
         if routed_moe_tp and expert_interleave:
@@ -840,7 +862,7 @@ def bootstrap(runner: Any, config_path: str):
                 mla_header_hash = hashlib.sha256(mla_header_path.read_bytes()).hexdigest()
         else:
             mla_mode_cfg = 1
-        layers = _layer_list(runner.model)
+        layers = _layer_list(runner.model, include_dense_kda=fuse_dense_kda_layers)
         ids = [layer.layer_idx for layer in layers]
         mla_layers = _mla_layer_list(runner.model) if enable_mla else []
         if enable_mla and not mla_layers:
@@ -895,11 +917,15 @@ def bootstrap(runner: Any, config_path: str):
     tp_groups = [dist.new_group(ranks=g, backend="hccl") for g in tp_partition]
     tp = tp_groups[dp_rank]
     if routed_moe_tp:
-        # Collectively create distinct 1-rank HCCL ep groups (0 peer HCCL buffer HBM).
-        ep_groups = [dist.new_group(ranks=[r], backend="hccl") for r in range(world)]
-        ep = ep_groups[rank]
         ep_world = 1
         ep_rank = 0
+        if skip_singleton_ep_groups and not enable_mla and not enable_mtp:
+            # Skip dummy singleton 1-rank HCCL ep_groups while keeping tp_groups intact.
+            ep = None
+        else:
+            # Collectively create distinct 1-rank HCCL ep groups (0 peer HCCL buffer HBM).
+            ep_groups = [dist.new_group(ranks=[r], backend="hccl") for r in range(world)]
+            ep = ep_groups[rank]
     else:
         ep = dist.new_group(ranks=members, backend="hccl")
         ep_world = world
@@ -944,6 +970,8 @@ def bootstrap(runner: Any, config_path: str):
         reshard_error: Exception | None = None
         try:
             for layer in layers:
+                if not getattr(layer, "_mlp_is_moe", False):
+                    continue
                 pre_resharded_kda[layer.layer_idx] = reshard_kda_ep_to_tp_weights(
                     layer,
                     ep_rank=tp_rank,
@@ -977,6 +1005,7 @@ def bootstrap(runner: Any, config_path: str):
             routed_moe_tp=routed_moe_tp,
             pre_resharded_by_layer=pre_resharded_kda,
             allow_replicated_shared_slice=shared_dp_active,
+            allow_dense_mlp=fuse_dense_kda_layers,
         )
     local_error = None
     try:
@@ -1050,7 +1079,12 @@ def bootstrap(runner: Any, config_path: str):
                 allow_dp_above_64=allow_dp_mla_above_64,
                 routed_moe_tp=routed_moe_tp,
             )
-        tp_name, ep_name = HcclDomainInspector().inspect((tp, ep), device, rank, world)
+        if ep is None:
+            inspected = HcclDomainInspector().inspect((tp,), device, rank, world)
+            tp_name = inspected[0]
+            ep_name = f"routed_tp_unused_ep_r{rank}"
+        else:
+            tp_name, ep_name = HcclDomainInspector().inspect((tp, ep), device, rank, world)
         op, prepare_fn = load_torch_mc2_extension()
     except Exception as exc:
         local_error = exc
@@ -1103,17 +1137,18 @@ def bootstrap(runner: Any, config_path: str):
     if tp_warmup_error is not None:
         raise tp_warmup_error
 
-    ep_warmup_error: Exception | None = None
-    try:
-        ping = torch.ones(16, dtype=torch.float32, device=device)
-        dist.all_reduce(ping, group=ep)
-        if not bool(torch.all(ping == ep_world).item()):
-            raise ValueError("HCCL EP domain warmup mismatch")
-    except Exception as exc:
-        ep_warmup_error = exc
-    agree_or_abort(ep_warmup_error, control_device, control, "MC2 EP HCCL warmup")
-    if ep_warmup_error is not None:
-        raise ep_warmup_error
+    if ep is not None:
+        ep_warmup_error: Exception | None = None
+        try:
+            ping = torch.ones(16, dtype=torch.float32, device=device)
+            dist.all_reduce(ping, group=ep)
+            if not bool(torch.all(ping == ep_world).item()):
+                raise ValueError("HCCL EP domain warmup mismatch")
+        except Exception as exc:
+            ep_warmup_error = exc
+        agree_or_abort(ep_warmup_error, control_device, control, "MC2 EP HCCL warmup")
+        if ep_warmup_error is not None:
+            raise ep_warmup_error
     torch.npu.synchronize(device)
 
     use_repeatable = repeatable_executor and prepare_fn is not None
@@ -1124,6 +1159,7 @@ def bootstrap(runner: Any, config_path: str):
         max_cached_geometries=max_cached_geometries,
         control_device=control_device,
         reuse_output_banks_across_buckets=reuse_output_banks_across_buckets,
+        stub_unused_diag_outputs=stub_unused_diag_outputs,
     )
     step_contract_scratch = (
         pool.get_step_contract_compact_scratch() if hasattr(pool, "get_step_contract_compact_scratch") else None
@@ -1220,16 +1256,29 @@ def bootstrap(runner: Any, config_path: str):
         _gate.attach_dp_step_hooks(runner, wrap_run_fullgraph=not use_full_graph)
 
     sessions, layer_backends = [], []
-    prop_rounds = admission_control(
-        1,
-        tp_size,
-        True,
-        replicated_shared=replicate_shared,
-        routed_moe_tp=routed_moe_tp,
-        skip_unused_diag_outputs=skip_unused_diag_outputs,
-    )
 
-    def build_kda_session(layer, ordinal, item, weights, heads, model_heads, local_range):
+    def build_kda_session(
+        layer,
+        ordinal,
+        item,
+        weights,
+        heads,
+        model_heads,
+        local_range,
+        *,
+        dense_tp: bool = False,
+        in_proj_shifted_faga: bool = False,
+    ):
+        layer_prop_rounds = admission_control(
+            1,
+            tp_size,
+            True,
+            replicated_shared=replicate_shared,
+            routed_moe_tp=routed_moe_tp,
+            skip_unused_diag_outputs=skip_unused_diag_outputs,
+            dense_tp=dense_tp,
+            in_proj_shifted_faga=in_proj_shifted_faga,
+        )
         sc = Mc2SessionConfig(
             cfg["opapi_path"],
             cfg["generated_header_path"],
@@ -1258,11 +1307,16 @@ def bootstrap(runner: Any, config_path: str):
             tp_group_name=tp_name,
             ep_group_name=ep_name,
             ep_rank=ep_rank,
-            propagation_rounds=prop_rounds,
+            propagation_rounds=layer_prop_rounds,
             generated_header_sha256=header_hash,
             compute_device=device,
             routed_moe_tp=routed_moe_tp,
             skip_unused_diag_outputs=skip_unused_diag_outputs,
+            dense_tp=dense_tp,
+            in_proj_shifted_faga=in_proj_shifted_faga,
+            stub_unused_diag_outputs=stub_unused_diag_outputs,
+            zero_copy_kda_entry=zero_copy_kda_entry,
+            compact_mhc_boundary=compact_mhc_boundary,
         )
         epoch = manifest["model_digest"] + ":" + str(layer.layer_idx)
         session = create_torch_session(
@@ -1290,6 +1344,8 @@ def bootstrap(runner: Any, config_path: str):
 
     for ordinal, layer in enumerate(layers):
         item = manifest["layers"][str(layer.layer_idx)]
+        is_dense_kda = bool(fuse_dense_kda_layers and not getattr(layer, "_mlp_is_moe", False))
+        layer._megakernel_dense_tp = is_dense_kda
         local_error = None
         try:
             heads = int(layer.self_attn.local_num_heads)
@@ -1312,6 +1368,7 @@ def bootstrap(runner: Any, config_path: str):
                     pre_resharded_kda.get(layer.layer_idx) if pre_resharded_kda is not None else None
                 ),
                 allow_replicated_shared_slice=shared_dp_active,
+                allow_dense_mlp=is_dense_kda,
             )
             weights = _reuse_or_align_weights(
                 weights,
@@ -1319,12 +1376,13 @@ def bootstrap(runner: Any, config_path: str):
                 check_abi_tensor,
                 aligned_copy,
                 allow_routed_tp_expert=routed_moe_tp,
+                dense_tp=is_dense_kda,
             )
             local_shared_width = int(weights["expert_down_weight"].shape[1])
             raw_shared_inter = item.get("model_shared_intermediate")
             if type(raw_shared_inter) is not int:
                 raise ValueError("model_shared_intermediate in manifest must be an integer")
-            if not shared_dp_active:
+            if not shared_dp_active or is_dense_kda:
                 validate_shared_expert_tp_layout(
                     layer,
                     tp_rank=head_rank,
@@ -1354,9 +1412,40 @@ def bootstrap(runner: Any, config_path: str):
                 tp_size=tp_size,
                 expert_interleave=expert_interleave,
                 routed_moe_tp=routed_moe_tp,
+                dense_tp=is_dense_kda,
             )
+            layer_shifted_faga = False
+            if pack_v6_nz_weights and cfg.get("allow_nz") is True and not replicate_shared:
+                weights = pack_kda_v6_nz_weights(
+                    weights,
+                    heads=heads,
+                    allow_nz=True,
+                    dense_tp=is_dense_kda,
+                )
+                weights = _reuse_or_align_weights(
+                    weights,
+                    device,
+                    check_abi_tensor,
+                    aligned_copy,
+                    allow_routed_tp_expert=routed_moe_tp,
+                    allow_2d_nz=True,
+                    dense_tp=is_dense_kda,
+                )
+                layer_shifted_faga = int(weights["projection_weight"].shape[0]) == shifted_in_proj_rows(heads) and int(
+                    weights["projection_weight"].shape[0]
+                ) != (385 * heads + 256)
             if not replicate_shared:
-                session, backend = build_kda_session(layer, ordinal, item, weights, heads, model_heads, local_range)
+                session, backend = build_kda_session(
+                    layer,
+                    ordinal,
+                    item,
+                    weights,
+                    heads,
+                    model_heads,
+                    local_range,
+                    dense_tp=is_dense_kda,
+                    in_proj_shifted_faga=layer_shifted_faga,
+                )
         except Exception as exc:
             local_error = exc
         if not _all_true(local_error is None, control_device, control):
@@ -1402,6 +1491,8 @@ def bootstrap(runner: Any, config_path: str):
     if hybrid_ep_to_tp:
         total_freed_bytes = 0
         for layer, backend in layer_backends:
+            if not getattr(layer, "_mlp_is_moe", False):
+                continue
             w = backend.static_weights
             total_freed_bytes += free_native_ep_expert_storage(
                 layer,
@@ -2050,8 +2141,30 @@ def bootstrap(runner: Any, config_path: str):
             bypass_single_row_megakernel=bypass_single_row_megakernel,
             mla_require_sync_status=mla_require_sync_status,
             zero_copy_kda_exit=zero_copy_kda_exit,
+            zero_copy_kda_entry=zero_copy_kda_entry,
+            compact_mhc_boundary=compact_mhc_boundary,
+            share_kda_state_indices=share_kda_state_indices,
         )
         controller.install()
+        if skip_gdn_conv_output_zero:
+            fused_kda_prefixes = {
+                getattr(getattr(layer, "self_attn", None), "prefix", None)
+                for layer in layers
+                if isinstance(getattr(getattr(layer, "self_attn", None), "prefix", None), str)
+            }
+            attn_groups = getattr(runner, "attn_groups", None)
+            if fused_kda_prefixes and attn_groups:
+                for groups in attn_groups:
+                    for group in groups:
+                        g_names = getattr(group, "layer_names", None)
+                        get_builder = getattr(group, "get_metadata_builder", None)
+                        if g_names and callable(get_builder) and all(n in fused_kda_prefixes for n in g_names):
+                            try:
+                                builder = get_builder(0)
+                                if hasattr(builder, "_conv_output_buffer"):
+                                    builder._megakernel_skip_conv_output_zero = True
+                            except Exception:
+                                pass
         if dp_size > 1:
             _gate.set_dp_preflight_hook(controller.prepare_dp_unified_preflight)
             logger.info(

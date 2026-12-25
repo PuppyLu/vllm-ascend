@@ -263,7 +263,11 @@ def _cast_to_fractal_nz(tensor: torch.Tensor) -> torch.Tensor:
 
     if int(torch_npu.get_npu_format(contig)) == 29:
         return contig
-    return torch_npu.npu_format_cast(contig, 29)
+    casted = torch_npu.npu_format_cast(contig, 29)
+    if int(torch_npu.get_npu_format(casted)) != 29:
+        # Views/slices of larger storages silently stay ND on npu_format_cast; clone onto a base storage first.
+        casted = torch_npu.npu_format_cast(contig.clone(), 29)
+    return casted
 
 
 def pack_kda_v6_nz_weights(

@@ -28,6 +28,8 @@ Example (loading real weights for only layer 4 and layer 1 from a checkpoint):
 from __future__ import annotations
 
 import argparse
+import atexit
+import dataclasses
 import gc
 import hashlib
 import json
@@ -35,6 +37,7 @@ import math
 import os
 import statistics
 import sys
+import tempfile
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -210,6 +213,7 @@ def resolve_dense_intermediate_size(
     requested: int,
     *,
     from_checkpoint: bool = False,
+    default_width: int = DEFAULT_DENSE_INTERMEDIATE_SIZE,
 ) -> int:
     if requested > 0:
         if requested % tp_size != 0:
@@ -221,15 +225,19 @@ def resolve_dense_intermediate_size(
                 f"got {requested} // {tp_size} = {local_w}"
             )
         return requested
-    default_w = DEFAULT_DENSE_INTERMEDIATE_SIZE
-    if default_w // tp_size <= 2048 and (default_w // tp_size) % 128 == 0:
-        return default_w
+    if (
+        default_width % tp_size == 0
+        and 128 <= (default_width // tp_size) <= 2048
+        and (default_width // tp_size) % 128 == 0
+    ):
+        return default_width
     if from_checkpoint:
         raise ValueError(
-            f"Checkpoint dense intermediate_size={default_w} yields per-rank width {default_w // tp_size} > 2048 "
-            f"at TP={tp_size}; MegaKernel dense TP requires TP >= 8 for 12288."
+            f"Checkpoint dense intermediate_size={default_width} yields per-rank width "
+            f"{default_width // tp_size} > 2048 at TP={tp_size}; "
+            f"MegaKernel dense TP requires TP >= 8 for {default_width}."
         )
-    return min(default_w, 2048 * tp_size)
+    return min(default_width, 2048 * tp_size)
 
 
 def resolve_opapi_and_header(opapi_path: str, generated_header: str) -> tuple[Path, Path]:
@@ -340,7 +348,7 @@ def build_synthetic_quant_description(layer_indices: list[tuple[int, bool]]) -> 
     }
     for idx, is_moe in layer_indices:
         pfx = f"model.layers.{idx}"
-        desc[f"{pfx}.self_attn.o_proj.weight"] = "W8A8_DYNAMIC"
+        desc[f"{pfx}.self_attn.o_proj.weight"] = "FLOAT"
         if is_moe:
             desc[f"{pfx}.mlp.gate.weight"] = "FLOAT"
             for proj in ("gate_proj", "up_proj", "down_proj"):
@@ -411,6 +419,39 @@ def _build_hf_text_config(cfg_dict: dict[str, Any]) -> Any:
     return Glm5NextTextConfig(**cfg_dict)
 
 
+_TEMP_CONFIG_DIRS: list[tempfile.TemporaryDirectory[str]] = []
+
+
+def _cleanup_temp_config_dirs() -> None:
+    for tmp_dir in _TEMP_CONFIG_DIRS:
+        tmp_dir.cleanup()
+    _TEMP_CONFIG_DIRS.clear()
+
+
+atexit.register(_cleanup_temp_config_dirs)
+
+
+def _filter_dataclass_kwargs(cls: type[Any], candidates: dict[str, Any]) -> dict[str, Any]:
+    """Keep only ``init=True`` dataclass fields supported by the installed vLLM version."""
+    init_fields = {f.name for f in dataclasses.fields(cls) if f.init}
+    return {k: v for k, v in candidates.items() if k in init_fields}
+
+
+def _ensure_model_config_dir(model_name: str, hf_text_config: Any, quant_desc: dict[str, Any]) -> str:
+    """Return a local model directory containing config.json for real ModelConfig construction."""
+    if model_name and Path(model_name).is_dir():
+        return str(Path(model_name).resolve())
+    tmp_dir = tempfile.TemporaryDirectory(prefix="glm5next_single_layer_cfg_")
+    _TEMP_CONFIG_DIRS.append(tmp_dir)
+    cfg_dict = hf_text_config.to_dict()
+    cfg_dict.setdefault("model_type", "glm5_next_text")
+    cfg_dict.setdefault("architectures", ["Glm5NextForCausalLM"])
+    tmp_path = Path(tmp_dir.name)
+    (tmp_path / "config.json").write_text(json.dumps(cfg_dict), encoding="utf-8")
+    (tmp_path / "quant_model_description.json").write_text(json.dumps(quant_desc), encoding="utf-8")
+    return tmp_dir.name
+
+
 def _create_vllm_config(
     hf_text_config: Any,
     quant_desc: dict[str, Any],
@@ -419,6 +460,7 @@ def _create_vllm_config(
     max_rows: int,
     model_name: str,
 ) -> Any:
+    """Construct a real VllmConfig (ModelConfig + SchedulerConfig) without bypassing __init__."""
     from vllm.config import (
         CacheConfig,
         CompilationConfig,
@@ -432,56 +474,98 @@ def _create_vllm_config(
     )
 
     from vllm_ascend.ascend_config import init_ascend_config
+    from vllm_ascend.models.glm5next.model import Glm5NextForConditionalGeneration
     from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
 
     quant_config = AscendModelSlimConfig(quant_desc)
-    model_cfg = object.__new__(ModelConfig)
-    model_cfg.model = model_name
-    model_cfg.tokenizer = model_name
-    model_cfg.hf_config = hf_text_config
-    model_cfg.hf_text_config = hf_text_config
-    model_cfg.dtype = torch.bfloat16
-    model_cfg.seed = 0
-    model_cfg.max_model_len = 8192
-    model_cfg.enforce_eager = False
-    model_cfg.quantization = "ascend"
-    model_cfg.multimodal_config = None
-    model_cfg.disable_sliding_window = False
-    model_cfg.is_hybrid = True
-    model_cfg.is_attention_free = False
-    model_cfg.use_mla = False
-    model_cfg.get_head_size = lambda: DEFAULT_LINEAR_HEAD_DIM
-    model_cfg.get_sliding_window = lambda: None
-    model_cfg.get_num_kv_heads = lambda pc: DEFAULT_LINEAR_NUM_HEADS // pc.tensor_parallel_size
+    quant_config.apply_vllm_mapper(Glm5NextForConditionalGeneration.hf_to_vllm_mapper)
+    model_path = _ensure_model_config_dir(model_name, hf_text_config, quant_desc)
+    model_cfg = ModelConfig(
+        **_filter_dataclass_kwargs(
+            ModelConfig,
+            {
+                "model": model_path,
+                "tokenizer": model_path,
+                "tokenizer_mode": "auto",
+                "trust_remote_code": True,
+                "dtype": "bfloat16",
+                "seed": 0,
+                "max_model_len": 8192,
+                "enforce_eager": False,
+                "quantization": "ascend",
+                "skip_tokenizer_init": True,
+            },
+        )
+    )
+    if getattr(model_cfg.hf_text_config, "intermediate_size", None) != hf_text_config.intermediate_size:
+        model_cfg.hf_text_config.intermediate_size = hf_text_config.intermediate_size
 
     parallel_cfg = ParallelConfig(
-        pipeline_parallel_size=1,
-        tensor_parallel_size=world_size,
-        enable_expert_parallel=False,
+        **_filter_dataclass_kwargs(
+            ParallelConfig,
+            {
+                "pipeline_parallel_size": 1,
+                "tensor_parallel_size": world_size,
+                "enable_expert_parallel": False,
+            },
+        )
     )
     cache_cfg = CacheConfig(
-        block_size=128,
-        gpu_memory_utilization=0.9,
-        cache_dtype="auto",
+        **_filter_dataclass_kwargs(
+            CacheConfig,
+            {
+                "block_size": 128,
+                "gpu_memory_utilization": 0.9,
+                "swap_space": 4,
+                "cache_dtype": "auto",
+            },
+        )
     )
+    max_tokens = max(256, ((max_rows + world_size - 1) // world_size) * world_size)
     scheduler_cfg = SchedulerConfig(
-        max_num_batched_tokens=max(256, max_rows),
-        max_num_seqs=max(256, max_rows),
-        max_model_len=8192,
+        **_filter_dataclass_kwargs(
+            SchedulerConfig,
+            {
+                "runner_type": "generate",
+                "max_num_batched_tokens": max_tokens,
+                "max_num_seqs": max_tokens,
+                "max_model_len": 8192,
+                "is_encoder_decoder": bool(getattr(model_cfg, "is_encoder_decoder", False)),
+                "enable_chunked_prefill": True,
+                "long_prefill_token_threshold": 0,
+                "disable_chunked_mm_input": False,
+                "is_multimodal_model": bool(getattr(model_cfg, "is_multimodal_model", False)),
+                "send_delta_data": False,
+                "delay_factor": 0.0,
+                "policy": "fcfs",
+            },
+        )
     )
     compilation_cfg = CompilationConfig(
-        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        **_filter_dataclass_kwargs(
+            CompilationConfig,
+            {
+                "cudagraph_mode": CUDAGraphMode.FULL_DECODE_ONLY,
+            },
+        )
     )
+    device_cfg = DeviceConfig(**_filter_dataclass_kwargs(DeviceConfig, {"device": "auto"}))
+    load_cfg = LoadConfig(**_filter_dataclass_kwargs(LoadConfig, {"load_format": "dummy"}))
     vllm_cfg = VllmConfig(
-        model_config=model_cfg,
-        cache_config=cache_cfg,
-        parallel_config=parallel_cfg,
-        scheduler_config=scheduler_cfg,
-        device_config=DeviceConfig(device="npu"),
-        load_config=LoadConfig(load_format="dummy"),
-        quant_config=quant_config,
-        compilation_config=compilation_cfg,
-        additional_config={"ascend_scheduler_config": {"enabled": False}},
+        **_filter_dataclass_kwargs(
+            VllmConfig,
+            {
+                "model_config": model_cfg,
+                "cache_config": cache_cfg,
+                "parallel_config": parallel_cfg,
+                "scheduler_config": scheduler_cfg,
+                "device_config": device_cfg,
+                "load_config": load_cfg,
+                "quant_config": quant_config,
+                "compilation_config": compilation_cfg,
+                "additional_config": {},
+            },
+        )
     )
     init_ascend_config(vllm_cfg)
     return vllm_cfg
@@ -559,15 +643,16 @@ def _init_synthetic_layer_weights(
         moe = layer.mlp
         _fill_bf16(moe.gate.weight, 0.03, sharded=False)
         if moe.gate.e_score_correction_bias is not None:
+            num_routed = int(moe.gate.e_score_correction_bias.numel())
             if route_pattern == "uniform":
                 moe.gate.e_score_correction_bias.data.zero_()
             elif route_pattern == "skew":
-                ranks_idx = torch.arange(DEFAULT_NUM_ROUTED_EXPERTS, dtype=torch.float32)
+                ranks_idx = torch.arange(num_routed, dtype=torch.float32)
                 bias = 0.8 / (1.0 + ranks_idx / 16.0)
                 moe.gate.e_score_correction_bias.data.copy_(bias.to(device=moe.gate.e_score_correction_bias.device))
             elif route_pattern == "hot8":
-                bias = torch.zeros(DEFAULT_NUM_ROUTED_EXPERTS, dtype=torch.float32)
-                bias[:8] = 5.0
+                bias = torch.zeros(num_routed, dtype=torch.float32)
+                bias[: min(8, num_routed)] = 5.0
                 moe.gate.e_score_correction_bias.data.copy_(bias.to(device=moe.gate.e_score_correction_bias.device))
 
         shared = moe.shared_experts
@@ -629,24 +714,26 @@ def _load_real_single_layer_weights(
     params_dict = dict(layer.named_parameters())
 
     stacked_params_mapping = [
-        ("gate_up_proj", "gate_proj", 0),
-        ("gate_up_proj", "up_proj", 1),
-        ("in_proj_qkvbfg_a", "q_proj", 0),
-        ("in_proj_qkvbfg_a", "k_proj", 1),
-        ("in_proj_qkvbfg_a", "v_proj", 2),
-        ("in_proj_qkvbfg_a", "b_proj", 3),
-        ("in_proj_qkvbfg_a", "f_a_proj", 4),
-        ("in_proj_qkvbfg_a", "g_a_proj", 5),
-        ("conv1d", "q_conv1d", 0),
-        ("conv1d", "k_conv1d", 1),
-        ("conv1d", "v_conv1d", 2),
+        (".conv1d", ".q_conv1d", 0),
+        (".conv1d", ".k_conv1d", 1),
+        (".conv1d", ".v_conv1d", 2),
+        (".gate_up_proj", ".gate_proj", 0),
+        (".gate_up_proj", ".up_proj", 1),
+        (".in_proj_qkvbfg_a", ".q_proj", 0),
+        (".in_proj_qkvbfg_a", ".k_proj", 1),
+        (".in_proj_qkvbfg_a", ".v_proj", 2),
+        (".in_proj_qkvbfg_a", ".b_proj", 3),
+        (".in_proj_qkvbfg_a", ".f_a_proj", 4),
+        (".in_proj_qkvbfg_a", ".g_a_proj", 5),
     ]
+    num_routed_experts = int(getattr(layer, "num_experts", None) or DEFAULT_NUM_ROUTED_EXPERTS)
     expert_params_mapping = (
         fused_moe_make_expert_params_mapping(
+            layer,
             ckpt_gate_proj_name="gate_proj",
             ckpt_down_proj_name="down_proj",
             ckpt_up_proj_name="up_proj",
-            num_experts=DEFAULT_NUM_ROUTED_EXPERTS,
+            num_experts=num_routed_experts,
         )
         if layer._mlp_is_moe
         else []
@@ -707,14 +794,15 @@ def _load_real_single_layer_weights(
         raise RuntimeError(f"Loaded 0 parameters for layer {layer_idx} from {model_dir}")
 
 
-def _postprocess_layer_weights(layer: torch.nn.Module) -> None:
-    """Run vLLM-Ascend post-load processing (NZ cast, transposes, merged conv weight)."""
-    for module in layer.modules():
-        qm = getattr(module, "quant_method", None)
-        if qm is not None and hasattr(qm, "process_weights_after_loading"):
-            qm.process_weights_after_loading(module)
-    if hasattr(layer.self_attn, "process_weights_after_loading"):
-        layer.self_attn.process_weights_after_loading(torch.bfloat16)
+def _postprocess_layer_weights(
+    layer: torch.nn.Module,
+    vllm_config: Any,
+    device: torch.device,
+) -> None:
+    """Run vLLM post-load processing (NZ cast, transposes, merged conv weight)."""
+    from vllm.model_executor.model_loader.utils import process_weights_after_loading
+
+    process_weights_after_loading(layer, vllm_config.model_config, device)
 
 
 def _build_decode_attn_metadata(
@@ -727,29 +815,45 @@ def _build_decode_attn_metadata(
     from vllm_ascend.attention.gdn_attn_builder import GDNCausalConv1dMetadata, GDNDecodeMetadata
 
     query_start_loc = torch.arange(rows + 1, dtype=torch.int32, device=device)
-    state_indices = torch.arange(rows, dtype=torch.int32, device=device)
-    conv_out_buf = torch.empty(
+    # Reserve slot 0 as NULL_BLOCK_ID (causal_conv1d_update skips cache_index == null_block_id=0).
+    state_indices = torch.arange(1, rows + 1, dtype=torch.int32, device=device)
+    actual_seq_lengths = torch.empty(rows + 1, dtype=torch.int32, device=device)
+    actual_seq_lengths[0] = 0
+    actual_seq_lengths[1:] = 1
+    conv_out_buf = torch.zeros(
         (rows, 3 * layer.self_attn.local_projection_size),
         dtype=torch.bfloat16,
         device=device,
     )
-    meta = object.__new__(GDNAttentionMetadata)
-    meta.has_initial_state = torch.ones(rows, dtype=torch.bool, device=device)
-    meta.non_spec_query_start_loc = query_start_loc
-    meta.non_spec_state_indices_tensor = state_indices
-    meta.num_actual_tokens = rows
-    meta.num_decodes = rows
-    meta.num_decode_tokens = rows
-    meta.num_prefills = 0
-    meta.num_spec_decodes = 0
-    meta.spec_sequence_masks = None
-    meta.spec_query_start_loc = None
-    meta.spec_state_indices_tensor = None
-    meta.spec_token_indx = None
-    meta.non_spec_token_indx = None
-    meta.num_accepted_tokens = None
-    meta.prefill_state_indices = None
-    meta.prefill_has_initial_state = None
+    meta = GDNAttentionMetadata(
+        **_filter_dataclass_kwargs(
+            GDNAttentionMetadata,
+            {
+                "num_prefills": 0,
+                "num_prefill_tokens": 0,
+                "num_decodes": rows,
+                "num_decode_tokens": rows,
+                "num_spec_decodes": 0,
+                "num_spec_decode_tokens": 0,
+                "num_actual_tokens": rows,
+                "has_initial_state": None,
+                "chunk_indices": None,
+                "chunk_offsets": None,
+                "prefill_query_start_loc": None,
+                "prefill_state_indices": None,
+                "prefill_has_initial_state": None,
+                "spec_query_start_loc": None,
+                "non_spec_query_start_loc": query_start_loc,
+                "spec_state_indices_tensor": None,
+                "non_spec_state_indices_tensor": state_indices,
+                "spec_sequence_masks": None,
+                "spec_token_indx": None,
+                "non_spec_token_indx": None,
+                "num_accepted_tokens": None,
+                "checkpoint": None,
+            },
+        )
+    )
     meta.non_spec_prefill_metadata = None
     meta.spec_decode_metadata = None
     meta.pcp_context = None
@@ -760,7 +864,7 @@ def _build_decode_attn_metadata(
             initial_state_mode=None,
             output_buffer=conv_out_buf,
         ),
-        actual_seq_lengths=query_start_loc,
+        actual_seq_lengths=actual_seq_lengths,
     )
     return {layer.self_attn.prefix: meta}, state_indices
 
@@ -997,18 +1101,19 @@ def _benchmark_one_layer(
     max_rows = max(args.rows)
     cache_slots = max(128, max_rows + 16)
     local_heads = int(layer.self_attn.local_num_heads)
-    conv_state = torch.empty(
-        (cache_slots, DEFAULT_CONV_KERNEL, 3 * local_heads * 128),
-        dtype=torch.bfloat16,
-        device=device,
+    conv_state_len = int(getattr(layer.self_attn, "conv_size", DEFAULT_CONV_KERNEL)) - 1
+    conv_state = _alloc_aligned(
+        (cache_slots, conv_state_len, 3 * local_heads * 128),
+        torch.bfloat16,
     )
-    rec_state = torch.empty((cache_slots, local_heads, 128, 128), dtype=torch.float32, device=device)
+    rec_state = _alloc_aligned((cache_slots, local_heads, 128, 128), torch.float32)
     layer.self_attn.kv_cache = (conv_state, rec_state)
-    # Match production cache layout: dim_first=False -> [slots, 4, 3*H*128]
+    # Match production cache layout: dim_first=False -> [slots, conv_size - 1, 3*H*128]
     layer.self_attn._conv_state_dim_first = False
 
     dummy_model = SimpleNamespace(model=SimpleNamespace(start_layer=layer.layer_idx))
     modes = ("graph", "eager") if args.mode == "both" else (args.mode,)
+    capture_stream = torch.npu.Stream(device=device) if "graph" in modes else None
     results: list[RowBenchResult] = []
 
     for rows in args.rows:
@@ -1026,9 +1131,14 @@ def _benchmark_one_layer(
 
         init_conv = (torch.randn(conv_state.shape, generator=gen) * 0.1).to(device=device, dtype=torch.bfloat16)
         init_rec = (torch.randn(rec_state.shape, generator=gen) * 0.05).to(device=device, dtype=torch.float32)
+        # Keep reserved NULL_BLOCK_ID slot 0 zeroed.
+        init_conv[0].zero_()
+        init_rec[0].zero_()
 
         attn_meta, state_indices_i32 = _build_decode_attn_metadata(layer, rows, device)
         slots_i64 = state_indices_i32.to(torch.int64)
+        mk_state_indices_i32 = _alloc_aligned((rows, 2), torch.int32)
+        mk_state_indices_i32.copy_(state_indices_i32.unsqueeze(1).expand(rows, 2))
 
         # ---- Single-step accuracy parity check ----
         hidden_cos: float | None = None
@@ -1052,8 +1162,8 @@ def _benchmark_one_layer(
                 ref_h, ref_r, ref_p, ref_c = layer(positions, hidden, residual, post, comb)
             torch.npu.synchronize(device)
             ref_h_cpu = ref_h.detach().cpu()
-            ref_conv_cpu = conv_state[:rows].detach().cpu()
-            ref_rec_cpu = rec_state[:rows].detach().cpu()
+            ref_conv_cpu = conv_state[1 : rows + 1].detach().cpu()
+            ref_rec_cpu = rec_state[1 : rows + 1].detach().cpu()
 
             conv_state.copy_(init_conv)
             rec_state.copy_(init_rec)
@@ -1072,14 +1182,17 @@ def _benchmark_one_layer(
                 )
             torch.npu.synchronize(device)
             hidden_cos, hidden_max_abs = compute_parity_metrics(ref_h_cpu, mk_h)
-            _, conv_max_abs = compute_parity_metrics(ref_conv_cpu, conv_state[:rows])
-            _, rec_max_abs = compute_parity_metrics(ref_rec_cpu, rec_state[:rows])
+            _, conv_max_abs = compute_parity_metrics(ref_conv_cpu, conv_state[1 : rows + 1])
+            _, rec_max_abs = compute_parity_metrics(ref_rec_cpu, rec_state[1 : rows + 1])
 
         # ---- Timed A/B in requested mode(s) ----
         for mode in modes:
             conv_state.copy_(init_conv)
             rec_state.copy_(init_rec)
             if mode == "graph":
+                from vllm.forward_context import get_forward_context
+
+                assert capture_stream is not None
                 # Arm 1: Native TP ACLGraph capture
                 native_graph = torch.npu.NPUGraph()
                 with (
@@ -1093,13 +1206,20 @@ def _benchmark_one_layer(
                         model_instance=dummy_model,
                     ),
                 ):
-                    # 2 eager warmups before graph capture (matches vLLM ACLGraph runner)
-                    for _ in range(2):
-                        layer(positions, hidden, residual, post, comb)
-                    torch.npu.synchronize(device)
+                    # 2 warmups on capture_stream before graph capture (matches vLLM ACLGraph runner)
+                    with torch.npu.stream(capture_stream):
+                        for _ in range(2):
+                            layer(positions, hidden, residual, post, comb)
+                    capture_stream.synchronize()
                     dist.barrier(group=control_group)
-                    with torch.npu.graph(native_graph):
-                        _native_out = layer(positions, hidden, residual, post, comb)
+                    fwd_ctx = get_forward_context()
+                    fwd_ctx.capturing = True
+                    try:
+                        with torch.npu.graph(native_graph, stream=capture_stream):
+                            _native_out = layer(positions, hidden, residual, post, comb)
+                    finally:
+                        fwd_ctx.capturing = False
+                capture_stream.synchronize()
                 torch.npu.synchronize(device)
                 native_med, native_p90 = _measure_callable(
                     native_graph.replay,
@@ -1116,37 +1236,37 @@ def _benchmark_one_layer(
                 if session is not None:
                     conv_state.copy_(init_conv)
                     rec_state.copy_(init_rec)
-                    stream = torch.npu.current_stream(device)
                     use_compact_exit = rows > 1
                     binding = session.ensure_geometry(
                         rows,
-                        stream,
+                        capture_stream,
                         live_conv_state=conv_state,
                         live_recurrent_state=rec_state,
-                        state_indices=state_indices_i32,
+                        state_indices=mk_state_indices_i32,
                         compact_mhc_exit=use_compact_exit,
                     )
                     binding.bucket.set_active_rows(rows)
                     mk_graph = torch.npu.NPUGraph()
                     with torch.inference_mode():
-                        for _ in range(2):
-                            session.forward_layer_graph(
-                                binding=binding,
-                                hidden_states=hidden,
-                                residual=residual,
-                                post=post,
-                                comb=comb,
-                                conv_state=conv_state,
-                                recurrent_state=rec_state,
-                                conv_slots_i64=slots_i64,
-                                rec_slots_i64=slots_i64,
-                                is_first_layer=False,
-                                reset_status=True,
-                                compact_mhc_exit=use_compact_exit,
-                            )
-                        torch.npu.synchronize(device)
+                        with torch.npu.stream(capture_stream):
+                            for _ in range(2):
+                                session.forward_layer_graph(
+                                    binding=binding,
+                                    hidden_states=hidden,
+                                    residual=residual,
+                                    post=post,
+                                    comb=comb,
+                                    conv_state=conv_state,
+                                    recurrent_state=rec_state,
+                                    conv_slots_i64=slots_i64,
+                                    rec_slots_i64=slots_i64,
+                                    is_first_layer=False,
+                                    reset_status=True,
+                                    compact_mhc_exit=use_compact_exit,
+                                )
+                        capture_stream.synchronize()
                         dist.barrier(group=control_group)
-                        with torch.npu.graph(mk_graph):
+                        with torch.npu.graph(mk_graph, stream=capture_stream):
                             _mk_out = session.forward_layer_graph(
                                 binding=binding,
                                 hidden_states=hidden,
@@ -1161,6 +1281,7 @@ def _benchmark_one_layer(
                                 reset_status=True,
                                 compact_mhc_exit=use_compact_exit,
                             )
+                    capture_stream.synchronize()
                     torch.npu.synchronize(device)
                     mk_med, mk_p90 = _measure_callable(
                         mk_graph.replay,
@@ -1170,6 +1291,11 @@ def _benchmark_one_layer(
                         control_group=control_group,
                         device=device,
                     )
+                    if binding.status_slab_slice is not None and bool(torch.any(binding.status_slab_slice != 0).item()):
+                        raise RuntimeError(
+                            f"MegaKernel graph replay reported non-zero status on "
+                            f"{layer_name} L{layer.layer_idx} r={rows}"
+                        )
                     del mk_graph
                     gc.collect()
                 else:
@@ -1218,6 +1344,7 @@ def _benchmark_one_layer(
                         _comb=comb,
                         _slots_i64=slots_i64,
                     ) -> None:
+                        pool.abort_step(mark_failed=False)
                         with torch.inference_mode():
                             session.forward_layer(
                                 hidden_states=_hidden,
@@ -1231,7 +1358,6 @@ def _benchmark_one_layer(
                                 is_first_layer=False,
                                 commit_without_sync=True,
                             )
-                            pool._pending.clear()
 
                     mk_med, mk_p90 = _measure_callable(
                         _run_mk_eager,
@@ -1241,6 +1367,7 @@ def _benchmark_one_layer(
                         control_group=control_group,
                         device=device,
                     )
+                    pool.check_pending_statuses_local()
                 else:
                     mk_med, mk_p90 = 0.0, 0.0
 
@@ -1279,6 +1406,8 @@ def main(argv: list[str] | None = None) -> int:
     t0 = time.monotonic()
     args = parse_args(argv)
     layer_kinds = parse_layer_kinds(args.layers)
+    if not args.rows or any(r <= 0 for r in args.rows):
+        raise ValueError("--rows must contain positive integers")
     if args.dense_layer_idx <= 0:
         raise ValueError("--dense-layer-idx must be > 0 so mHC runs the steady-state hc_post_pre path")
     if args.moe_layer_idx <= 0:
@@ -1302,6 +1431,7 @@ def main(argv: list[str] | None = None) -> int:
     from vllm.config import set_current_vllm_config
     from vllm.distributed import ensure_model_parallel_initialized, init_distributed_environment
     from vllm.platforms import current_platform
+    from vllm.utils.torch_utils import set_default_torch_dtype
 
     if hasattr(current_platform, "pre_register_and_update"):
         current_platform.pre_register_and_update()
@@ -1310,9 +1440,11 @@ def main(argv: list[str] | None = None) -> int:
 
         transformers.Glm5NextTextConfig = Glm5NextTextConfig
 
-    from vllm_ascend.ascend_forward_context import set_mc2_tokens_capacity
+    from vllm_ascend import ops as ascend_ops
+    from vllm_ascend.ascend_forward_context import set_mc2_mask, set_mc2_tokens_capacity
     from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
     from vllm_ascend.models.glm5next.model import Glm5NextDecoderLayer
+    from vllm_ascend.utils import adapt_patch, register_ascend_customop
 
     torch.npu.set_device(local_rank)
     device = torch.device("npu", local_rank)
@@ -1323,10 +1455,12 @@ def main(argv: list[str] | None = None) -> int:
         model_dir = Path(args.model_dir).resolve()
         cfg_dict, quant_desc = _load_checkpoint_config_and_quant(model_dir)
         if "dense" in layer_kinds:
+            ckpt_dense_inter = int(cfg_dict.get("intermediate_size", DEFAULT_DENSE_INTERMEDIATE_SIZE))
             dense_inter = resolve_dense_intermediate_size(
                 world_size,
-                args.dense_intermediate_size or int(cfg_dict.get("intermediate_size", DEFAULT_DENSE_INTERMEDIATE_SIZE)),
+                args.dense_intermediate_size,
                 from_checkpoint=args.load_real_weights,
+                default_width=ckpt_dense_inter,
             )
             cfg_dict = dict(cfg_dict, intermediate_size=dense_inter)
         model_name = str(model_dir)
@@ -1360,6 +1494,13 @@ def main(argv: list[str] | None = None) -> int:
         model_name=model_name,
     )
 
+    # Mirror worker startup: apply worker-side patches and register Ascend OOT CustomOps
+    # (AscendMoERunner, AscendRoutedExperts, AscendRMSNorm, AscendGateLinear, Ascend linears).
+    adapt_patch()
+    ascend_ops.register_dummy_fusion_op()
+    with set_current_vllm_config(vllm_config):
+        register_ascend_customop(vllm_config)
+
     init_distributed_environment(
         world_size=world_size,
         rank=rank,
@@ -1369,8 +1510,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     with set_current_vllm_config(vllm_config):
         ensure_model_parallel_initialized(world_size, 1)
-    init_ascend_model_parallel(vllm_config.parallel_config)
+        init_ascend_model_parallel(vllm_config.parallel_config)
     set_mc2_tokens_capacity(vllm_config, max_num_reqs=max(64, max_rows), uniform_decode_query_len=1)
+    set_mc2_mask(vllm_config, device)
 
     members = list(range(world_size))
     control_group = dist.new_group(ranks=members, backend="gloo")
@@ -1409,7 +1551,7 @@ def main(argv: list[str] | None = None) -> int:
         layer_idx = args.dense_layer_idx if is_dense else args.moe_layer_idx
         layer_name = "Dense-KDA" if is_dense else "MoE-KDA"
 
-        with set_current_vllm_config(vllm_config):
+        with set_current_vllm_config(vllm_config), set_default_torch_dtype(vllm_config.model_config.dtype):
             layer = Glm5NextDecoderLayer(
                 vllm_config=vllm_config,
                 config=hf_text_config,
@@ -1430,7 +1572,7 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         with set_current_vllm_config(vllm_config):
-            _postprocess_layer_weights(layer)
+            _postprocess_layer_weights(layer, vllm_config, device)
         torch.npu.synchronize(device)
         dist.barrier(group=control_group)
 
@@ -1471,6 +1613,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             all_results[f"{layer_name} (L{layer_idx})"] = layer_results
         finally:
+            vllm_config.compilation_config.static_forward_context.pop(layer.self_attn.prefix, None)
             if session is not None:
                 session.close()
             if pool is not None:

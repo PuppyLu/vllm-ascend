@@ -719,3 +719,10 @@ def test_postprocess_layer_weights_and_source_contracts(monkeypatch: pytest.Monk
     assert "ascend_scheduler_config" not in src
     assert "register_ascend_customop" in src
     assert "set_default_torch_dtype" in src
+    # init_distributed_environment must run inside set_current_vllm_config for create_hccl_pg_options.
+    expected_block = (
+        "with set_current_vllm_config(vllm_config):\n"
+        "        register_ascend_customop(vllm_config)\n"
+        "        init_distributed_environment("
+    )
+    assert expected_block in src

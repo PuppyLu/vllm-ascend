@@ -1505,23 +1505,23 @@ def main(argv: list[str] | None = None) -> int:
 
     # Mirror worker startup: apply worker-side patches and register Ascend OOT CustomOps
     # (AscendMoERunner, AscendRoutedExperts, AscendRMSNorm, AscendGateLinear, Ascend linears).
+    # Keep set_current_vllm_config active across init_distributed_environment because
+    # patch_distributed -> create_hccl_pg_options -> calculate_dp_buffer_size reads it.
     adapt_patch()
     ascend_ops.register_dummy_fusion_op()
     with set_current_vllm_config(vllm_config):
         register_ascend_customop(vllm_config)
-
-    init_distributed_environment(
-        world_size=world_size,
-        rank=rank,
-        distributed_init_method="env://",
-        local_rank=local_rank,
-        backend="hccl",
-    )
-    with set_current_vllm_config(vllm_config):
+        init_distributed_environment(
+            world_size=world_size,
+            rank=rank,
+            distributed_init_method="env://",
+            local_rank=local_rank,
+            backend="hccl",
+        )
         ensure_model_parallel_initialized(world_size, 1)
         init_ascend_model_parallel(vllm_config.parallel_config)
-    set_mc2_tokens_capacity(vllm_config, max_num_reqs=max(64, max_rows), uniform_decode_query_len=1)
-    set_mc2_mask(vllm_config, device)
+        set_mc2_tokens_capacity(vllm_config, max_num_reqs=max(64, max_rows), uniform_decode_query_len=1)
+        set_mc2_mask(vllm_config, device)
 
     members = list(range(world_size))
     control_group = dist.new_group(ranks=members, backend="gloo")

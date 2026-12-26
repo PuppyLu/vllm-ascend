@@ -453,9 +453,11 @@ class MegaKernelGraphController:
                 return False, 0, 0, "RecoverSSM speculative verification is unsupported"
         for layer, backend in self.layer_entries:
             kind = getattr(layer, "layer_kind", None)
+            is_moe_layer = getattr(layer, "_mlp_is_moe", False) is True
+            is_dense_kda = kind == "kda" and getattr(layer, "_megakernel_dense_tp", False) is True
             if (
                 kind not in ("kda", "mla")
-                or getattr(layer, "_mlp_is_moe", False) is not True
+                or (not is_moe_layer and not is_dense_kda)
                 or getattr(layer, "mhc", False) is not True
                 or getattr(layer, "is_mtp_layer", True) is not False
                 or getattr(layer, "is_sequence_parallel", True) is not False

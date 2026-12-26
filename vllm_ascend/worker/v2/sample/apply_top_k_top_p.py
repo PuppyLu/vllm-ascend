@@ -16,6 +16,15 @@ _FAST_TOPP_K_DEFAULT = 128
 _FAST_TOPP_MASS_EPS = 1e-5
 
 
+def _safe_tensor_version(tensor: torch.Tensor) -> int:
+    if tensor.is_inference():
+        return -1
+    try:
+        return int(tensor._version)
+    except RuntimeError:
+        return -1
+
+
 def is_fast_topp_128_enabled() -> bool:
     """Env gate (default 1) for exact Top-128 nucleus short-circuit sampling."""
     return os.environ.get("VLLM_ASCEND_FAST_TOPP_128", "1").strip().lower() not in ("0", "false", "no", "off")
@@ -132,7 +141,7 @@ def apply_top_k_top_p_fast_128(
                 "ids": top_ids,
                 "vals": top_vals_kept,
                 "ptr": int(out.data_ptr()),
-                "version": getattr(out, "_version", 0),
+                "version": _safe_tensor_version(out),
                 "shape": tuple(out.shape),
             },
         )

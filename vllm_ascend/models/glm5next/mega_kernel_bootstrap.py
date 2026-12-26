@@ -709,7 +709,7 @@ def bootstrap(runner: Any, config_path: str):
         skip_singleton_ep_groups = _opt_bool(
             cfg,
             "skip_singleton_ep_groups",
-            pack_v6_nz_weights and routed_moe_tp and not enable_mla and not enable_mtp,
+            False,
         )
         stub_unused_diag_outputs = _opt_bool(
             cfg,

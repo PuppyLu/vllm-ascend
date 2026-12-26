@@ -18,6 +18,15 @@ _NUM_FINE_BLOCKS = _COARSE_BLOCK_SIZE // _FINE_BLOCK_SIZE
 _FAST_TOPP_SPARSE_ATTR = "_vllm_ascend_fast_topp_sparse"
 
 
+def _safe_tensor_version(tensor: torch.Tensor) -> int:
+    if tensor.is_inference():
+        return -1
+    try:
+        return int(tensor._version)
+    except RuntimeError:
+        return -1
+
+
 def _fast_topp_128_enabled() -> bool:
     return os.environ.get("VLLM_ASCEND_FAST_TOPP_128", "1").strip().lower() not in ("0", "false", "no", "off")
 
@@ -603,7 +612,7 @@ def _categorical_sample(
         if (
             isinstance(sparse_meta, dict)
             and sparse_meta.get("ptr") == int(logits.data_ptr())
-            and sparse_meta.get("version") == getattr(logits, "_version", -1)
+            and sparse_meta.get("version") == _safe_tensor_version(logits)
             and sparse_meta.get("shape") == tuple(logits.shape)
         ):
             return sample_from_sparse_top128(

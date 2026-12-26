@@ -432,8 +432,17 @@ atexit.register(_cleanup_temp_config_dirs)
 
 
 def _filter_dataclass_kwargs(cls: type[Any], candidates: dict[str, Any]) -> dict[str, Any]:
-    """Keep only ``init=True`` dataclass fields supported by the installed vLLM version."""
-    init_fields = {f.name for f in dataclasses.fields(cls) if f.init}
+    """Keep ``init=True`` dataclass fields (including ``InitVar``s) supported by installed vLLM."""
+    dc_fields = getattr(cls, "__dataclass_fields__", None)
+    if dc_fields is not None:
+        classvar_sentinel = getattr(dataclasses, "_FIELD_CLASSVAR", None)
+        init_fields = {
+            name
+            for name, f in dc_fields.items()
+            if f.init and (classvar_sentinel is None or getattr(f, "_field_type", None) is not classvar_sentinel)
+        }
+    else:
+        init_fields = {f.name for f in dataclasses.fields(cls) if f.init}
     return {k: v for k, v in candidates.items() if k in init_fields}
 
 

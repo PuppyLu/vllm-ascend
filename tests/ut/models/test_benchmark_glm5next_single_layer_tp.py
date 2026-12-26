@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+from dataclasses import InitVar, dataclass, field
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 import torch
@@ -92,18 +94,21 @@ def test_synthetic_config_and_quant_description():
 
 
 def test_filter_dataclass_kwargs_and_synthetic_model_dir(tmp_path: Path):
-    from dataclasses import dataclass, field
-
     @dataclass
     class _LegacyScheduler:
         max_num_batched_tokens: int
         max_num_seqs: int
-        max_model_len: int
-        is_encoder_decoder: bool
+        max_model_len: InitVar[int]
+        is_encoder_decoder: InitVar[bool]
         enable_chunked_prefill: bool
         long_prefill_token_threshold: int
         disable_chunked_mm_input: bool
         derived: int = field(init=False, default=0)
+        cls_tag: ClassVar[str] = "sched"
+
+        def __post_init__(self, max_model_len: int, is_encoder_decoder: bool) -> None:
+            self.seen_max_model_len = max_model_len
+            self.seen_is_encoder_decoder = is_encoder_decoder
 
     @dataclass
     class _NewScheduler:
@@ -124,10 +129,12 @@ def test_filter_dataclass_kwargs_and_synthetic_model_dir(tmp_path: Path):
         "disable_chunked_mm_input": False,
         "is_multimodal_model": False,
         "derived": 99,
+        "cls_tag": "ignored",
     }
     legacy = _LegacyScheduler(**_MOD._filter_dataclass_kwargs(_LegacyScheduler, candidates))
     assert legacy.max_num_seqs == 256
-    assert legacy.is_encoder_decoder is False
+    assert legacy.seen_max_model_len == 8192
+    assert legacy.seen_is_encoder_decoder is False
     assert legacy.long_prefill_token_threshold == 0
     assert legacy.disable_chunked_mm_input is False
     assert legacy.derived == 0

@@ -1461,6 +1461,163 @@ class SessionAndPoolTests(unittest.TestCase):
             bad = torch.zeros(1, dtype=torch.int64)
             si_mod.batched_scatter_states_(d0, bad, bad, bad, bad, bad, bad, active_rows=-1, row_size=3 * 384)
 
+    def test_static_compact_mhc_exit_binding_cache_key_and_prepared_runner(self):
+        """Verify Patch L static compact_mhc_exit binding, cache key separation, and _PreparedCppRunner dispatch."""
+        pool = self.module.SharedStepBufferPool("cpu", max_cached_geometries=8, reuse_output_banks_across_buckets=True)
+        stream = SimpleNamespace(npu_stream=955, synchronize=lambda: None)
+        fake_npu = SimpleNamespace(current_stream=lambda dev: stream, is_current_stream_capturing=lambda: True)
+        prepared_handles: list[_FakePreparedHandle] = []
+
+        def fake_prepare(inputs, outputs, *rest):
+            def run_cb(in_list, out_list):
+                del in_list
+                for sidx in self.module.STATUS_OUTPUT_INDICES:
+                    out_list[sidx].zero_()
+                out_list[37].fill_(3.25)
+                out_list[15].fill_(2.5)
+                out_list[17].fill_(0.75)
+                out_list[18].fill_(0.125)
+
+            handle = _FakePreparedHandle(inputs, outputs, None, run_cb)
+            prepared_handles.append(handle)
+            return handle
+
+        op_calls = 0
+
+        def forbid_op(*args):
+            nonlocal op_calls
+            op_calls += 1
+            raise AssertionError("dynamic self._op bypass is forbidden for static compact_mhc_exit")
+
+        sess = self._make_session(
+            pool,
+            2,
+            0,
+            fake_prepare,
+            config=self._make_config(repeatable_executor=True, compact_mhc_exit_static=True),
+            op=forbid_op,
+        )
+        prev_sess = self._make_session(pool, 1, 1, fake_prepare, op=forbid_op)
+
+        with patch.object(torch, "npu", fake_npu, create=True):
+            # 1. rows > 1: non-compact vs compact_mhc_exit bindings never alias and pin bank.compact_post/comb.
+            b_std = sess.ensure_geometry(8, stream, compact_mhc_exit=False)
+            b_cmp = sess.ensure_geometry(8, stream, compact_mhc_exit=True)
+            self.assertIsNot(b_std, b_cmp)
+            self.assertNotEqual(b_std.key, b_cmp.key)
+            self.assertFalse(b_std.compact_mhc_exit)
+            self.assertTrue(b_cmp.compact_mhc_exit)
+            self.assertEqual(tuple(b_std.outputs[17].shape), (8, 128))
+            self.assertEqual(tuple(b_std.outputs[18].shape), (8, 128))
+            self.assertEqual(tuple(b_cmp.outputs[17].shape), (8, 4))
+            self.assertEqual(tuple(b_cmp.outputs[18].shape), (8, 16))
+            self.assertEqual(b_cmp.outputs[17].data_ptr(), b_cmp.bank.compact_post.data_ptr())
+            self.assertEqual(b_cmp.outputs[18].data_ptr(), b_cmp.bank.compact_comb.data_ptr())
+            self.assertEqual(b_cmp.outputs[17].data_ptr() % 512, 0)
+            self.assertEqual(b_cmp.outputs[18].data_ptr() % 512, 0)
+            self.assertIsInstance(b_cmp.runner, self.module._PreparedCppRunner)
+            # Cache hit preserves separation without re-preparing.
+            n_before = len(prepared_handles)
+            self.assertIs(sess.ensure_geometry(8, stream, compact_mhc_exit=False), b_std)
+            self.assertIs(sess.ensure_geometry(8, stream, compact_mhc_exit=True), b_cmp)
+            self.assertEqual(len(prepared_handles), n_before)
+
+            # 2. Direct live SSM + direct_prev_bank also separates compact vs non-compact keys.
+            prev_bank = prev_sess.ensure_geometry(8, stream).bank
+            live_conv = self.module.aligned_empty((16, 3, 384), torch.bfloat16, "cpu")
+            live_rec = self.module.aligned_empty((16, 1, 128, 128), torch.float32, "cpu")
+            state_idx = self.module.aligned_empty((8, 2), torch.int32, "cpu")
+            b_dir_std = sess.ensure_geometry(
+                8,
+                stream,
+                live_conv_state=live_conv,
+                live_recurrent_state=live_rec,
+                state_indices=state_idx,
+                direct_prev_bank=prev_bank,
+                compact_mhc_exit=False,
+            )
+            b_dir_cmp = sess.ensure_geometry(
+                8,
+                stream,
+                live_conv_state=live_conv,
+                live_recurrent_state=live_rec,
+                state_indices=state_idx,
+                direct_prev_bank=prev_bank,
+                compact_mhc_exit=True,
+            )
+            self.assertIsNot(b_dir_std, b_dir_cmp)
+            self.assertNotEqual(b_dir_std.key, b_dir_cmp.key)
+            self.assertTrue(b_dir_cmp.compact_mhc_exit)
+            self.assertEqual(tuple(b_dir_cmp.outputs[17].shape), (8, 4))
+            self.assertEqual(tuple(b_dir_cmp.outputs[18].shape), (8, 16))
+
+            # 3. forward_layer_graph dispatches via _PreparedCppRunner (0 self._op, 0 non_status[17..18] copies).
+            b_cmp.bank.non_status[17].fill_(-999.0)
+            b_cmp.bank.non_status[18].fill_(-999.0)
+            conv = torch.zeros((16, 3, 384), dtype=torch.bfloat16)
+            rec = torch.zeros((16, 1, 128, 128), dtype=torch.float32)
+            slots = torch.arange(8, dtype=torch.int64)
+            out_h, out_r, out_p, out_c = sess.forward_layer_graph(
+                binding=b_cmp,
+                hidden_states=torch.ones((8, 4096), dtype=torch.bfloat16),
+                residual=torch.ones((8, 4, 4096), dtype=torch.bfloat16),
+                post=torch.ones((8, 4, 1), dtype=torch.float32),
+                comb=torch.ones((8, 4, 4), dtype=torch.float32),
+                conv_state=conv,
+                recurrent_state=rec,
+                conv_slots_i64=slots,
+                rec_slots_i64=slots,
+                is_first_layer=False,
+                skip_output_compact=False,
+                compact_mhc_exit=True,
+            )
+            self.assertEqual(op_calls, 0)
+            self.assertEqual(b_cmp.runner._handle.run_calls, 1)
+            self.assertEqual(out_p.data_ptr(), b_cmp.bank.compact_post.data_ptr())
+            self.assertEqual(out_c.data_ptr(), b_cmp.bank.compact_comb.data_ptr())
+            self.assertEqual(tuple(out_p.shape), (8, 4, 1))
+            self.assertEqual(tuple(out_c.shape), (8, 4, 4))
+            self.assertTrue(out_p.is_contiguous() and out_c.is_contiguous())
+            self.assertTrue(torch.all(out_p == 0.75) and torch.all(out_c == 0.125))
+            self.assertTrue(torch.all(out_h == 3.25) and torch.all(out_r == 2.5))
+            self.assertTrue(torch.all(b_cmp.bank.non_status[17] == -999.0))
+            self.assertTrue(torch.all(b_cmp.bank.non_status[18] == -999.0))
+
+            # 4. rows == 1 keeps standard (1, 128) outputs (compact_post already aliases row 0).
+            b_r1_req = sess.ensure_geometry(1, stream, compact_mhc_exit=True)
+            b_r1_std = sess.ensure_geometry(1, stream, compact_mhc_exit=False)
+            self.assertIs(b_r1_req, b_r1_std)
+            self.assertFalse(b_r1_req.compact_mhc_exit)
+            self.assertEqual(tuple(b_r1_req.outputs[17].shape), (1, 128))
+            self.assertEqual(tuple(b_r1_req.outputs[18].shape), (1, 128))
+
+            # 5. Reuse across buckets (rows=16 -> rows=8) shares aligned compact_post/comb backing (0 extra HBM).
+            pool2 = self.module.SharedStepBufferPool(
+                "cpu", max_cached_geometries=8, reuse_output_banks_across_buckets=True
+            )
+            sess_reuse = self._make_session(pool2, 2, 0, fake_prepare, op=forbid_op)
+            b16 = sess_reuse.ensure_geometry(16, stream, compact_mhc_exit=True)
+            b8 = sess_reuse.ensure_geometry(8, stream, compact_mhc_exit=True)
+            self.assertEqual(b8.outputs[17].data_ptr(), b16.outputs[17].data_ptr())
+            self.assertEqual(b8.outputs[18].data_ptr(), b16.outputs[18].data_ptr())
+
+            # 6. native_shared=False (TP=1 stage-25) stays non-compact because C++ tiling omits v6FormatFlags.
+            abi_s25 = self.module.ReviewedAbi(
+                self.header_sha, "stage25-tp1-ep-padding-bf16-w8a8-v2", 64, 512, True, True, 50
+            )
+            sess_tp1 = self._make_session(
+                pool2,
+                3,
+                1,
+                fake_prepare,
+                config=self._make_config(reviewed_abi=abi_s25, native_shared=False, shared_tp_sharded=False),
+                op=forbid_op,
+            )
+            b_tp1 = sess_tp1.ensure_geometry(8, stream, compact_mhc_exit=True)
+            self.assertFalse(b_tp1.compact_mhc_exit)
+            self.assertEqual(tuple(b_tp1.outputs[17].shape), (8, 128))
+            self.assertEqual(tuple(b_tp1.outputs[18].shape), (8, 128))
+
 
 if __name__ == "__main__":
     unittest.main()

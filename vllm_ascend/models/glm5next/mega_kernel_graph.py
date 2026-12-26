@@ -236,6 +236,7 @@ class MegaKernelGraphController:
         zero_copy_kda_exit: bool = True,
         zero_copy_kda_entry: bool = False,
         compact_mhc_boundary: bool = False,
+        compact_mhc_exit_static: bool = True,
         share_kda_state_indices: bool = False,
     ) -> None:
         self.runner = runner
@@ -270,6 +271,7 @@ class MegaKernelGraphController:
         self.zero_copy_kda_exit = bool(zero_copy_kda_exit)
         self.zero_copy_kda_entry = bool(zero_copy_kda_entry)
         self.compact_mhc_boundary = bool(compact_mhc_boundary)
+        self.compact_mhc_exit_static = bool(compact_mhc_exit_static)
         self.share_kda_state_indices = bool(share_kda_state_indices)
         if self.status_check_interval < 0:
             raise ValueError("status_check_interval must be >= 0")
@@ -700,6 +702,26 @@ class MegaKernelGraphController:
             uses_strided = True
         return True, uses_strided, None
 
+    @staticmethod
+    def _will_link_direct_prev(
+        prev_layer: Any,
+        prev_backend: Any,
+        next_layer: Any,
+        next_backend: Any,
+        tokens_per_req: int,
+    ) -> bool:
+        """Return True iff ``next_layer`` will statically bind ``prev_layer``'s output bank."""
+        return (
+            tokens_per_req == 1
+            and next_layer.layer_idx > 0
+            and next_layer.layer_idx == prev_layer.layer_idx + 1
+            and prev_layer.layer_idx != getattr(prev_layer, "num_hidden_layers", -1) - 1
+            and getattr(next_backend.session, "heads_per_shard", None)
+            == getattr(prev_backend.session, "heads_per_shard", None)
+            and (getattr(next_backend.session, "layer_ordinal", 0) & 1)
+            != (getattr(prev_backend.session, "layer_ordinal", 0) & 1)
+        )
+
     def prepare_capture_plan(self, desc: Any, stream: Any) -> FullGraphPlan | None:
         """Agree across ranks and prepare/pin geometry before FULL ACLGraph warmup & capture."""
         existing = self._plans.get(desc)
@@ -935,22 +957,16 @@ class MegaKernelGraphController:
             aux_layers = self._aux_hidden_state_layers()
             direct_prev_layers: set[int] = set()
             direct_next_layers: set[int] = set()
+            compact_mhc_exit_count = 0
             prev_entry: tuple[Any, Any, Any] | None = None
             mla_live_ptrs: dict[int, tuple[int, int, int]] = {}
             mla_live_layouts: dict[int, tuple[Any, ...]] = {}
-            for layer, backend in self.layer_entries:
+            for idx_i, (layer, backend) in enumerate(self.layer_entries):
                 is_mla = getattr(layer, "layer_kind", None) == "mla"
                 direct_prev_bank = None
                 if (
-                    tokens_per_req == 1
-                    and prev_entry is not None
-                    and layer.layer_idx > 0
-                    and layer.layer_idx == prev_entry[0].layer_idx + 1
-                    and prev_entry[0].layer_idx != getattr(prev_entry[0], "num_hidden_layers", -1) - 1
-                    and getattr(backend.session, "heads_per_shard", None)
-                    == getattr(prev_entry[1].session, "heads_per_shard", None)
-                    and (getattr(backend.session, "layer_ordinal", 0) & 1)
-                    != (getattr(prev_entry[1].session, "layer_ordinal", 0) & 1)
+                    prev_entry is not None
+                    and self._will_link_direct_prev(prev_entry[0], prev_entry[1], layer, backend, tokens_per_req)
                     and getattr(prev_entry[2], "bank", None) is not None
                 ):
                     direct_prev_bank = prev_entry[2].bank
@@ -983,6 +999,25 @@ class MegaKernelGraphController:
                         kv_cache, idx_k_cache, idx_tail_cache
                     )
                 else:
+                    next_links_direct = idx_i + 1 < len(self.layer_entries) and self._will_link_direct_prev(
+                        layer,
+                        backend,
+                        self.layer_entries[idx_i + 1][0],
+                        self.layer_entries[idx_i + 1][1],
+                        tokens_per_req,
+                    )
+                    is_final_layer = layer.layer_idx == getattr(layer, "num_hidden_layers", -1) - 1
+                    use_compact_mhc_exit = (
+                        self.compact_mhc_exit_static
+                        and self.zero_copy_kda_exit
+                        and tokens_per_req == 1
+                        and padded_rows > 1
+                        and not is_final_layer
+                        and not next_links_direct
+                        and bool(getattr(getattr(backend.session, "config", None), "native_shared", False))
+                    )
+                    if use_compact_mhc_exit:
+                        ensure_kwargs["compact_mhc_exit"] = True
                     gkey = layer_slot_groups[layer.layer_idx]
                     conv_state = layer.self_attn.kv_cache[0]
                     if getattr(layer.self_attn, "_conv_state_dim_first", False):
@@ -1000,6 +1035,8 @@ class MegaKernelGraphController:
                     else:
                         binding = backend.session.ensure_geometry(padded_rows, stream, **ensure_kwargs)
                         binding.bucket.get_conv_gather_indices(int(conv_state.shape[1]))
+                    if getattr(binding, "compact_mhc_exit", False):
+                        compact_mhc_exit_count += 1
                 if direct_prev_bank is not None and prev_entry is not None:
                     direct_prev_layers.add(layer.layer_idx)
                     if layer.layer_idx not in aux_layers:
@@ -1093,13 +1130,14 @@ class MegaKernelGraphController:
             plan.set_inactive_capture_rows()
             logger.info(
                 "MegaKernel prepared FULL graph plan rows=%s direct_live_ssm=%s (strided=%s) "
-                "in_graph_ssm_commit=%s fast_replay=%s direct_links=%s",
+                "in_graph_ssm_commit=%s fast_replay=%s direct_links=%s compact_mhc_exits=%s",
                 padded_rows,
                 use_direct,
                 use_direct and local_direct_strided,
                 use_in_graph_commit,
                 self.fast_full_graph_replay,
                 len(direct_prev_layers),
+                compact_mhc_exit_count,
             )
         except Exception as exc:
             prep_error = exc

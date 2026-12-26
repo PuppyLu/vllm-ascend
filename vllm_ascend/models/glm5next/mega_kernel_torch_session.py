@@ -506,6 +506,7 @@ class Mc2SessionConfig:
     stub_unused_diag_outputs: bool = False
     zero_copy_kda_entry: bool = False
     compact_mhc_boundary: bool = False
+    compact_mhc_exit_static: bool = False
 
 
 class _TorchBoundBuffers:
@@ -681,11 +682,21 @@ class _OutputBank:
             self._spec_outputs[tokens_per_req] = buf
         return buf
 
-    def build_outputs_list(self, status_buffers: dict[int, torch.Tensor]) -> list[torch.Tensor]:
+    def build_outputs_list(
+        self,
+        status_buffers: dict[int, torch.Tensor],
+        *,
+        compact_mhc_exit: bool = False,
+    ) -> list[torch.Tensor]:
+        use_compact = bool(compact_mhc_exit) and self.rows > 1
         outputs: list[torch.Tensor] = []
         for idx in range(50):
             if idx in status_buffers:
                 outputs.append(status_buffers[idx])
+            elif use_compact and idx == 17:
+                outputs.append(self.compact_post.view(self.rows, 4))
+            elif use_compact and idx == 18:
+                outputs.append(self.compact_comb.view(self.rows, 16))
             else:
                 outputs.append(self.non_status[idx])
         return outputs
@@ -1481,6 +1492,7 @@ class _LayerGeometryBinding:
     status_slab_owner: torch.Tensor | None = None
     direct_live_ssm: bool = False
     direct_prev_bank: _OutputBank | None = None
+    compact_mhc_exit: bool = False
 
     def close(self) -> None:
         self.runner.close()
@@ -1542,6 +1554,7 @@ class MegaKernelTorchSession:
         self.dense_tp = bool(getattr(config, "dense_tp", False))
         self.zero_copy_kda_entry = bool(getattr(config, "zero_copy_kda_entry", False))
         self.compact_mhc_boundary = bool(getattr(config, "compact_mhc_boundary", False))
+        self.compact_mhc_exit_static = bool(getattr(config, "compact_mhc_exit_static", False))
         self.stage_limit = stage_limit
         self.protocol = protocol
         compute_dev = config.compute_device if config.compute_device is not None else config.control_device
@@ -1695,6 +1708,37 @@ class MegaKernelTorchSession:
         )
         return self._groups
 
+    def _can_use_static_compact_mhc_exit(self, rows: int, compact_mhc_exit: bool) -> bool:
+        """Return True iff static compact outputs[17..18] are valid for the C++ kernel contract."""
+        return bool(compact_mhc_exit) and rows > 1 and bool(self.config.native_shared)
+
+    @staticmethod
+    def _binding_cache_key(
+        rows: int,
+        stream_ptr: int,
+        *,
+        live_conv_state: torch.Tensor | None = None,
+        live_recurrent_state: torch.Tensor | None = None,
+        state_indices: torch.Tensor | None = None,
+        direct_prev_ptr: int = 0,
+        compact_mhc_exit: bool = False,
+    ) -> tuple[Any, ...]:
+        """Build a binding cache key that separates compact and non-compact mHC exit layouts."""
+        if live_conv_state is not None:
+            assert live_recurrent_state is not None and state_indices is not None
+            base_key: tuple[Any, ...] = (
+                rows,
+                stream_ptr,
+                int(live_conv_state.data_ptr()),
+                int(live_recurrent_state.data_ptr()),
+                int(state_indices.data_ptr()),
+                direct_prev_ptr,
+            )
+            return (*base_key, True) if compact_mhc_exit else base_key
+        if compact_mhc_exit:
+            return (rows, stream_ptr, direct_prev_ptr, True)
+        return (rows, stream_ptr, direct_prev_ptr) if direct_prev_ptr else (rows, stream_ptr)
+
     def _build_binding(
         self,
         rows: int,
@@ -1704,6 +1748,7 @@ class MegaKernelTorchSession:
         live_recurrent_state: torch.Tensor | None = None,
         state_indices: torch.Tensor | None = None,
         direct_prev_bank: _OutputBank | None = None,
+        compact_mhc_exit: bool = False,
     ) -> _LayerGeometryBinding:
         """Allocate or bind per-layer inputs, outputs, and repeatable runner for a fixed row geometry and stream."""
         if self._static_weights is None or self._attrs is None or self._int_attrs is None or self._float_attrs is None:
@@ -1729,19 +1774,12 @@ class MegaKernelTorchSession:
             if direct_prev_bank.rows != rows or direct_prev_bank.device != self.device:
                 raise ValueError("direct_prev_bank geometry or device mismatch")
         direct_prev_ptr = int(direct_prev_bank.non_status[15].data_ptr()) if direct_prev_bank is not None else 0
+        use_compact_exit = self._can_use_static_compact_mhc_exit(rows, compact_mhc_exit)
         if use_direct:
             assert live_conv_state is not None and live_recurrent_state is not None and state_indices is not None
             prov_conv = live_conv_state
             prov_rec = live_recurrent_state
             bound_state_indices = state_indices
-            cache_key: tuple[Any, ...] = (
-                rows,
-                stream_ptr,
-                int(live_conv_state.data_ptr()),
-                int(live_recurrent_state.data_ptr()),
-                int(state_indices.data_ptr()),
-                direct_prev_ptr,
-            )
         else:
             if self._prov_conv_pool is not None and self._prov_rec_pool is not None and rows <= self._prov_pool_rows:
                 prov_conv = self._prov_conv_pool[:rows]
@@ -1750,11 +1788,19 @@ class MegaKernelTorchSession:
                 prov_conv = aligned_empty((rows, 3, self.heads_per_shard * 384), torch.bfloat16, self.device)
                 prov_rec = aligned_empty((rows, self.heads_per_shard, 128, 128), torch.float32, self.device)
             bound_state_indices = bucket.shared_inputs["state_indices"]
-            cache_key = (rows, stream_ptr, direct_prev_ptr) if direct_prev_ptr else (rows, stream_ptr)
+        cache_key = self._binding_cache_key(
+            rows,
+            stream_ptr,
+            live_conv_state=live_conv_state,
+            live_recurrent_state=live_recurrent_state,
+            state_indices=state_indices,
+            direct_prev_ptr=direct_prev_ptr,
+            compact_mhc_exit=use_compact_exit,
+        )
         status_buffers, status_slab_slice, status_slab_owner = bucket.alloc_status_buffers(
             max(1, len(self.pool._sessions))
         )
-        outputs = bank.build_outputs_list(status_buffers)
+        outputs = bank.build_outputs_list(status_buffers, compact_mhc_exit=use_compact_exit)
         inputs: dict[str, Any] = {name: None for name in MC2_INPUT_NAMES}
         inputs.update(self._static_weights)
         if direct_prev_bank is not None:
@@ -1827,6 +1873,7 @@ class MegaKernelTorchSession:
             status_slab_owner=status_slab_owner,
             direct_live_ssm=use_direct,
             direct_prev_bank=direct_prev_bank,
+            compact_mhc_exit=use_compact_exit,
         )
         self._bindings[cache_key] = binding
         return binding
@@ -1840,6 +1887,7 @@ class MegaKernelTorchSession:
         live_recurrent_state: torch.Tensor | None = None,
         state_indices: torch.Tensor | None = None,
         direct_prev_bank: _OutputBank | None = None,
+        compact_mhc_exit: bool = False,
     ) -> _LayerGeometryBinding:
         self._check_epoch_and_groups()
         if stream is None:
@@ -1852,16 +1900,16 @@ class MegaKernelTorchSession:
                 raise ValueError(
                     "live_conv_state, live_recurrent_state, and state_indices must all be provided together"
                 )
-            key: tuple[Any, ...] = (
-                rows,
-                stream_ptr,
-                int(live_conv_state.data_ptr()),
-                int(live_recurrent_state.data_ptr()),
-                int(state_indices.data_ptr()),
-                direct_prev_ptr,
-            )
-        else:
-            key = (rows, stream_ptr, direct_prev_ptr) if direct_prev_ptr else bucket_key
+        use_compact_exit = self._can_use_static_compact_mhc_exit(rows, compact_mhc_exit)
+        key = self._binding_cache_key(
+            rows,
+            stream_ptr,
+            live_conv_state=live_conv_state,
+            live_recurrent_state=live_recurrent_state,
+            state_indices=state_indices,
+            direct_prev_ptr=direct_prev_ptr,
+            compact_mhc_exit=use_compact_exit,
+        )
         binding = self._bindings.get(key)
         if binding is not None:
             self._bindings.move_to_end(key)
@@ -1874,6 +1922,7 @@ class MegaKernelTorchSession:
             live_recurrent_state=live_recurrent_state,
             state_indices=state_indices,
             direct_prev_bank=direct_prev_bank,
+            compact_mhc_exit=use_compact_exit,
         )
 
     def reserve_state_pools(self, max_rows: int) -> None:
@@ -2050,8 +2099,8 @@ class MegaKernelTorchSession:
         if tokens_per_req == 1:
             override_inputs: list[Any] | None = None
             override_outputs: list[torch.Tensor] | None = None
-            compact_exit_active = False
-            if compact_mhc_exit and not skip_output_compact and callable(self._op):
+            compact_exit_active = bool(binding.compact_mhc_exit)
+            if not compact_exit_active and compact_mhc_exit and not skip_output_compact and callable(self._op):
                 compact_post_2d = bank.compact_post.view(rows, 4)
                 compact_comb_2d = bank.compact_comb.view(rows, 16)
                 if (
@@ -2174,13 +2223,13 @@ class MegaKernelTorchSession:
                 _ = out[37].detach().cpu()
             output = out[37]
             ffn_residual = out[15].view(rows, 4, 4096)
-            if skip_output_compact:
-                out_post = out[17][:, :4].unsqueeze(-1)
-                out_comb = out[18][:, :16].unflatten(1, (4, 4))
-            elif compact_exit_active:
+            if compact_exit_active:
                 # Kernel wrote directly to contiguous bank.compact_post / bank.compact_comb.
                 out_post = bank.compact_post
                 out_comb = bank.compact_comb
+            elif skip_output_compact:
+                out_post = out[17][:, :4].unsqueeze(-1)
+                out_comb = out[18][:, :16].unflatten(1, (4, 4))
             else:
                 if rows > 1:
                     bank.compact_post.reshape(rows, 4).copy_(out[17][:, :4])

@@ -704,8 +704,9 @@ def bootstrap(runner: Any, config_path: str):
         if fuse_dense_kda_layers and not routed_moe_tp:
             raise ValueError("fuse_dense_kda_layers=True requires routed_moe_tp=True")
         pack_v6_nz_weights = _opt_bool(cfg, "pack_v6_nz_weights", False)
-        zero_copy_kda_entry = _opt_bool(cfg, "zero_copy_kda_entry", routed_moe_tp)
-        compact_mhc_boundary = _opt_bool(cfg, "compact_mhc_boundary", pack_v6_nz_weights)
+        zero_copy_kda_entry = _opt_bool(cfg, "zero_copy_kda_entry", False)
+        compact_mhc_boundary = _opt_bool(cfg, "compact_mhc_boundary", False)
+        compact_mhc_exit_static = _opt_bool(cfg, "compact_mhc_exit_static", True)
         skip_singleton_ep_groups = _opt_bool(
             cfg,
             "skip_singleton_ep_groups",
@@ -801,12 +802,14 @@ def bootstrap(runner: Any, config_path: str):
         if routed_moe_tp and rank == 0:
             logger.info(
                 "MegaKernel routed_moe_tp enabled (TP=%d, W_tp=%d, ep_world=1, hybrid_ep_to_tp=%s, "
-                "skip_unused_diag_outputs=%s, zero_copy_kda_exit=%s, replicate_shared_experts=False).",
+                "skip_unused_diag_outputs=%s, zero_copy_kda_exit=%s, compact_mhc_exit_static=%s, "
+                "replicate_shared_experts=False).",
                 tp_size,
                 2048 // tp_size,
                 hybrid_ep_to_tp,
                 skip_unused_diag_outputs,
                 zero_copy_kda_exit,
+                compact_mhc_exit_static,
             )
         if expert_interleave and rank == 0:
             logger.info(
@@ -1317,6 +1320,7 @@ def bootstrap(runner: Any, config_path: str):
             stub_unused_diag_outputs=stub_unused_diag_outputs,
             zero_copy_kda_entry=zero_copy_kda_entry,
             compact_mhc_boundary=compact_mhc_boundary,
+            compact_mhc_exit_static=compact_mhc_exit_static,
         )
         epoch = manifest["model_digest"] + ":" + str(layer.layer_idx)
         session = create_torch_session(
@@ -2143,6 +2147,7 @@ def bootstrap(runner: Any, config_path: str):
             zero_copy_kda_exit=zero_copy_kda_exit,
             zero_copy_kda_entry=zero_copy_kda_entry,
             compact_mhc_boundary=compact_mhc_boundary,
+            compact_mhc_exit_static=compact_mhc_exit_static,
             share_kda_state_indices=share_kda_state_indices,
         )
         controller.install()

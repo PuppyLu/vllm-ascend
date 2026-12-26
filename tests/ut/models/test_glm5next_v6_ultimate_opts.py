@@ -841,3 +841,237 @@ def test_t2_6_lmhead_nz_and_model_runner_static_buffers_and_harness():
     assert '"pack_v6_nz_weights": true' in sh_text
     assert '"fuse_dense_kda_layers": true' in sh_text
     assert '"reuse_output_banks_across_buckets": true' in sh_text
+
+
+# ---------------------------------------------------------------------------
+# 8. v6.3 Patch L (P5 / 3A): Static compact_mhc_exit in _PreparedCppRunner
+# ---------------------------------------------------------------------------
+
+
+def test_patch_l_static_compact_mhc_exit_graph_plan_and_defaults(tmp_path: Path, monkeypatch):
+    """Verify Patch L binds compact_mhc_exit statically only on non-direct, non-final KDA->MLA exits at rows > 1."""
+    import hashlib
+
+    header = tmp_path / "aclnn_header.h"
+    header.write_text("// stub\n", encoding="utf-8")
+    header_sha = hashlib.sha256(header.read_bytes()).hexdigest()
+    abi = _ABI.ReviewedAbi(header_sha, _ABI.NATIVE_SHARED_PROTOCOL, 64, 1024, True, True, 50)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 16)
+    ctrl_rounds = _COLLECTIVES.admission_control(1, 16, True, routed_moe_tp=True, skip_unused_diag_outputs=True)
+
+    class _FakeHandle:
+        def __init__(self, outputs):
+            self._outputs = outputs
+            self.run_calls = 0
+
+        def validate_bindings(self):
+            return None
+
+        def run(self):
+            self.run_calls += 1
+            for sidx in _ABI.STATUS_OUTPUT_INDICES:
+                self._outputs[sidx].zero_()
+            self._outputs[37].fill_(2.0)
+            self._outputs[15].fill_(1.0)
+            self._outputs[17].fill_(0.5)
+            self._outputs[18].fill_(0.25)
+            return self._outputs
+
+        def close(self):
+            return None
+
+        def workspace(self):
+            return None
+
+    def _forbid_op(*args):
+        raise AssertionError("dynamic self._op fallback must not run for static compact_mhc_exit")
+
+    attrs = {
+        name: (28 if name == "stage_limit" else 1 if name in _ABI.INT_ATTR_NAMES else 1e-6) for name in _ABI.ATTR_NAMES
+    }
+    static_weights = {name: None for name in _ABI.MODEL_FIELDS}
+    pool = _SESSION.SharedStepBufferPool("cpu", reuse_output_banks_across_buckets=True, stub_unused_diag_outputs=True)
+
+    # KDA layers [0, 1, 2, 4, 5, 44] with num_hidden_layers=45 -> layers 2 and 5 are KDA->Native-MLA exits.
+    kda_indices = [0, 1, 2, 4, 5, 44]
+    layer_entries = []
+    for ordinal, lid in enumerate(kda_indices):
+        cfg = _SESSION.Mc2SessionConfig(
+            opapi_path="/tmp/fake.so",
+            generated_header_path=str(header),
+            reviewed_abi=abi,
+            heads_per_shard=4,
+            model_num_heads=64,
+            local_head_range=(0, 4),
+            control_group="ctrl",
+            tp_group="tp",
+            ep_group=None,
+            control_device="cpu",
+            tp_algorithm="AllReduce=level0:fullmesh",
+            ep_algorithm="AlltoAll=level0:fullmesh",
+            expert_shard_digests=("a" * 64,) * 16,
+            padding_supported=True,
+            shared_tp_sharded=True,
+            native_shared=True,
+            repeatable_executor=True,
+            tp_group_name="tp_dom",
+            ep_group_name="routed_tp_unused_ep_r0",
+            ep_rank=0,
+            propagation_rounds=ctrl_rounds,
+            generated_header_sha256=header_sha,
+            compute_device="cpu",
+            routed_moe_tp=True,
+            skip_unused_diag_outputs=True,
+            compact_mhc_exit_static=True,
+        )
+        sess = _SESSION.MegaKernelTorchSession(
+            cfg,
+            lambda lid=lid: f"epoch:{lid}",
+            op=_forbid_op,
+            prepare_fn=lambda inp, out, *r: _FakeHandle(out),
+            layer_idx=lid,
+            layer_ordinal=ordinal,
+            static_weights=static_weights,
+            attrs=attrs,
+            buffer_pool=pool,
+        )
+        kv = (
+            _ABI.aligned_empty((16, 3, 4 * 384), torch.bfloat16, "cpu"),
+            _ABI.aligned_empty((16, 4, 128, 128), torch.float32, "cpu"),
+        )
+        attn = SimpleNamespace(
+            local_num_heads=4,
+            kv_cache=kv,
+            _conv_state_dim_first=False,
+            pcp_size=1,
+            projection_tp=None,
+            use_recoverssm=False,
+            prefix=f"model.layers.{lid}.self_attn",
+        )
+        layer = SimpleNamespace(
+            layer_idx=lid,
+            num_hidden_layers=45,
+            layer_kind="kda",
+            _mlp_is_moe=True,
+            mhc=True,
+            is_mtp_layer=False,
+            is_sequence_parallel=False,
+            self_attn=attn,
+            mlp=SimpleNamespace(enable_eplb=False),
+        )
+        backend = SimpleNamespace(session=sess, validate_static_once=lambda lyr: None)
+        layer_entries.append((layer, backend))
+
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class _Desc:
+        cg_mode: object
+        num_reqs: int
+        uniform_token_count: int
+        num_tokens: int
+
+    @dataclass(frozen=True)
+    class _Mode:
+        name: str
+
+    stream = SimpleNamespace(npu_stream=303, synchronize=lambda: None)
+    fake_npu = SimpleNamespace(current_stream=lambda dev: stream, is_current_stream_capturing=lambda: True)
+    desc_8 = _Desc(cg_mode=_Mode("FULL"), num_reqs=8, uniform_token_count=1, num_tokens=8)
+    desc_1 = _Desc(cg_mode=_Mode("FULL"), num_reqs=1, uniform_token_count=1, num_tokens=1)
+
+    with (
+        patch.object(torch, "npu", fake_npu, create=True),
+        patch.object(torch.distributed, "all_reduce", side_effect=lambda *a, **k: None),
+    ):
+        controller = _GRAPH.MegaKernelGraphController(
+            runner=SimpleNamespace(vllm_config=None, kv_cache_config=None, model=None),
+            gate=SimpleNamespace(),
+            coordinator=SimpleNamespace(),
+            pool=pool,
+            layer_entries=layer_entries,
+            abi=abi,
+            world=16,
+            control_device="cpu",
+            control_group="ctrl",
+            manager_cls=object,
+        )
+        assert controller.compact_mhc_exit_static is True
+        assert controller.zero_copy_kda_entry is False
+        assert controller.compact_mhc_boundary is False
+
+        plan8 = controller.prepare_capture_plan(desc_8, stream)
+        assert plan8 is not None
+        for lid in kda_indices:
+            b = plan8.layer_bindings[lid]
+            assert isinstance(b.runner, _SESSION._PreparedCppRunner)
+            if lid in (2, 5):
+                assert b.compact_mhc_exit is True
+                assert tuple(b.outputs[17].shape) == (8, 4)
+                assert tuple(b.outputs[18].shape) == (8, 16)
+                assert b.outputs[17].data_ptr() == b.bank.compact_post.data_ptr()
+                assert b.outputs[18].data_ptr() == b.bank.compact_comb.data_ptr()
+            else:
+                assert b.compact_mhc_exit is False
+                assert tuple(b.outputs[17].shape) == (8, 128)
+                assert tuple(b.outputs[18].shape) == (8, 128)
+
+        # Execute layer 2's statically bound compact exit through _PreparedCppRunner (0 self._op calls).
+        l2_layer, l2_backend = layer_entries[2]
+        b2 = plan8.layer_bindings[2]
+        slots = torch.arange(8, dtype=torch.int64)
+        out_h, out_r, out_p, out_c = l2_backend.session.forward_layer_graph(
+            binding=b2,
+            hidden_states=torch.ones((8, 4096), dtype=torch.bfloat16),
+            residual=torch.ones((8, 4, 4096), dtype=torch.bfloat16),
+            post=torch.ones((8, 4, 1), dtype=torch.float32),
+            comb=torch.ones((8, 4, 4), dtype=torch.float32),
+            conv_state=l2_layer.self_attn.kv_cache[0],
+            recurrent_state=l2_layer.self_attn.kv_cache[1],
+            conv_slots_i64=slots,
+            rec_slots_i64=slots,
+            is_first_layer=False,
+            reset_status=False,
+            skip_output_compact=False,
+        )
+        assert b2.runner._handle.run_calls == 1
+        assert out_p.data_ptr() == b2.bank.compact_post.data_ptr() and out_p.is_contiguous()
+        assert out_c.data_ptr() == b2.bank.compact_comb.data_ptr() and out_c.is_contiguous()
+        assert (
+            torch.all(out_p == 0.5) and torch.all(out_c == 0.25) and torch.all(out_h == 2.0) and torch.all(out_r == 1.0)
+        )
+
+        # Verify rows == 1 keeps all bindings non-compact.
+        plan1 = controller.prepare_capture_plan(desc_1, stream)
+        assert plan1 is not None
+        for lid in kda_indices:
+            assert plan1.layer_bindings[lid].compact_mhc_exit is False
+            assert tuple(plan1.layer_bindings[lid].outputs[17].shape) == (1, 128)
+
+        # Verify opt-out compact_mhc_exit_static=False keeps all layers non-compact at rows=8.
+        controller_off = _GRAPH.MegaKernelGraphController(
+            runner=SimpleNamespace(vllm_config=None, kv_cache_config=None, model=None),
+            gate=SimpleNamespace(),
+            coordinator=SimpleNamespace(),
+            pool=pool,
+            layer_entries=layer_entries,
+            abi=abi,
+            world=16,
+            control_device="cpu",
+            control_group="ctrl",
+            manager_cls=object,
+            compact_mhc_exit_static=False,
+        )
+        plan8_off = controller_off.prepare_capture_plan(desc_8, stream)
+        assert plan8_off is not None
+        for lid in kda_indices:
+            assert plan8_off.layer_bindings[lid].compact_mhc_exit is False
+            assert tuple(plan8_off.layer_bindings[lid].outputs[17].shape) == (8, 128)
+        # Non-compact and compact bindings on layer 2 do not alias!
+        assert plan8_off.layer_bindings[2] is not plan8.layer_bindings[2]
+
+    # Verify bootstrap defaults keep zero_copy_kda_entry/compact_mhc_boundary OFF and compact_mhc_exit_static ON.
+    boot_src = (_REPO_ROOT / "vllm_ascend/models/glm5next/mega_kernel_bootstrap.py").read_text(encoding="utf-8")
+    assert '_opt_bool(cfg, "zero_copy_kda_entry", False)' in boot_src
+    assert '_opt_bool(cfg, "compact_mhc_boundary", False)' in boot_src
+    assert '_opt_bool(cfg, "compact_mhc_exit_static", True)' in boot_src

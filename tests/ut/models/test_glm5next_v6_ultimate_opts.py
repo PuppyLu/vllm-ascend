@@ -796,6 +796,40 @@ def test_t2_5_fast_topp_128_exact_equivalence_short_circuit_fallback_and_mixed(d
     assert fallback_calls == 0
     assert torch.equal(out_kp, ref_kp)
 
+    # (d2) Pure no-op batch (p >= 1.0 and no active top_k): 0 fallback calls, returns logits unchanged
+    fallback_calls = 0
+    p_one = torch.ones((4,), dtype=torch.float32)
+    k_noop = torch.tensor([-1, 0, vocab, vocab + 16], dtype=torch.int32)
+    out_noop = topp_mod.apply_top_k_top_p_fast_128(logits, k_noop, p_one, fallback_fn=_counting_fallback)
+    assert fallback_calls == 0
+    assert out_noop is logits
+
+    # Scalar p >= 1.0 with k=None also exits with 0 fallback calls
+    out_scalar_noop = topp_mod.apply_top_k_top_p_fast_128(logits, None, 1.0, fallback_fn=_counting_fallback)
+    assert fallback_calls == 0
+    assert out_scalar_noop is logits
+
+    # (d3) Mixed hit + no-op batch: 0 fallback calls, hit rows masked, no-op rows untouched
+    fallback_calls = 0
+    p_hit_noop = torch.tensor([0.95, 1.0], dtype=torch.float32)
+    out_hit_noop = topp_mod.apply_top_k_top_p_fast_128(logits[:2], None, p_hit_noop, fallback_fn=_counting_fallback)
+    ref_hit_noop = ref_fn(logits[:2], None, p_hit_noop)
+    assert fallback_calls == 0
+    assert torch.equal(out_hit_noop, ref_hit_noop)
+
+    # (d4) Mixed miss + no-op batch: fallback only runs on the single miss row
+    fallback_rows: list[int] = []
+
+    def _tracking_fallback(x, kk, pp):
+        fallback_rows.append(int(x.shape[0]))
+        return ref_fn(x, kk, pp)
+
+    p_miss_noop = torch.tensor([0.95, 1.0], dtype=torch.float32)
+    out_miss_noop = topp_mod.apply_top_k_top_p_fast_128(logits[2:], None, p_miss_noop, fallback_fn=_tracking_fallback)
+    ref_miss_noop = ref_fn(logits[2:], None, p_miss_noop)
+    assert fallback_rows == [1]
+    assert torch.equal(out_miss_noop, ref_miss_noop)
+
     # (e) Env gate VLLM_ASCEND_FAST_TOPP_128=0 cleanly bypasses fast path
     with patch.dict(os.environ, {"VLLM_ASCEND_FAST_TOPP_128": "0"}):
         assert not topp_mod.is_fast_topp_128_enabled()

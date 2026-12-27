@@ -73,6 +73,8 @@ def apply_top_k_top_p_fast_128(
     batch_size, vocab_size = int(logits.shape[0]), int(logits.shape[1])
     if batch_size == 0 or vocab_size <= top_k_fast:
         return fallback_fn(logits, k, p)  # type: ignore[arg-type]
+    if isinstance(p, (int, float)) and p >= 1.0 and (k is None or (isinstance(k, int) and (k <= 0 or k >= vocab_size))):
+        return logits
 
     device = logits.device
     p_row = _as_1d_row_tensor(p, batch_size, dtype=torch.float32, device=device)
@@ -117,12 +119,31 @@ def apply_top_k_top_p_fast_128(
     top_mass = top_cum[:, -1]
 
     p_active = (p_row > 0.0) & (p_row < 1.0)
+    # Rows with p >= 1.0 and no active top_k are mathematical no-ops; skip full-vocab sort fallback.
+    row_noop = (p_row >= 1.0) & (~has_small_k) & (~has_large_k)
     # A row short-circuits iff top_k <= 128 OR (no top_k > 128 AND top_p < 1.0 AND top_128 mass covers p).
-    # For rows with p >= 1.0 and no small top_k, fallback is a no-op / full vocab, so keep exact fallback.
     hit = (~has_large_k) & has_mass & (has_small_k | (p_active & (top_mass >= (p_row + mass_eps))))
+    miss = (~hit) & (~row_noop)
 
-    if not bool(hit.any().item()):
-        return fallback_fn(logits, k, p)  # type: ignore[arg-type]
+    # Single fused D2H transfer (avoids extra stream syncs vs separate .item() calls).
+    all_noop, any_noop, any_hit, all_hit, any_miss = torch.stack(
+        [row_noop.all(), row_noop.any(), hit.any(), hit.all(), miss.any()]
+    ).tolist()
+
+    if all_noop:
+        return logits
+
+    if not any_hit:
+        if not any_noop:
+            return fallback_fn(logits, k, p)  # type: ignore[arg-type]
+        miss_idx = torch.nonzero(miss, as_tuple=False).squeeze(-1)
+        miss_logits_in = torch.index_select(logits, 0, miss_idx)
+        k_miss = torch.index_select(k, 0, miss_idx) if isinstance(k, torch.Tensor) and k.ndim > 0 else k
+        p_miss = torch.index_select(p, 0, miss_idx) if isinstance(p, torch.Tensor) and p.ndim > 0 else p
+        miss_logits_out = fallback_fn(miss_logits_in, k_miss, p_miss)  # type: ignore[arg-type]
+        out = logits.clone()
+        out.index_copy_(0, miss_idx, miss_logits_out.to(out.dtype))
+        return out
 
     # Exact vLLM top_p inclusion rule (matches apply_top_k_top_p_pytorch):
     # keep rank j iff j == 0 or sum_{i < j} prob_i < p (and rank < k if top_k active).
@@ -131,7 +152,7 @@ def apply_top_k_top_p_fast_128(
     keep_mask = valid_k_mask & keep_top_p
     top_vals_kept = torch.where(keep_mask, top_vals, torch.full_like(top_vals, float("-inf")))
 
-    if bool(hit.all().item()):
+    if all_hit:
         out = torch.full_like(logits, float("-inf"))
         out.scatter_(1, top_ids, top_vals_kept)
         setattr(
@@ -147,16 +168,20 @@ def apply_top_k_top_p_fast_128(
         )
         return out
 
-    # Mixed batch: scatter exact hit rows and delegate only miss rows to exact fallback.
-    miss_idx = torch.nonzero(~hit, as_tuple=False).squeeze(-1)
-    miss_logits_in = torch.index_select(logits, 0, miss_idx)
-    k_miss = torch.index_select(k, 0, miss_idx) if isinstance(k, torch.Tensor) and k.ndim > 0 else k
-    p_miss = torch.index_select(p, 0, miss_idx) if isinstance(p, torch.Tensor) and p.ndim > 0 else p
-    miss_logits_out = fallback_fn(miss_logits_in, k_miss, p_miss)  # type: ignore[arg-type]
+    # Mixed batch: keep no-op rows untouched, scatter exact hit rows, and delegate only miss rows.
+    out = logits.clone()
+    hit_idx = torch.nonzero(hit, as_tuple=False).squeeze(-1)
+    hit_out = torch.full((int(hit_idx.numel()), vocab_size), float("-inf"), dtype=logits.dtype, device=device)
+    hit_out.scatter_(1, torch.index_select(top_ids, 0, hit_idx), torch.index_select(top_vals_kept, 0, hit_idx))
+    out.index_copy_(0, hit_idx, hit_out)
 
-    out = torch.full_like(logits, float("-inf"))
-    out.scatter_(1, top_ids, top_vals_kept)
-    out.index_copy_(0, miss_idx, miss_logits_out.to(out.dtype))
+    if any_miss:
+        miss_idx = torch.nonzero(miss, as_tuple=False).squeeze(-1)
+        miss_logits_in = torch.index_select(logits, 0, miss_idx)
+        k_miss = torch.index_select(k, 0, miss_idx) if isinstance(k, torch.Tensor) and k.ndim > 0 else k
+        p_miss = torch.index_select(p, 0, miss_idx) if isinstance(p, torch.Tensor) and p.ndim > 0 else p
+        miss_logits_out = fallback_fn(miss_logits_in, k_miss, p_miss)  # type: ignore[arg-type]
+        out.index_copy_(0, miss_idx, miss_logits_out.to(out.dtype))
     return out
 
 

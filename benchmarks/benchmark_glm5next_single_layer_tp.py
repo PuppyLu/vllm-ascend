@@ -702,6 +702,10 @@ def _load_real_single_layer_weights(
     from vllm_ascend.models.glm5next.model import Glm5NextForConditionalGeneration
 
     index_path = model_dir / "model.safetensors.index.json"
+    if not index_path.is_file():
+        alt_index = model_dir / "quant_model_weights.safetensors.index.json"
+        if alt_index.is_file():
+            index_path = alt_index
     if index_path.is_file():
         weight_map = json.loads(index_path.read_text(encoding="utf-8"))["weight_map"]
     else:
@@ -1204,30 +1208,38 @@ def _benchmark_one_layer(
                 assert capture_stream is not None
                 # Arm 1: Native TP ACLGraph capture
                 native_graph = torch.npu.NPUGraph()
-                with (
-                    torch.inference_mode(),
-                    set_ascend_forward_context(
+                with torch.inference_mode():
+                    # 2 warmups on capture_stream before graph capture (matches vLLM ACLGraph runner)
+                    for _ in range(2):
+                        with (
+                            set_ascend_forward_context(
+                                attn_meta,
+                                vllm_config,
+                                num_tokens=rows,
+                                num_actual_tokens=rows,
+                                aclgraph_runtime_mode=CUDAGraphMode.FULL,
+                                model_instance=dummy_model,
+                            ),
+                            torch.npu.stream(capture_stream),
+                        ):
+                            layer(positions, hidden, residual, post, comb)
+                    capture_stream.synchronize()
+                    dist.barrier(group=control_group)
+                    with set_ascend_forward_context(
                         attn_meta,
                         vllm_config,
                         num_tokens=rows,
                         num_actual_tokens=rows,
                         aclgraph_runtime_mode=CUDAGraphMode.FULL,
                         model_instance=dummy_model,
-                    ),
-                ):
-                    # 2 warmups on capture_stream before graph capture (matches vLLM ACLGraph runner)
-                    with torch.npu.stream(capture_stream):
-                        for _ in range(2):
-                            layer(positions, hidden, residual, post, comb)
-                    capture_stream.synchronize()
-                    dist.barrier(group=control_group)
-                    fwd_ctx = get_forward_context()
-                    fwd_ctx.capturing = True
-                    try:
-                        with torch.npu.graph(native_graph, stream=capture_stream):
-                            _native_out = layer(positions, hidden, residual, post, comb)
-                    finally:
-                        fwd_ctx.capturing = False
+                    ):
+                        fwd_ctx = get_forward_context()
+                        fwd_ctx.capturing = True
+                        try:
+                            with torch.npu.graph(native_graph, stream=capture_stream):
+                                _native_out = layer(positions, hidden, residual, post, comb)
+                        finally:
+                            fwd_ctx.capturing = False
                 capture_stream.synchronize()
                 torch.npu.synchronize(device)
                 native_med, native_p90 = _measure_callable(
@@ -1453,9 +1465,11 @@ def main(argv: list[str] | None = None) -> int:
     from vllm_ascend.ascend_forward_context import set_mc2_mask, set_mc2_tokens_capacity
     from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
     from vllm_ascend.models.glm5next.model import Glm5NextDecoderLayer
-    from vllm_ascend.utils import adapt_patch, register_ascend_customop
+    from vllm_ascend.utils import adapt_patch, enable_custom_op, register_ascend_customop
 
+    torch.npu.config.allow_internal_format = True
     torch.npu.set_device(local_rank)
+    enable_custom_op()
     device = torch.device("npu", local_rank)
 
     # Resolve model & quant configs

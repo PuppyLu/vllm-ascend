@@ -27,7 +27,10 @@ def test_parse_args_defaults_and_layer_kinds():
     assert args.layers == "moe,dense"
     assert args.mode == "graph"
     assert args.route_pattern == "uniform"
+    assert args.linear_num_heads == 0
     assert args.pack_v6_nz_weights is False
+    assert args.tp_algorithm == "AllReduce=level0:fullmesh"
+    assert args.ep_algorithm == "AlltoAll=level0:fullmesh;level1:pairwise"
     assert _MOD.parse_layer_kinds(args.layers) == ["moe", "dense"]
     assert _MOD.parse_layer_kinds("dense, moe, dense") == ["dense", "moe"]
 
@@ -41,8 +44,10 @@ def test_resolve_dense_intermediate_size_tp_rules():
     assert _MOD.resolve_dense_intermediate_size(16, 0) == 12288
     assert _MOD.resolve_dense_intermediate_size(8, 0) == 12288
     assert _MOD.resolve_dense_intermediate_size(2, 0, from_checkpoint=False) == 4096
+    assert _MOD.resolve_dense_intermediate_size(2, 1536, from_checkpoint=False) == 1536
     assert _MOD.resolve_dense_intermediate_size(4, 0, from_checkpoint=False) == 8192
     assert _MOD.resolve_dense_intermediate_size(2, 2048) == 2048
+    assert _MOD.resolve_dense_intermediate_size(2, 0, from_checkpoint=False, default_width=1500) == 1280
     assert _MOD.resolve_dense_intermediate_size(4, 0, from_checkpoint=False, default_width=12288) == 8192
     assert _MOD.resolve_dense_intermediate_size(16, 0, from_checkpoint=True, default_width=8192) == 8192
 
@@ -52,6 +57,25 @@ def test_resolve_dense_intermediate_size_tp_rules():
         _MOD.resolve_dense_intermediate_size(16, 1000)
     with pytest.raises(ValueError, match="128..2048"):
         _MOD.resolve_dense_intermediate_size(2, 12288)
+
+
+def test_resolve_linear_num_heads_tp_rules():
+    assert _MOD.resolve_linear_num_heads(16, 0) == 64
+    assert _MOD.resolve_linear_num_heads(8, 0) == 64
+    assert _MOD.resolve_linear_num_heads(2, 0) == 64
+    assert _MOD.resolve_linear_num_heads(2, 8) == 8  # local_heads=4 (TP16 TILING_KEY=30 geometry)
+    assert _MOD.resolve_linear_num_heads(2, 16) == 16  # local_heads=8 (TP8 TILING_KEY=30 geometry)
+    assert _MOD.resolve_linear_num_heads(2, 32) == 32  # local_heads=16 (TP4 TILING_KEY=30 geometry)
+    assert _MOD.resolve_linear_num_heads(2, 64, from_checkpoint=True, default_heads=64) == 64
+
+    with pytest.raises(ValueError, match=">= 0"):
+        _MOD.resolve_linear_num_heads(2, -8)
+    with pytest.raises(ValueError, match="cannot override checkpoint"):
+        _MOD.resolve_linear_num_heads(2, 8, from_checkpoint=True, default_heads=64)
+    with pytest.raises(ValueError, match="divisible"):
+        _MOD.resolve_linear_num_heads(2, 7)
+    with pytest.raises(ValueError, match="1..64"):
+        _MOD.resolve_linear_num_heads(2, 256)
 
 
 def test_resolve_opapi_and_header_autodetect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -70,13 +94,51 @@ def test_resolve_opapi_and_header_autodetect(tmp_path: Path, monkeypatch: pytest
     assert found_opapi == opapi.resolve()
     assert found_header == header.resolve()
 
+    # Also verify vendors/custom_transformer + include/aclnnop layout used by ops-transformer builds.
+    opp_root = tmp_path / "opp_install"
+    ct_opapi = opp_root / "vendors" / "custom_transformer" / "op_api" / "lib" / "libcust_opapi.so"
+    ct_header = (
+        opp_root
+        / "vendors"
+        / "custom_transformer"
+        / "op_api"
+        / "include"
+        / "aclnnop"
+        / "aclnnInner_megakernel_mhc_kda_moe.h"
+    )
+    ct_opapi.parent.mkdir(parents=True)
+    ct_header.parent.mkdir(parents=True)
+    ct_opapi.write_bytes(b"ELF")
+    ct_header.write_text("// aclnnop header\n", encoding="utf-8")
+
+    monkeypatch.setenv("ASCEND_CUSTOM_OPP_PATH", str(opp_root))
+    found_ct_opapi, found_ct_header = _MOD.resolve_opapi_and_header("", "")
+    assert found_ct_opapi == ct_opapi.resolve()
+    assert found_ct_header == ct_header.resolve()
+
+    # Unrelated custom OPP vendors prepended ahead of custom_transformer must be skipped.
+    other_vendor = tmp_path / "fla_npu_transformer"
+    other_opapi = other_vendor / "op_api" / "lib" / "libcust_opapi.so"
+    other_opapi.parent.mkdir(parents=True)
+    other_opapi.write_bytes(b"ELF")
+    monkeypatch.setenv("ASCEND_CUSTOM_OPP_PATH", f"{other_vendor}:{opp_root}")
+    found_multi_opapi, found_multi_header = _MOD.resolve_opapi_and_header("", "")
+    assert found_multi_opapi == ct_opapi.resolve()
+    assert found_multi_header == ct_header.resolve()
+
 
 def test_synthetic_config_and_quant_description():
-    cfg = _MOD.build_glm5next_text_config_dict(dense_intermediate_size=12288, moe_layer_idx=4, dense_layer_idx=1)
+    cfg = _MOD.build_glm5next_text_config_dict(
+        dense_intermediate_size=12288,
+        moe_layer_idx=4,
+        dense_layer_idx=1,
+        linear_num_heads=8,
+    )
     assert cfg["hidden_size"] == 4096
     assert cfg["n_routed_experts"] == 288
     assert cfg["moe_intermediate_size"] == 2048
     assert cfg["intermediate_size"] == 12288
+    assert cfg["linear_num_heads"] == 8
     assert cfg["layer_types"][1] == "linear_attention"
     assert cfg["layer_types"][4] == "linear_attention"
     assert cfg["mlp_layer_types"][1] == "dense"
@@ -495,7 +557,11 @@ def test_create_vllm_config_applies_mapper_and_empty_additional_config(tmp_path:
     _install_stub_module(monkeypatch, "vllm_ascend.quantization.configs.modelslim_config", ms_mod)
     _install_stub_module(monkeypatch, "vllm_ascend.models.glm5next.model", glm_mod)
 
-    fake_hf_cfg = SimpleNamespace(intermediate_size=12288, to_dict=lambda: {"intermediate_size": 12288})
+    fake_hf_cfg = SimpleNamespace(
+        intermediate_size=1536,
+        linear_num_heads=8,
+        to_dict=lambda: {"intermediate_size": 1536, "linear_num_heads": 8},
+    )
     vc = _MOD._create_vllm_config(
         fake_hf_cfg,
         {"model.language_model.layers.4.mlp.experts.0.gate_proj.weight": "W8A8_DYNAMIC"},
@@ -507,6 +573,8 @@ def test_create_vllm_config_applies_mapper_and_empty_additional_config(tmp_path:
     assert applied_mappers == [mapper_sentinel]
     assert vc.additional_config == {}
     assert vc.device_config.device == "auto"
+    assert vc.model_config.hf_text_config.intermediate_size == 1536
+    assert vc.model_config.hf_text_config.linear_num_heads == 8
     # max_rows=260 rounded up to multiple of tp_size=16 -> 272
     assert vc.scheduler_config.max_num_batched_tokens == 272
     assert init_ascend_called == [vc]

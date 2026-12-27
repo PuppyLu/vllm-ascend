@@ -76,14 +76,22 @@ def load_torch_mla_extension(*, load_module: bool = True):
     """Load the custom MegakernelMhcMlaMoe Torch NPU extension once per worker."""
     global _MLA_EXTENSION_SUPPORTS_TP_WORLD_SIZE, _MLA_EXTENSION_CAPABILITY_DECLARED
     global _MLA_EXTENSION_SUPPORTS_IDX_K_NORM_EPS
-    try:
-        module = importlib.import_module(
-            "cann_ops_transformer_custom.ops.megakernel.megakernel_mhc_mla_moe.megakernel_mhc_mla_moe"
-        )
-    except ImportError:
-        module = importlib.import_module(
-            "cann_ops_transformer_custom.ops.attention.megakernel_mhc_mla_moe.megakernel_mhc_mla_moe"
-        )
+    module = None
+    last_exc: ImportError | None = None
+    for mod_name in (
+        "cann_ops_transformer_custom.ops.megakernel.megakernel_mhc_mla_moe.megakernel_mhc_mla_moe",
+        "cann_ops_transformer_custom.ops.attention.megakernel_mhc_mla_moe.megakernel_mhc_mla_moe",
+        "cann_ops_transformer.ops.megakernel.megakernel_mhc_mla_moe.megakernel_mhc_mla_moe",
+        "cann_ops_transformer.ops.attention.megakernel_mhc_mla_moe.megakernel_mhc_mla_moe",
+    ):
+        try:
+            module = importlib.import_module(mod_name)
+            break
+        except ImportError as exc:
+            last_exc = exc
+    if module is None:
+        assert last_exc is not None
+        raise last_exc
     cpp_mod = module._builder.load() if load_module else None
     op = torch.ops.cann_ops_transformer.megakernel_mhc_mla_moe_out
     prepare_fn = getattr(module, "prepare_megakernel_mhc_mla_moe", None)

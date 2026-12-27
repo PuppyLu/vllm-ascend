@@ -162,21 +162,33 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--linear-num-heads",
+        type=int,
+        default=0,
+        help=(
+            "Override KDA total linear_num_heads for synthetic runs "
+            "(0 = checkpoint value or 64; e.g. --linear-num-heads 8 on TP=2 yields local_heads=4 "
+            "matching TP16 TILING_KEY=30 geometry)."
+        ),
+    )
+    parser.add_argument(
         "--pack-v6-nz-weights",
         action="store_true",
-        help="Enable v6 2D FRACTAL_NZ packing for KDA projections (default: off, matching production optimal config).",
+        help="Enable v6 2D FRACTAL_NZ packing for KDA projections (default: off).",
     )
     parser.add_argument(
         "--tp-algorithm",
         type=str,
-        default="ring",
-        help="HCCL TP algorithm string passed to MegaKernel session (default: ring).",
+        default="AllReduce=level0:fullmesh",
+        help="HCCL TP algorithm string passed to MegaKernel session (default: AllReduce=level0:fullmesh).",
     )
     parser.add_argument(
         "--ep-algorithm",
         type=str,
-        default="fullmesh",
-        help="HCCL EP algorithm string passed to MegaKernel session (default: fullmesh).",
+        default="AlltoAll=level0:fullmesh;level1:pairwise",
+        help=(
+            "HCCL EP algorithm string passed to MegaKernel session (default: AlltoAll=level0:fullmesh;level1:pairwise)."
+        ),
     )
     parser.add_argument(
         "--native-only",
@@ -237,11 +249,52 @@ def resolve_dense_intermediate_size(
             f"{default_width // tp_size} > 2048 at TP={tp_size}; "
             f"MegaKernel dense TP requires TP >= 8 for {default_width}."
         )
-    return min(default_width, 2048 * tp_size)
+    capped = min(default_width, 2048 * tp_size)
+    step = 128 * tp_size
+    return max(step, (capped // step) * step)
+
+
+def resolve_linear_num_heads(
+    tp_size: int,
+    requested: int,
+    *,
+    from_checkpoint: bool = False,
+    default_heads: int = DEFAULT_LINEAR_NUM_HEADS,
+) -> int:
+    if requested < 0:
+        raise ValueError(f"--linear-num-heads must be >= 0, got {requested}")
+    if requested > 0:
+        if from_checkpoint and requested != default_heads:
+            raise ValueError(
+                f"--linear-num-heads={requested} cannot override checkpoint linear_num_heads={default_heads} "
+                "when --load-real-weights is set"
+            )
+        total_heads = requested
+    else:
+        total_heads = default_heads
+    if total_heads % tp_size != 0:
+        raise ValueError(f"linear_num_heads={total_heads} must be divisible by tp_size={tp_size}")
+    local_heads = total_heads // tp_size
+    if not (1 <= local_heads <= 64):
+        raise ValueError(f"per-rank local_heads must be in 1..64; got {total_heads} // {tp_size} = {local_heads}")
+    return total_heads
+
+
+def _find_sibling_megakernel_header(opapi: Path) -> Path | None:
+    cand_headers = [
+        opapi.parent.parent / "include" / "aclnnop" / "aclnnInner_megakernel_mhc_kda_moe.h",
+        opapi.parent.parent / "include" / "aclnn" / "inner" / "aclnnInner_megakernel_mhc_kda_moe.h",
+        opapi.parent.parent / "include" / "aclnnInner_megakernel_mhc_kda_moe.h",
+    ]
+    for cand in cand_headers:
+        if cand.is_file():
+            return cand
+    return None
 
 
 def resolve_opapi_and_header(opapi_path: str, generated_header: str) -> tuple[Path, Path]:
     opapi = Path(opapi_path) if opapi_path else None
+    header = Path(generated_header) if generated_header else None
     if opapi is None:
         candidates: list[Path] = []
         for env_var in ("ASCEND_CUSTOM_OPP_PATH", "ASCEND_OPP_PATH"):
@@ -252,27 +305,32 @@ def resolve_opapi_and_header(opapi_path: str, generated_header: str) -> tuple[Pa
                     continue
                 base = Path(entry)
                 candidates.append(base / "op_api" / "lib" / "libcust_opapi.so")
+                candidates.append(base / "vendors" / "custom_transformer" / "op_api" / "lib" / "libcust_opapi.so")
                 candidates.append(base / "vendors" / "customize" / "op_api" / "lib" / "libcust_opapi.so")
+        # Prefer the vendor package that actually ships the MegaKernel header;
+        # unrelated custom OPP vendors (e.g. fla_npu_transformer) may be prepended
+        # to ASCEND_CUSTOM_OPP_PATH on import and also contain a libcust_opapi.so.
+        first_existing: Path | None = None
         for cand in candidates:
-            if cand.is_file():
-                opapi = cand
+            if not cand.is_file():
+                continue
+            resolved = cand.resolve()
+            if first_existing is None:
+                first_existing = resolved
+            if _find_sibling_megakernel_header(resolved) is not None:
+                opapi = resolved
                 break
+        if opapi is None and header is not None:
+            opapi = first_existing
     if opapi is None or not opapi.is_file():
         raise FileNotFoundError(
-            f"Could not find libcust_opapi.so (checked --opapi-path={opapi_path!r} and ASCEND_*OPP_PATH)."
+            f"Could not find libcust_opapi.so with sibling aclnnInner_megakernel_mhc_kda_moe.h "
+            f"(checked --opapi-path={opapi_path!r} and ASCEND_*OPP_PATH)."
         )
     opapi = opapi.resolve()
 
-    header = Path(generated_header) if generated_header else None
     if header is None:
-        cand_headers = [
-            opapi.parent.parent / "include" / "aclnn" / "inner" / "aclnnInner_megakernel_mhc_kda_moe.h",
-            opapi.parent.parent / "include" / "aclnnInner_megakernel_mhc_kda_moe.h",
-        ]
-        for cand in cand_headers:
-            if cand.is_file():
-                header = cand
-                break
+        header = _find_sibling_megakernel_header(opapi)
     if header is None or not header.is_file():
         raise FileNotFoundError(
             f"Could not find aclnnInner_megakernel_mhc_kda_moe.h "
@@ -287,6 +345,7 @@ def build_glm5next_text_config_dict(
     dense_intermediate_size: int = DEFAULT_DENSE_INTERMEDIATE_SIZE,
     moe_layer_idx: int = DEFAULT_MOE_LAYER_IDX,
     dense_layer_idx: int = DEFAULT_DENSE_LAYER_IDX,
+    linear_num_heads: int = DEFAULT_LINEAR_NUM_HEADS,
 ) -> dict[str, Any]:
     """Build exact GLM-5.3-Flash text config attributes matching production W8A8 checkpoints."""
     total_layers = max(num_hidden_layers, moe_layer_idx + 2, dense_layer_idx + 2)
@@ -321,7 +380,7 @@ def build_glm5next_text_config_dict(
         "hc_mult": 4,
         "hc_eps": 1e-6,
         "hc_sinkhorn_iters": 20,
-        "linear_num_heads": DEFAULT_LINEAR_NUM_HEADS,
+        "linear_num_heads": linear_num_heads,
         "linear_head_dim": DEFAULT_LINEAR_HEAD_DIM,
         "linear_conv_kernel_dim": DEFAULT_CONV_KERNEL,
         "linear_lower_bound": -2.0,
@@ -508,6 +567,11 @@ def _create_vllm_config(
     )
     if getattr(model_cfg.hf_text_config, "intermediate_size", None) != hf_text_config.intermediate_size:
         model_cfg.hf_text_config.intermediate_size = hf_text_config.intermediate_size
+    if (
+        hasattr(hf_text_config, "linear_num_heads")
+        and getattr(model_cfg.hf_text_config, "linear_num_heads", None) != hf_text_config.linear_num_heads
+    ):
+        model_cfg.hf_text_config.linear_num_heads = hf_text_config.linear_num_heads
 
     parallel_cfg = ParallelConfig(
         **_filter_dataclass_kwargs(
@@ -900,6 +964,7 @@ def _build_megakernel_session(
     ep_algorithm: str,
     pack_v6_nz_weights: bool,
     device: torch.device,
+    max_cached_geometries: int = 16,
 ) -> tuple[Any, Any]:
     """Map live layer weights and initialize a repeatable Routed MoE-TP MegaKernel session."""
     from vllm_ascend.models.glm5next.mega_kernel_abi import (
@@ -989,9 +1054,10 @@ def _build_megakernel_session(
     local_shared_width = int(weights["expert_down_weight"].shape[1])
     dummy_digests = ("0" * 64,) * tp_size
     op, prepare_fn = load_torch_mc2_extension()
+    geom_cap = max(16, int(max_cached_geometries))
     pool = SharedStepBufferPool(
         device,
-        max_cached_geometries=16,
+        max_cached_geometries=geom_cap,
         control_device=torch.device("cpu"),
         reuse_output_banks_across_buckets=True,
     )
@@ -1019,7 +1085,7 @@ def _build_megakernel_session(
         repeatable_executor=True,
         sync_per_layer=False,
         defer_state_commit=True,
-        max_cached_geometries=16,
+        max_cached_geometries=geom_cap,
         tp_group_name=tp_name,
         ep_group_name=ep_name,
         ep_rank=0,
@@ -1477,8 +1543,16 @@ def main(argv: list[str] | None = None) -> int:
     if from_ckpt:
         model_dir = Path(args.model_dir).resolve()
         cfg_dict, quant_desc = _load_checkpoint_config_and_quant(model_dir)
+        ckpt_linear_heads = int(cfg_dict.get("linear_num_heads", DEFAULT_LINEAR_NUM_HEADS))
+        linear_heads = resolve_linear_num_heads(
+            world_size,
+            args.linear_num_heads,
+            from_checkpoint=args.load_real_weights,
+            default_heads=ckpt_linear_heads,
+        )
+        cfg_dict = dict(cfg_dict, linear_num_heads=linear_heads)
+        ckpt_dense_inter = int(cfg_dict.get("intermediate_size", DEFAULT_DENSE_INTERMEDIATE_SIZE))
         if "dense" in layer_kinds:
-            ckpt_dense_inter = int(cfg_dict.get("intermediate_size", DEFAULT_DENSE_INTERMEDIATE_SIZE))
             dense_inter = resolve_dense_intermediate_size(
                 world_size,
                 args.dense_intermediate_size,
@@ -1486,9 +1560,12 @@ def main(argv: list[str] | None = None) -> int:
                 default_width=ckpt_dense_inter,
             )
             cfg_dict = dict(cfg_dict, intermediate_size=dense_inter)
+        else:
+            dense_inter = ckpt_dense_inter
         model_name = str(model_dir)
     else:
         model_dir = None
+        linear_heads = resolve_linear_num_heads(world_size, args.linear_num_heads, from_checkpoint=False)
         dense_inter = (
             resolve_dense_intermediate_size(world_size, args.dense_intermediate_size, from_checkpoint=False)
             if "dense" in layer_kinds
@@ -1498,6 +1575,7 @@ def main(argv: list[str] | None = None) -> int:
             dense_intermediate_size=dense_inter,
             moe_layer_idx=args.moe_layer_idx,
             dense_layer_idx=args.dense_layer_idx,
+            linear_num_heads=linear_heads,
         )
         target_specs = []
         if "moe" in layer_kinds:
@@ -1558,13 +1636,26 @@ def main(argv: list[str] | None = None) -> int:
 
     if rank == 0:
         weight_desc = f"real:{model_dir}" if args.load_real_weights else f"synthetic({args.route_pattern})"
+        local_heads = linear_heads // world_size
+        dense_desc = (
+            f" dense_inter={dense_inter} (local_w={dense_inter // world_size})" if "dense" in layer_kinds else ""
+        )
+        key30_note = (
+            ""
+            if args.native_only or local_heads in (4, 8, 16)
+            else (
+                f"\n  [note] local_heads={local_heads} falls outside TILING_KEY=30 {{4, 8, 16}}; "
+                f"pass --linear-num-heads {4 * world_size} for TP16-equivalent key-30 geometry."
+            )
+        )
         print(
             f"=== GLM-5.3-Flash Single-Layer TP{world_size} Benchmark ===\n"
             f"  layers={layer_kinds} rows={args.rows} mode={args.mode} weights={weight_desc}\n"
+            f"  linear_heads={linear_heads} (local_heads={local_heads}){dense_desc}\n"
             f"  opapi={opapi_path}\n"
             f"  header={header_path}\n"
             f"  warmup={args.warmup} trials={args.trials} iters_per_trial={args.iters_per_trial} "
-            f"pack_v6_nz={args.pack_v6_nz_weights}",
+            f"pack_v6_nz={args.pack_v6_nz_weights}{key30_note}",
             flush=True,
         )
 
@@ -1581,6 +1672,15 @@ def main(argv: list[str] | None = None) -> int:
                 layer_idx=layer_idx,
                 prefix=f"model.layers.{layer_idx}",
             ).to(device=device)
+
+        if getattr(layer, "layer_kind", None) != "kda":
+            raise ValueError(
+                f"Layer {layer_idx} has layer_kind={getattr(layer, 'layer_kind', None)!r}; "
+                f"{layer_name} benchmark requires a KDA ('linear_attention') layer"
+            )
+        if bool(getattr(layer, "_mlp_is_moe", False)) == is_dense:
+            expected_mlp = "dense" if is_dense else "sparse (MoE)"
+            raise ValueError(f"Layer {layer_idx} MLP kind does not match requested {layer_name} ({expected_mlp})")
 
         if args.load_real_weights:
             assert model_dir is not None
@@ -1620,6 +1720,7 @@ def main(argv: list[str] | None = None) -> int:
                 ep_algorithm=args.ep_algorithm,
                 pack_v6_nz_weights=args.pack_v6_nz_weights,
                 device=device,
+                max_cached_geometries=max(16, len(args.rows) * 2),
             )
         try:
             layer_results = _benchmark_one_layer(

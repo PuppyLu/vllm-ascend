@@ -59,7 +59,7 @@ EXPERT_TOKEN_NUMS_TYPE_COUNT = 1
 
 def _get_expert_token_nums_type(token_dispatch_input: MoETokenDispatchInput) -> int:
     # grouped_matmul_swiglu_quant_v2 consumes per-expert counts; existing
-    # MC2 grouped-matmul paths consume prefix sums.
+    # MC2 and AllGather grouped-matmul paths consume prefix sums.
     if token_dispatch_input.quant.use_w4a8_per_channel_gmm_swiglu:
         return EXPERT_TOKEN_NUMS_TYPE_COUNT
     return EXPERT_TOKEN_NUMS_TYPE_CUMSUM
@@ -430,20 +430,21 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
             first_expert_idx = 0
             last_expert_idx = self.num_experts_local
             global_num_experts = self.num_experts_local
+        expert_tokens_num_type = _get_expert_token_nums_type(token_dispatch_input)
         sorted_hidden_states, expanded_row_idx, expert_tokens, dynamic_scale = DeviceOperator.npu_moe_init_routing(
             hidden_states,
             topk_ids,
             scale=dynamic_scale,
             active_num=num_tokens * self.top_k,
             expert_num=global_num_experts,
-            expert_tokens_num_type=1,
+            expert_tokens_num_type=expert_tokens_num_type,
             expert_tokens_num_flag=True,
             active_expert_range=[first_expert_idx, last_expert_idx],
             quant_mode=quant_mode,
             act_quant_type=act_quant_type,
         )
         expert_tokens = expert_tokens.to(torch.int64)
-        group_list_type = 1  # `count` mode
+        group_list_type = expert_tokens_num_type
 
         return MoETokenDispatchOutput(
             hidden_states=sorted_hidden_states,

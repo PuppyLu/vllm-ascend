@@ -2603,6 +2603,8 @@ def load_torch_mc2_extension(*, load_module: bool = True):
     for mod_name in (
         "cann_ops_transformer_custom.ops.megakernel.megakernel_mhc_kda_moe.megakernel_mhc_kda_moe",
         "cann_ops_transformer_custom.ops.attention.megakernel_mhc_kda_moe.megakernel_mhc_kda_moe",
+        "cann_ops_transformer.ops.megakernel.megakernel_mhc_kda_moe.megakernel_mhc_kda_moe",
+        "cann_ops_transformer.ops.attention.megakernel_mhc_kda_moe.megakernel_mhc_kda_moe",
     ):
         try:
             module = importlib.import_module(mod_name)

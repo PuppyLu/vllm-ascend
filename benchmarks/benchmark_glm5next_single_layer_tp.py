@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import contextlib
 import dataclasses
 import gc
 import hashlib
@@ -39,6 +40,7 @@ import statistics
 import sys
 import tempfile
 import time
+import types
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -77,6 +79,10 @@ class RowBenchResult:
     conv_max_abs: float | None = None
     rec_max_abs: float | None = None
     active_experts_mean: float | None = None
+    max_tok_per_exp: int | None = None
+    topk_id_overlap: float | None = None
+    row_cos_min: float | None = None
+    row_cos_median: float | None = None
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -134,6 +140,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=int,
         default=10,
         help="Back-to-back iterations per timing trial (default: 10).",
+    )
+    parser.add_argument(
+        "--graph-unroll",
+        type=int,
+        default=1,
+        help=(
+            "Number of consecutive single-layer calls captured inside each NPUGraph identically for both "
+            "Native TP and MegaKernel TP (default: 1; e.g. 10 amortizes per-replay NPUGraph overhead)."
+        ),
     )
     parser.add_argument(
         "--route-pattern",
@@ -435,21 +450,137 @@ def compute_parity_metrics(ref: torch.Tensor, actual: torch.Tensor) -> tuple[flo
     return cos, max_abs
 
 
+def compute_row_cosine_stats(ref: torch.Tensor, actual: torch.Tensor) -> tuple[float, float]:
+    """Return (row_cos_min, row_cos_median) across batch dimension 0 in FP32."""
+    r = ref.detach().to(device="cpu", dtype=torch.float32)
+    a = actual.detach().to(device="cpu", dtype=torch.float32)
+    if r.shape != a.shape:
+        raise ValueError(f"shape mismatch: ref={tuple(r.shape)} vs actual={tuple(a.shape)}")
+    if r.ndim == 0 or r.shape[0] == 0:
+        return 1.0, 1.0
+    if r.ndim == 1:
+        cos, _ = compute_parity_metrics(r, a)
+        return cos, cos
+    rows = int(r.shape[0])
+    r2 = r.reshape(rows, -1)
+    a2 = a.reshape(rows, -1)
+    row_cosines: list[float] = []
+    for i in range(rows):
+        ri = r2[i]
+        ai = a2[i]
+        rn = float(torch.linalg.vector_norm(ri).item())
+        an = float(torch.linalg.vector_norm(ai).item())
+        if rn == 0.0 and an == 0.0:
+            row_cosines.append(1.0)
+        elif rn == 0.0 or an == 0.0:
+            row_cosines.append(0.0)
+        else:
+            row_cosines.append(float(torch.dot(ai, ri).item() / (rn * an)))
+    return float(min(row_cosines)), float(statistics.median(row_cosines))
+
+
+def compute_routing_diagnostics(
+    mk_route_ids: torch.Tensor | None,
+    native_route_ids: torch.Tensor | None,
+    *,
+    rows: int,
+) -> tuple[float | None, int | None, float | None]:
+    """Return (active_experts_mean, max_tok_per_exp, topk_id_overlap) for one decode batch."""
+
+    def _normalize_ids(t: torch.Tensor | None) -> torch.Tensor | None:
+        if not isinstance(t, torch.Tensor) or t.ndim != 2 or int(t.shape[0]) != rows or int(t.shape[1]) <= 0:
+            return None
+        return t.detach().to(device="cpu", dtype=torch.int64)
+
+    mk_ids = _normalize_ids(mk_route_ids)
+    nat_ids = _normalize_ids(native_route_ids)
+    stats_ids = mk_ids if mk_ids is not None else nat_ids
+
+    active_experts_mean: float | None = None
+    max_tok_per_exp: int | None = None
+    if stats_ids is not None:
+        valid = stats_ids[stats_ids >= 0]
+        if valid.numel() > 0:
+            uniq, counts = torch.unique(valid, return_counts=True)
+            active_experts_mean = float(uniq.numel())
+            max_tok_per_exp = int(counts.max().item())
+        else:
+            active_experts_mean = 0.0
+            max_tok_per_exp = 0
+
+    topk_id_overlap: float | None = None
+    if mk_ids is not None and nat_ids is not None and int(mk_ids.shape[1]) == int(nat_ids.shape[1]):
+        k = int(mk_ids.shape[1])
+        matched = 0
+        total = rows * k
+        for r_idx in range(rows):
+            mk_set = {int(v) for v in mk_ids[r_idx].tolist() if int(v) >= 0}
+            nat_set = {int(v) for v in nat_ids[r_idx].tolist() if int(v) >= 0}
+            matched += len(mk_set & nat_set)
+        topk_id_overlap = float(matched / total) if total > 0 else 1.0
+
+    return active_experts_mean, max_tok_per_exp, topk_id_overlap
+
+
+@contextlib.contextmanager
+def _capture_native_route_ids(layer: torch.nn.Module):
+    """Temporarily observe Native MoE Top-K expert IDs only during the non-timed accuracy step."""
+    captured: list[torch.Tensor] = []
+    route_owner = getattr(getattr(getattr(layer, "mlp", None), "experts", None), "routed_experts", None)
+    if route_owner is None or not callable(getattr(route_owner, "_select_experts", None)):
+        yield captured
+        return
+    had_instance_attr = "_select_experts" in route_owner.__dict__
+    prior_instance_attr = route_owner.__dict__.get("_select_experts")
+    orig_select = route_owner._select_experts
+
+    def _observed(this: Any, *a: Any, **kw: Any):
+        del this
+        weights, ids = orig_select(*a, **kw)
+        captured.append(ids.detach().clone())
+        return weights, ids
+
+    route_owner._select_experts = types.MethodType(_observed, route_owner)
+    try:
+        yield captured
+    finally:
+        if had_instance_attr:
+            route_owner._select_experts = prior_instance_attr
+        else:
+            delattr(route_owner, "_select_experts")
+
+
+def _poison_kda_status_slab(binding: Any, rows: int, *, skip_unused_diag: bool = True) -> None:
+    """Poison the KDA status slab once outside the captured graph before timed replay."""
+    slab = getattr(binding, "status_slab_slice", None)
+    if slab is None:
+        return
+    from vllm_ascend.models.glm5next.mega_kernel_torch_session import reset_kda_status_slab
+
+    reset_kda_status_slab(slab, rows, skip_unused_diag=skip_unused_diag, zero_full=True)
+
+
 def format_markdown_table(results: list[RowBenchResult], *, title: str) -> str:
     """Format benchmark results into a readable Markdown table."""
     lines = [
         f"### {title}",
         "",
-        "| Mode | Rows | Native TP (us) | MegaKernel TP (us) | Saved (us) | Speedup (%) | CosSim | MaxAbsErr |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|",
+        "| Mode | Rows | Native TP (us) | MegaKernel TP (us) | Saved (us) | Speedup (%) "
+        "| CosSim | RowCosMin | MaxAbsErr | ActExp | MaxTok/E | TopKOverlap |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for r in results:
         cos_str = f"{r.hidden_cosine:.6f}" if r.hidden_cosine is not None else "-"
+        rcos_str = f"{r.row_cos_min:.6f}" if r.row_cos_min is not None else "-"
         err_str = f"{r.hidden_max_abs:.2e}" if r.hidden_max_abs is not None else "-"
+        exp_str = f"{r.active_experts_mean:.1f}" if r.active_experts_mean is not None else "-"
+        max_tok_str = str(r.max_tok_per_exp) if r.max_tok_per_exp is not None else "-"
+        ov_str = f"{r.topk_id_overlap:.4f}" if r.topk_id_overlap is not None else "-"
         lines.append(
             f"| {r.mode} | {r.rows} | {r.native_us_med:.2f} (p90 {r.native_us_p90:.2f}) "
             f"| {r.mk_us_med:.2f} (p90 {r.mk_us_p90:.2f}) "
-            f"| {r.saved_us:+.2f} | {r.speedup_pct:+.1f}% | {cos_str} | {err_str} |"
+            f"| {r.saved_us:+.2f} | {r.speedup_pct:+.1f}% | {cos_str} | {rcos_str} | {err_str} "
+            f"| {exp_str} | {max_tok_str} | {ov_str} |"
         )
     return "\n".join(lines)
 
@@ -1060,6 +1191,7 @@ def _build_megakernel_session(
         max_cached_geometries=geom_cap,
         control_device=torch.device("cpu"),
         reuse_output_banks_across_buckets=True,
+        stub_unused_diag_outputs=True,
     )
     sc = Mc2SessionConfig(
         str(opapi_path),
@@ -1096,9 +1228,9 @@ def _build_megakernel_session(
         skip_unused_diag_outputs=True,
         dense_tp=is_dense,
         in_proj_shifted_faga=in_proj_shifted_faga,
-        stub_unused_diag_outputs=False,
-        zero_copy_kda_entry=False,
-        compact_mhc_boundary=False,
+        stub_unused_diag_outputs=True,
+        zero_copy_kda_entry=True,
+        compact_mhc_boundary=True,
         compact_mhc_exit_static=True,
     )
     session = create_torch_session(
@@ -1123,8 +1255,11 @@ def _measure_callable(
     iters_per_trial: int,
     control_group: Any,
     device: torch.device,
+    ops_per_iter: int = 1,
 ) -> tuple[float, float]:
     """Run synchronized warmup + trials and return (median_us, p90_us) using worst-rank per trial."""
+    if ops_per_iter < 1:
+        raise ValueError(f"ops_per_iter must be >= 1, got {ops_per_iter}")
     for _ in range(warmup):
         fn()
     torch.npu.synchronize(device)
@@ -1133,6 +1268,7 @@ def _measure_callable(
     trial_us: list[float] = []
     start_ev = torch.npu.Event(enable_timing=True)
     end_ev = torch.npu.Event(enable_timing=True)
+    denom = float(iters_per_trial * ops_per_iter)
     for _ in range(trials):
         dist.barrier(group=control_group)
         torch.npu.synchronize(device)
@@ -1141,7 +1277,7 @@ def _measure_callable(
             fn()
         end_ev.record()
         end_ev.synchronize()
-        local_us = float(start_ev.elapsed_time(end_ev)) * 1000.0 / float(iters_per_trial)
+        local_us = float(start_ev.elapsed_time(end_ev)) * 1000.0 / denom
         t = torch.tensor([local_us], dtype=torch.float64, device="cpu")
         dist.all_reduce(t, op=dist.ReduceOp.MAX, group=control_group)
         trial_us.append(float(t.item()))
@@ -1192,6 +1328,9 @@ def _benchmark_one_layer(
 
     dummy_model = SimpleNamespace(model=SimpleNamespace(start_layer=layer.layer_idx))
     modes = ("graph", "eager") if args.mode == "both" else (args.mode,)
+    graph_unroll = int(getattr(args, "graph_unroll", 1))
+    if graph_unroll < 1:
+        raise ValueError(f"--graph-unroll must be >= 1, got {graph_unroll}")
     capture_stream = torch.npu.Stream(device=device) if "graph" in modes else None
     results: list[RowBenchResult] = []
 
@@ -1219,16 +1358,23 @@ def _benchmark_one_layer(
         mk_state_indices_i32 = _alloc_aligned((rows, 2), torch.int32)
         mk_state_indices_i32.copy_(state_indices_i32.unsqueeze(1).expand(rows, 2))
 
-        # ---- Single-step accuracy parity check ----
+        # ---- Single-step accuracy parity check (non-timed) ----
         hidden_cos: float | None = None
         hidden_max_abs: float | None = None
+        row_cos_min: float | None = None
+        row_cos_median: float | None = None
         conv_max_abs: float | None = None
         rec_max_abs: float | None = None
+        active_experts_mean: float | None = None
+        max_tok_per_exp: int | None = None
+        topk_id_overlap: float | None = None
         if not args.skip_accuracy and session is not None:
             conv_state.copy_(init_conv)
             rec_state.copy_(init_rec)
+            native_route_ctx = _capture_native_route_ids(layer) if not is_dense else contextlib.nullcontext([])
             with (
                 torch.inference_mode(),
+                native_route_ctx as native_routes,
                 set_ascend_forward_context(
                     attn_meta,
                     vllm_config,
@@ -1243,6 +1389,7 @@ def _benchmark_one_layer(
             ref_h_cpu = ref_h.detach().cpu()
             ref_conv_cpu = conv_state[1 : rows + 1].detach().cpu()
             ref_rec_cpu = rec_state[1 : rows + 1].detach().cpu()
+            native_route_ids = native_routes[0].detach().cpu() if (not is_dense and len(native_routes) == 1) else None
 
             conv_state.copy_(init_conv)
             rec_state.copy_(init_rec)
@@ -1257,12 +1404,21 @@ def _benchmark_one_layer(
                     conv_slots_i64=slots_i64,
                     rec_slots_i64=slots_i64,
                     is_first_layer=False,
+                    capture_routes=(not is_dense),
                     defer_commit=False,
                 )
             torch.npu.synchronize(device)
             hidden_cos, hidden_max_abs = compute_parity_metrics(ref_h_cpu, mk_h)
+            row_cos_min, row_cos_median = compute_row_cosine_stats(ref_h_cpu, mk_h)
             _, conv_max_abs = compute_parity_metrics(ref_conv_cpu, conv_state[1 : rows + 1])
             _, rec_max_abs = compute_parity_metrics(ref_rec_cpu, rec_state[1 : rows + 1])
+            if not is_dense:
+                mk_route_ids = getattr(session, "last_route_ids", None)
+                active_experts_mean, max_tok_per_exp, topk_id_overlap = compute_routing_diagnostics(
+                    mk_route_ids,
+                    native_route_ids,
+                    rows=rows,
+                )
 
         # ---- Timed A/B in requested mode(s) ----
         for mode in modes:
@@ -1272,7 +1428,7 @@ def _benchmark_one_layer(
                 from vllm.forward_context import get_forward_context
 
                 assert capture_stream is not None
-                # Arm 1: Native TP ACLGraph capture
+                # Arm 1: Native TP ACLGraph capture (symmetric graph_unroll calls inside one NPUGraph)
                 native_graph = torch.npu.NPUGraph()
                 with torch.inference_mode():
                     # 2 warmups on capture_stream before graph capture (matches vLLM ACLGraph runner)
@@ -1300,26 +1456,37 @@ def _benchmark_one_layer(
                         model_instance=dummy_model,
                     ):
                         fwd_ctx = get_forward_context()
+                        has_moe_layer_index = hasattr(fwd_ctx, "moe_layer_index")
+                        saved_moe_layer_index = getattr(fwd_ctx, "moe_layer_index", None)
                         fwd_ctx.capturing = True
                         try:
                             with torch.npu.graph(native_graph, stream=capture_stream):
-                                _native_out = layer(positions, hidden, residual, post, comb)
+                                for _ in range(graph_unroll):
+                                    if has_moe_layer_index:
+                                        fwd_ctx.moe_layer_index = saved_moe_layer_index
+                                    _native_out = layer(positions, hidden, residual, post, comb)
                         finally:
                             fwd_ctx.capturing = False
+                            if has_moe_layer_index:
+                                fwd_ctx.moe_layer_index = saved_moe_layer_index
                 capture_stream.synchronize()
+                conv_state.copy_(init_conv)
+                rec_state.copy_(init_rec)
                 torch.npu.synchronize(device)
                 native_med, native_p90 = _measure_callable(
                     native_graph.replay,
                     warmup=args.warmup,
                     trials=args.trials,
                     iters_per_trial=args.iters_per_trial,
+                    ops_per_iter=graph_unroll,
                     control_group=control_group,
                     device=device,
                 )
                 del native_graph
                 gc.collect()
 
-                # Arm 2: MegaKernel TP ACLGraph capture (direct_live_ssm + compact_mhc_exit)
+                # Arm 2: MegaKernel TP ACLGraph capture (production-parity: direct_live_ssm +
+                # zero_copy_kda_entry + compact_mhc_boundary + reset_status=False inside graph)
                 if session is not None:
                     conv_state.copy_(init_conv)
                     rec_state.copy_(init_rec)
@@ -1348,33 +1515,47 @@ def _benchmark_one_layer(
                                     conv_slots_i64=slots_i64,
                                     rec_slots_i64=slots_i64,
                                     is_first_layer=False,
-                                    reset_status=True,
+                                    reset_status=False,
+                                    skip_output_compact=(rows == 1),
                                     compact_mhc_exit=use_compact_exit,
                                 )
                         capture_stream.synchronize()
                         dist.barrier(group=control_group)
                         with torch.npu.graph(mk_graph, stream=capture_stream):
-                            _mk_out = session.forward_layer_graph(
-                                binding=binding,
-                                hidden_states=hidden,
-                                residual=residual,
-                                post=post,
-                                comb=comb,
-                                conv_state=conv_state,
-                                recurrent_state=rec_state,
-                                conv_slots_i64=slots_i64,
-                                rec_slots_i64=slots_i64,
-                                is_first_layer=False,
-                                reset_status=True,
-                                compact_mhc_exit=use_compact_exit,
-                            )
+                            for _ in range(graph_unroll):
+                                _mk_out = session.forward_layer_graph(
+                                    binding=binding,
+                                    hidden_states=hidden,
+                                    residual=residual,
+                                    post=post,
+                                    comb=comb,
+                                    conv_state=conv_state,
+                                    recurrent_state=rec_state,
+                                    conv_slots_i64=slots_i64,
+                                    rec_slots_i64=slots_i64,
+                                    is_first_layer=False,
+                                    reset_status=False,
+                                    skip_output_compact=(rows == 1),
+                                    compact_mhc_exit=use_compact_exit,
+                                )
                     capture_stream.synchronize()
+                    # Reset KDA live states and poison status slab ONCE before timed replay
+                    # (matching production status_check_interval=0) so post-replay verification
+                    # proves execution cleared all 5 status headers with 0 Fill/ViewCopy inside graph.
+                    conv_state.copy_(init_conv)
+                    rec_state.copy_(init_rec)
+                    _poison_kda_status_slab(
+                        binding,
+                        rows,
+                        skip_unused_diag=bool(getattr(session, "skip_unused_diag_outputs", True)),
+                    )
                     torch.npu.synchronize(device)
                     mk_med, mk_p90 = _measure_callable(
                         mk_graph.replay,
                         warmup=args.warmup,
                         trials=args.trials,
                         iters_per_trial=args.iters_per_trial,
+                        ops_per_iter=graph_unroll,
                         control_group=control_group,
                         device=device,
                     )
@@ -1475,14 +1656,32 @@ def _benchmark_one_layer(
                 hidden_max_abs=hidden_max_abs,
                 conv_max_abs=conv_max_abs,
                 rec_max_abs=rec_max_abs,
+                active_experts_mean=active_experts_mean,
+                max_tok_per_exp=max_tok_per_exp,
+                topk_id_overlap=topk_id_overlap,
+                row_cos_min=row_cos_min,
+                row_cos_median=row_cos_median,
             )
             results.append(res)
             if rank == 0:
-                cos_info = f" cos={hidden_cos:.6f} max_abs={hidden_max_abs:.2e}" if hidden_cos is not None else ""
+                diag_parts: list[str] = []
+                if hidden_cos is not None:
+                    diag_parts.append(f"cos={hidden_cos:.6f}")
+                    if row_cos_min is not None and row_cos_median is not None:
+                        diag_parts.append(f"row_cos={row_cos_min:.6f}/{row_cos_median:.6f}")
+                    diag_parts.append(f"max_abs={hidden_max_abs:.2e}")
+                if active_experts_mean is not None:
+                    exp_str = f"exp={active_experts_mean:.0f}"
+                    if max_tok_per_exp is not None:
+                        exp_str += f"(max={max_tok_per_exp})"
+                    diag_parts.append(exp_str)
+                if topk_id_overlap is not None:
+                    diag_parts.append(f"topk_overlap={topk_id_overlap * 100.0:.1f}%")
+                diag_info = (" " + " ".join(diag_parts)) if diag_parts else ""
                 print(
                     f"[{layer_name} L{layer.layer_idx}][{mode}][r={rows:2d}] "
                     f"Native={native_med:7.2f}us  MK={mk_med:7.2f}us  "
-                    f"Delta={saved_us:+7.2f}us ({speedup_pct:+5.1f}%){cos_info}",
+                    f"Delta={saved_us:+7.2f}us ({speedup_pct:+5.1f}%){diag_info}",
                     flush=True,
                 )
 
@@ -1495,6 +1694,8 @@ def main(argv: list[str] | None = None) -> int:
     layer_kinds = parse_layer_kinds(args.layers)
     if not args.rows or any(r <= 0 for r in args.rows):
         raise ValueError("--rows must contain positive integers")
+    if args.graph_unroll < 1:
+        raise ValueError(f"--graph-unroll must be >= 1, got {args.graph_unroll}")
     if args.dense_layer_idx <= 0:
         raise ValueError("--dense-layer-idx must be > 0 so mHC runs the steady-state hc_post_pre path")
     if args.moe_layer_idx <= 0:
@@ -1655,7 +1856,7 @@ def main(argv: list[str] | None = None) -> int:
             f"  opapi={opapi_path}\n"
             f"  header={header_path}\n"
             f"  warmup={args.warmup} trials={args.trials} iters_per_trial={args.iters_per_trial} "
-            f"pack_v6_nz={args.pack_v6_nz_weights}{key30_note}",
+            f"graph_unroll={args.graph_unroll} pack_v6_nz={args.pack_v6_nz_weights}{key30_note}",
             flush=True,
         )
 
@@ -1758,6 +1959,7 @@ def main(argv: list[str] | None = None) -> int:
             payload = {
                 "world_size": world_size,
                 "elapsed_sec": round(elapsed_s, 2),
+                "graph_unroll": args.graph_unroll,
                 "args": vars(args),
                 "opapi_path": str(opapi_path),
                 "generated_header": str(header_path),

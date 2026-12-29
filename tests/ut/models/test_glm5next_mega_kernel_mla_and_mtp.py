@@ -3439,6 +3439,25 @@ def test_mla_r04_real_loader_abi_probe_r11_plan_flag_and_r13_dp1_dedup(tmp_path:
     m_blind.megakernel_mhc_mla_moe_out = lambda inputs, outputs, *rest: outputs  # type: ignore[attr-defined]
     assert _run_probe(m_blind) == (False, False)
 
+    # Also verify primary lightning_glm_mla_moe (ops.glm) loading & capability probe path.
+    lk_key = "cann_ops_transformer_custom.ops.glm.lightning_glm_mla_moe.lightning_glm_mla_moe"
+    m_lk = types.ModuleType("m_lk")
+    lk_prepare = lambda *a, **k: None
+    m_lk.prepare_lightning_glm_mla_moe = lk_prepare  # type: ignore[attr-defined]
+    m_lk.lightning_glm_mla_moe_out = _op_ref  # type: ignore[attr-defined]
+    lk_ops_ns = types.SimpleNamespace(lightning_glm_mla_moe_out=_op_ref)
+    with (
+        patch.dict(sys.modules, {lk_key: m_lk}),
+        patch.object(torch.ops, "cann_ops_transformer", lk_ops_ns, create=True),
+    ):
+        got_op, got_prep = _MLA_SESSION.load_torch_mla_extension(load_module=False)
+    assert got_op is _op_ref
+    assert got_prep is lk_prepare
+    assert (_MLA_SESSION.mla_extension_supports_tp_world_size(), _MLA_SESSION.mla_extension_capability_declared()) == (
+        True,
+        True,
+    )
+
     # 2. MLA-R11: prepare_capture_plan precomputes requires_sync_mla_status=False on KDA-only plans,
     # and hot-path preflight reads the precomputed boolean without calling _plan_requires_sync_mla_status!
     dev = torch.device("cpu")

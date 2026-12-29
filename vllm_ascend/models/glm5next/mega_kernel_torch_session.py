@@ -2600,7 +2600,10 @@ def load_torch_mc2_extension(*, load_module: bool = True):
     """Load the custom ACLNN-backed Torch NPU extension once per worker."""
     global _MC2_EXTENSION_SUPPORTS_STRIDED_LIVE_SSM
     module = None
+    loaded_mod_name = ""
     for mod_name in (
+        "cann_ops_transformer_custom.ops.glm.lightning_glm_kda_moe.lightning_glm_kda_moe",
+        "cann_ops_transformer.ops.glm.lightning_glm_kda_moe.lightning_glm_kda_moe",
         "cann_ops_transformer_custom.ops.megakernel.megakernel_mhc_kda_moe.megakernel_mhc_kda_moe",
         "cann_ops_transformer_custom.ops.attention.megakernel_mhc_kda_moe.megakernel_mhc_kda_moe",
         "cann_ops_transformer.ops.megakernel.megakernel_mhc_kda_moe.megakernel_mhc_kda_moe",
@@ -2608,14 +2611,24 @@ def load_torch_mc2_extension(*, load_module: bool = True):
     ):
         try:
             module = importlib.import_module(mod_name)
+            loaded_mod_name = mod_name
             break
         except ImportError:
             continue
     if module is not None:
         if load_module:
             module._builder.load()
-        op = torch.ops.cann_ops_transformer.megakernel_mhc_kda_moe_out
-        prepare_fn = getattr(module, "prepare_megakernel_mhc_kda_moe", None)
+        ns = torch.ops.cann_ops_transformer
+        if ".lightning_glm_kda_moe" in loaded_mod_name:
+            op = getattr(ns, "lightning_glm_kda_moe_out", None) or ns.megakernel_mhc_kda_moe_out
+            prepare_fn = getattr(module, "prepare_lightning_glm_kda_moe", None) or getattr(
+                module, "prepare_megakernel_mhc_kda_moe", None
+            )
+        else:
+            op = getattr(ns, "megakernel_mhc_kda_moe_out", None) or ns.lightning_glm_kda_moe_out
+            prepare_fn = getattr(module, "prepare_megakernel_mhc_kda_moe", None) or getattr(
+                module, "prepare_lightning_glm_kda_moe", None
+            )
     else:
         module = importlib.import_module("cann_ops_transformer_custom.ops.attention.mega_kernel_mc2.mega_kernel_mc2")
         if load_module:

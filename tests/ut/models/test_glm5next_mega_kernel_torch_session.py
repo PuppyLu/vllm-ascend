@@ -530,12 +530,39 @@ class SessionAndPoolTests(unittest.TestCase):
             self.assertIs(prep, expected)
             self.assertEqual(self.module._MC2_EXTENSION_SUPPORTS_STRIDED_LIVE_SSM, strided)
 
-        # Verify fallback from ops.megakernel to ops.attention path when megakernel path is absent.
+        # Verify primary lightning_glm_kda_moe (ops.glm) loading path.
+        lightning_op = object()
+        lightning_prepare = object()
+        lightning_ops = SimpleNamespace(cann_ops_transformer=SimpleNamespace(lightning_glm_kda_moe_out=lightning_op))
+        lightning_imported = []
+
+        def _lightning_import(name):
+            lightning_imported.append(name)
+            return SimpleNamespace(
+                _builder=SimpleNamespace(load=lambda: None),
+                prepare_lightning_glm_kda_moe=lightning_prepare,
+                supports_repeatable_executor=lambda: True,
+                supports_strided_live_ssm=lambda: True,
+            )
+
+        with (
+            patch.object(importlib, "import_module", side_effect=_lightning_import),
+            patch.object(torch, "ops", lightning_ops),
+        ):
+            op, prep = self.module.load_torch_mc2_extension(load_module=True)
+        self.assertIs(op, lightning_op)
+        self.assertIs(prep, lightning_prepare)
+        self.assertEqual(
+            lightning_imported,
+            ["cann_ops_transformer_custom.ops.glm.lightning_glm_kda_moe.lightning_glm_kda_moe"],
+        )
+
+        # Verify fallback from ops.glm -> ops.megakernel -> ops.attention path when newer paths are absent.
         imported = []
 
         def _fallback_import(name):
             imported.append(name)
-            if ".ops.megakernel." in name:
+            if ".ops.glm." in name or ".ops.megakernel." in name:
                 raise ModuleNotFoundError(name)
             return SimpleNamespace(
                 _builder=SimpleNamespace(load=lambda: None),

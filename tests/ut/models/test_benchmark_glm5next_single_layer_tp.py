@@ -128,6 +128,21 @@ def test_resolve_opapi_and_header_autodetect(tmp_path: Path, monkeypatch: pytest
     assert found_multi_opapi == ct_opapi.resolve()
     assert found_multi_header == ct_header.resolve()
 
+    # Prefer new lightning_glm_kda_moe header over legacy megakernel_mhc_kda_moe header when both exist.
+    lk_header = (
+        opp_root
+        / "vendors"
+        / "custom_transformer"
+        / "op_api"
+        / "include"
+        / "aclnnop"
+        / "aclnnInner_lightning_glm_kda_moe.h"
+    )
+    lk_header.write_text("// lightning aclnnop header\n", encoding="utf-8")
+    found_lk_opapi, found_lk_header = _MOD.resolve_opapi_and_header("", "")
+    assert found_lk_opapi == ct_opapi.resolve()
+    assert found_lk_header == lk_header.resolve()
+
 
 def test_synthetic_config_and_quant_description():
     cfg = _MOD.build_glm5next_text_config_dict(

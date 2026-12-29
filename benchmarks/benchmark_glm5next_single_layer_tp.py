@@ -13,7 +13,7 @@ Example (16-card Atlas A3, synthetic weights, ~1-2 min):
     torchrun --standalone --nproc_per_node=16 \\
         benchmarks/benchmark_glm5next_single_layer_tp.py \\
         --opapi-path /path/to/libcust_opapi.so \\
-        --generated-header /path/to/aclnnInner_megakernel_mhc_kda_moe.h \\
+        --generated-header /path/to/aclnnInner_lightning_glm_kda_moe.h \\
         --rows 1 8 16 32 64 --layers moe,dense
 
 Example (loading real weights for only layer 4 and layer 1 from a checkpoint):
@@ -21,7 +21,7 @@ Example (loading real weights for only layer 4 and layer 1 from a checkpoint):
         benchmarks/benchmark_glm5next_single_layer_tp.py \\
         --model-dir /path/to/GLM-5.3-Flash-w8a8 --load-real-weights \\
         --opapi-path /path/to/libcust_opapi.so \\
-        --generated-header /path/to/aclnnInner_megakernel_mhc_kda_moe.h \\
+        --generated-header /path/to/aclnnInner_lightning_glm_kda_moe.h \\
         --rows 1 8 16 32 64 --layers moe,dense
 """
 
@@ -100,7 +100,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--generated-header",
         type=str,
         default="",
-        help="Absolute path to aclnnInner_megakernel_mhc_kda_moe.h (auto-detected next to --opapi-path if omitted).",
+        help=(
+            "Absolute path to aclnnInner_lightning_glm_kda_moe.h "
+            "(or legacy aclnnInner_megakernel_mhc_kda_moe.h; auto-detected next to --opapi-path if omitted)."
+        ),
     )
     parser.add_argument(
         "--rows",
@@ -297,6 +300,9 @@ def resolve_linear_num_heads(
 
 def _find_sibling_megakernel_header(opapi: Path) -> Path | None:
     cand_headers = [
+        opapi.parent.parent / "include" / "aclnnop" / "aclnnInner_lightning_glm_kda_moe.h",
+        opapi.parent.parent / "include" / "aclnn" / "inner" / "aclnnInner_lightning_glm_kda_moe.h",
+        opapi.parent.parent / "include" / "aclnnInner_lightning_glm_kda_moe.h",
         opapi.parent.parent / "include" / "aclnnop" / "aclnnInner_megakernel_mhc_kda_moe.h",
         opapi.parent.parent / "include" / "aclnn" / "inner" / "aclnnInner_megakernel_mhc_kda_moe.h",
         opapi.parent.parent / "include" / "aclnnInner_megakernel_mhc_kda_moe.h",
@@ -339,8 +345,9 @@ def resolve_opapi_and_header(opapi_path: str, generated_header: str) -> tuple[Pa
             opapi = first_existing
     if opapi is None or not opapi.is_file():
         raise FileNotFoundError(
-            f"Could not find libcust_opapi.so with sibling aclnnInner_megakernel_mhc_kda_moe.h "
-            f"(checked --opapi-path={opapi_path!r} and ASCEND_*OPP_PATH)."
+            "Could not find libcust_opapi.so with sibling aclnnInner_lightning_glm_kda_moe.h "
+            "(or legacy aclnnInner_megakernel_mhc_kda_moe.h; "
+            f"checked --opapi-path={opapi_path!r} and ASCEND_*OPP_PATH)."
         )
     opapi = opapi.resolve()
 
@@ -348,8 +355,9 @@ def resolve_opapi_and_header(opapi_path: str, generated_header: str) -> tuple[Pa
         header = _find_sibling_megakernel_header(opapi)
     if header is None or not header.is_file():
         raise FileNotFoundError(
-            f"Could not find aclnnInner_megakernel_mhc_kda_moe.h "
-            f"(checked --generated-header={generated_header!r} and sibling include/ dirs)."
+            "Could not find aclnnInner_lightning_glm_kda_moe.h "
+            "(or legacy aclnnInner_megakernel_mhc_kda_moe.h; "
+            f"checked --generated-header={generated_header!r} and sibling include/ dirs)."
         )
     return opapi, header.resolve()
 

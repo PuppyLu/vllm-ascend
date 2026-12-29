@@ -73,12 +73,15 @@ def _probe_mla_op_supports_tp_world_size(op: Any) -> tuple[bool, bool, bool]:
 
 
 def load_torch_mla_extension(*, load_module: bool = True):
-    """Load the custom MegakernelMhcMlaMoe Torch NPU extension once per worker."""
+    """Load the custom LightningGlmMlaMoe (or legacy MegakernelMhcMlaMoe) Torch NPU extension once per worker."""
     global _MLA_EXTENSION_SUPPORTS_TP_WORLD_SIZE, _MLA_EXTENSION_CAPABILITY_DECLARED
     global _MLA_EXTENSION_SUPPORTS_IDX_K_NORM_EPS
     module = None
+    loaded_mod_name = ""
     last_exc: ImportError | None = None
     for mod_name in (
+        "cann_ops_transformer_custom.ops.glm.lightning_glm_mla_moe.lightning_glm_mla_moe",
+        "cann_ops_transformer.ops.glm.lightning_glm_mla_moe.lightning_glm_mla_moe",
         "cann_ops_transformer_custom.ops.megakernel.megakernel_mhc_mla_moe.megakernel_mhc_mla_moe",
         "cann_ops_transformer_custom.ops.attention.megakernel_mhc_mla_moe.megakernel_mhc_mla_moe",
         "cann_ops_transformer.ops.megakernel.megakernel_mhc_mla_moe.megakernel_mhc_mla_moe",
@@ -86,6 +89,7 @@ def load_torch_mla_extension(*, load_module: bool = True):
     ):
         try:
             module = importlib.import_module(mod_name)
+            loaded_mod_name = mod_name
             break
         except ImportError as exc:
             last_exc = exc
@@ -93,8 +97,27 @@ def load_torch_mla_extension(*, load_module: bool = True):
         assert last_exc is not None
         raise last_exc
     cpp_mod = module._builder.load() if load_module else None
-    op = torch.ops.cann_ops_transformer.megakernel_mhc_mla_moe_out
-    prepare_fn = getattr(module, "prepare_megakernel_mhc_mla_moe", None)
+    ns = torch.ops.cann_ops_transformer
+    if ".lightning_glm_mla_moe" in loaded_mod_name:
+        op = getattr(ns, "lightning_glm_mla_moe_out", None) or ns.megakernel_mhc_mla_moe_out
+        prepare_fn = getattr(module, "prepare_lightning_glm_mla_moe", None) or getattr(
+            module, "prepare_megakernel_mhc_mla_moe", None
+        )
+        probe_op = (
+            getattr(module, "lightning_glm_mla_moe_out", None)
+            or getattr(module, "megakernel_mhc_mla_moe_out", None)
+            or op
+        )
+    else:
+        op = getattr(ns, "megakernel_mhc_mla_moe_out", None) or ns.lightning_glm_mla_moe_out
+        prepare_fn = getattr(module, "prepare_megakernel_mhc_mla_moe", None) or getattr(
+            module, "prepare_lightning_glm_mla_moe", None
+        )
+        probe_op = (
+            getattr(module, "megakernel_mhc_mla_moe_out", None)
+            or getattr(module, "lightning_glm_mla_moe_out", None)
+            or op
+        )
     supports_tp_fn = getattr(module, "supports_tp_world_size", None)
     if not callable(supports_tp_fn) and cpp_mod is not None:
         supports_tp_fn = getattr(cpp_mod, "supports_tp_world_size", None)
@@ -107,7 +130,6 @@ def load_torch_mla_extension(*, load_module: bool = True):
     max_float_attrs = getattr(module, "max_float_attrs", None)
     if type(max_float_attrs) is not int and cpp_mod is not None:
         max_float_attrs = getattr(cpp_mod, "max_float_attrs", None)
-    probe_op = getattr(module, "megakernel_mhc_mla_moe_out", op)
     if callable(supports_tp_fn):
         _MLA_EXTENSION_SUPPORTS_TP_WORLD_SIZE = bool(supports_tp_fn())
         _MLA_EXTENSION_CAPABILITY_DECLARED = True

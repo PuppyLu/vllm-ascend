@@ -395,34 +395,14 @@ def test_mla_session_capture_routes_and_adapter_benchmark_hook():
     backend = MegaKernelMlaBackend(sess, {})
     backend.validate_static_once(layer)
 
-    bench_calls = []
     advance_calls = []
-
-    def fake_benchmark(actual_layer, positions, hidden_states, residual, post, comb, meta):
-        bench_calls.append(int(hidden_states.shape[0]))
-        if int(hidden_states.shape[0]) != 4:
-            return False
-        # Re-entrant benchmark replay must not recurse into benchmark or advance moe_layer_index,
-        # and enabling capture_routes must snapshot outputs[4]/[5] cleanly.
-        assert actual_layer._megakernel_session is sess
-        sess.capture_routes = True
-        try:
-            actual_layer._megakernel_benchmark_forward(positions, hidden_states, residual, post, comb)
-        finally:
-            sess.capture_routes = False
-        assert sess.last_route_ids is not None and sess.last_route_ids.shape == (4, 8)
-        assert sess.last_route_weights is not None and sess.last_route_weights.shape == (4, 8)
-        assert torch.equal(sess.last_route_ids[0], torch.arange(8, dtype=torch.int32))
-        return True
 
     adapter = MlaDecodeLayerAdapter(
         backend,
         decode_evidence=lambda _: True,
         metadata_provider=lambda _l, pos: {"active_rows": int(pos.shape[0])},
-        benchmark=fake_benchmark,
     )
     adapter.install(layer, use_custom_op=False)
-    assert callable(layer._megakernel_benchmark_forward)
     assert layer._megakernel_session is sess
 
     adapter_mod = _ADAPTER
@@ -432,137 +412,30 @@ def test_mla_session_capture_routes_and_adapter_benchmark_hook():
         "_advance_moe_layer_index",
         side_effect=lambda layer_obj, *a, **kw: advance_calls.append(layer_obj.layer_idx),
     ):
-        # Step 1: mismatched batch size (2 != 4) -> benchmark returns False,
-        # and real forward runs with capture_routes=False.
         x2 = torch.randn((2, 4096), dtype=torch.bfloat16)
         r2 = torch.randn((2, 4, 4096), dtype=torch.bfloat16)
         p2 = torch.ones((2, 4, 1), dtype=torch.float32)
         c2 = torch.ones((2, 4, 4), dtype=torch.float32)
         layer.forward(torch.arange(2, dtype=torch.int32), x2, r2, p2, c2)
-        assert bench_calls == [2]
         assert sess.last_route_ids is None
         assert advance_calls == [7]
 
-        # Step 2: matching batch size (4) -> benchmark fires once, inner replay does NOT advance moe_layer_index,
-        # then real forward advances moe_layer_index once.
         x4 = torch.randn((4, 4096), dtype=torch.bfloat16)
         r4 = torch.randn((4, 4, 4096), dtype=torch.bfloat16)
         p4 = torch.ones((4, 4, 1), dtype=torch.float32)
         c4 = torch.ones((4, 4, 4), dtype=torch.float32)
-        layer.forward(torch.arange(4, dtype=torch.int32), x4, r4, p4, c4)
-        assert bench_calls == [2, 4]
+        sess.capture_routes = True
+        try:
+            layer.forward(torch.arange(4, dtype=torch.int32), x4, r4, p4, c4)
+        finally:
+            sess.capture_routes = False
+        assert sess.last_route_ids is not None and sess.last_route_ids.shape == (4, 8)
+        assert sess.last_route_weights is not None and sess.last_route_weights.shape == (4, 8)
+        assert torch.equal(sess.last_route_ids[0], torch.arange(8, dtype=torch.int32))
         assert advance_calls == [7, 7]
-
-        # Step 3: benchmark is now marked done and never fires again.
-        layer.forward(torch.arange(4, dtype=torch.int32), x4, r4, p4, c4)
-        assert bench_calls == [2, 4]
-        assert advance_calls == [7, 7, 7]
 
     sess.close()
     assert sess.last_route_ids is None and sess.last_route_weights is None
-
-
-def test_bootstrap_single_layer_benchmark_accepts_mla_only_when_enabled(tmp_path):
-    import json
-    from unittest.mock import patch
-
-    import pytest
-
-    bootstrap_mod = _BOOTSTRAP
-
-    class _DummyRunner:
-        def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc, num_active_loras=0):
-            return None
-
-        def execute_model(self, scheduler_output, dummy_run=False, is_profile=False):
-            return None
-
-    header_path = tmp_path / "aclnn_dummy.h"
-    header_path.write_text("// stub header\n", encoding="utf-8")
-
-    def _run_preflight(*, enable_mla: bool, bench_layer: int):
-        cfg_file = tmp_path / f"cfg_{enable_mla}_{bench_layer}.json"
-        cfg_file.write_text(
-            json.dumps(
-                {
-                    "reviewed_generated_header": True,
-                    "expert_postprocessed": True,
-                    "weights_and_groups_static_for_process": True,
-                    "generated_header_path": str(header_path),
-                    "accept_loaded_weight_self_consistency": True,
-                    "enable_mla": enable_mla,
-                    "single_layer_benchmark": {
-                        "layer": bench_layer,
-                        "rows": 32,
-                        "warmup": 1,
-                        "samples": 2,
-                        "output": str(tmp_path / f"out_{enable_mla}_{bench_layer}.json"),
-                        "event_stream_join_attested": True,
-                    },
-                }
-            ),
-            encoding="utf-8",
-        )
-        runner = _DummyRunner()
-        runner.model = types.SimpleNamespace()
-        runner.vllm_config = types.SimpleNamespace(
-            model_config=types.SimpleNamespace(enforce_eager=True),
-            compilation_config=types.SimpleNamespace(cudagraph_mode=types.SimpleNamespace(name="NONE")),
-        )
-        fake_kda = [types.SimpleNamespace(layer_idx=4)]
-        fake_mla = [types.SimpleNamespace(layer_idx=7)]
-        real_device = torch.device
-        fake_npu = types.SimpleNamespace(current_device=lambda: 0)
-        fake_group = types.SimpleNamespace(world_size=1, device_group="grp")
-        sentinel = RuntimeError("REACHED_NEW_GROUP")
-        fake_ps = types.ModuleType("vllm.distributed.parallel_state")
-        fake_ps.get_pp_group = lambda: fake_group  # type: ignore[attr-defined]
-        fake_ps.get_tp_group = lambda: fake_group  # type: ignore[attr-defined]
-        fake_ps.get_ep_group = lambda: fake_group  # type: ignore[attr-defined]
-        fake_vllm = types.ModuleType("vllm")
-        fake_dist = types.ModuleType("vllm.distributed")
-        fake_dist.parallel_state = fake_ps  # type: ignore[attr-defined]
-        fake_vllm.distributed = fake_dist  # type: ignore[attr-defined]
-        ps_stubs = {
-            "vllm": fake_vllm,
-            "vllm.distributed": fake_dist,
-            "vllm.distributed.parallel_state": fake_ps,
-        }
-
-        bootstrap_mod.install_runner_hooks(_DummyRunner)
-        try:
-            with (
-                patch.dict(sys.modules, ps_stubs),
-                patch.object(torch, "npu", fake_npu, create=True),
-                patch.object(
-                    bootstrap_mod.torch,
-                    "device",
-                    lambda *a, **k: real_device("cpu") if a and a[0] == "npu" else real_device(*a, **k),
-                ),
-                patch.object(bootstrap_mod.dist, "is_initialized", return_value=True),
-                patch.object(bootstrap_mod.dist, "get_world_size", return_value=1),
-                patch.object(bootstrap_mod.dist, "get_rank", return_value=0),
-                patch.object(bootstrap_mod.dist, "get_process_group_ranks", return_value=[0]),
-                patch.object(bootstrap_mod.dist, "new_group", side_effect=sentinel),
-                patch.object(bootstrap_mod, "agree_or_abort", lambda *a, **k: None),
-                patch.object(bootstrap_mod, "_layer_list", return_value=fake_kda),
-                patch.object(bootstrap_mod, "_mla_layer_list", return_value=fake_mla),
-            ):
-                bootstrap_mod.bootstrap(runner, str(cfg_file))
-        finally:
-            bootstrap_mod.uninstall_runner_hooks()
-
-    # enable_mla=False must reject targeting MLA layer 7
-    with pytest.raises(ValueError, match="invalid single-layer benchmark config"):
-        _run_preflight(enable_mla=False, bench_layer=7)
-
-    # enable_mla=True must accept targeting MLA layer 7 (proceeding past preflight to new_group)
-    with pytest.raises(RuntimeError, match="REACHED_NEW_GROUP"):
-        _run_preflight(enable_mla=True, bench_layer=7)
-
-    # enable_mla=True still rejects an unknown layer index (neither KDA nor MLA)
-    with pytest.raises(ValueError, match="invalid single-layer benchmark config"):
-        _run_preflight(enable_mla=True, bench_layer=99)
 
 
 def test_real_vllm_postload_mla_layout_and_contiguity_guards():
@@ -939,6 +812,7 @@ def test_mla_graph_controller_spec_rejection_and_commit_ordering(tmp_path):
                 patch.object(bootstrap_mod.dist, "get_world_size", return_value=1),
                 patch.object(bootstrap_mod.dist, "get_rank", return_value=0),
                 patch.object(bootstrap_mod.dist, "get_process_group_ranks", return_value=[0]),
+                patch.object(bootstrap_mod.dist, "new_group", side_effect=RuntimeError("REACHED_NEW_GROUP")),
                 patch.object(bootstrap_mod, "agree_or_abort", lambda *a, **k: None),
                 patch.object(bootstrap_mod, "_layer_list", return_value=[types.SimpleNamespace(layer_idx=4)]),
                 patch.object(bootstrap_mod, "_mla_layer_list", return_value=[types.SimpleNamespace(layer_idx=7)]),
@@ -954,39 +828,12 @@ def test_mla_graph_controller_spec_rejection_and_commit_ordering(tmp_path):
         _run_bad_cfg({"enable_mla": False, "enable_mtp": True, "mla_mode": 0})
     # When both enable_mla and enable_mtp are False, mla_mode is ignored (proceeds past mla_mode validation).
     for ignored_mode in (0, "0"):
-        with pytest.raises(ValueError, match="single_layer_benchmark requires eager mode"):
+        with pytest.raises(RuntimeError, match="REACHED_NEW_GROUP"):
             _run_bad_cfg(
-                {
-                    "enable_mla": False,
-                    "enable_mtp": False,
-                    "mla_mode": ignored_mode,
-                    "single_layer_benchmark": {
-                        "layer": 4,
-                        "rows": 32,
-                        "warmup": 1,
-                        "samples": 2,
-                        "output": str(tmp_path / f"out_kda_only_{ignored_mode}.json"),
-                        "event_stream_join_attested": True,
-                    },
-                },
+                {"enable_mla": False, "enable_mtp": False, "mla_mode": ignored_mode},
                 cg_name="FULL",
                 enforce_eager=False,
             )
-    with pytest.raises(ValueError, match="single_layer_benchmark requires eager mode"):
-        _run_bad_cfg(
-            {
-                "single_layer_benchmark": {
-                    "layer": 7,
-                    "rows": 32,
-                    "warmup": 1,
-                    "samples": 2,
-                    "output": str(tmp_path / "out_fg.json"),
-                    "event_stream_join_attested": True,
-                }
-            },
-            cg_name="FULL",
-            enforce_eager=False,
-        )
     sess.close()
 
 
@@ -1061,35 +908,8 @@ def test_default_mla_metadata_provider_propagates_specific_unsupported_reason(ca
     assert any("contiguous kv_cache" in rec.message for rec in caplog.records)
 
 
-def test_layer_bench_assert_pair_includes_diagnostics_on_failure():
-    """_assert_pair must append exact element/cosine/norm diagnostics when assert_close fails."""
-    import sys
-    from unittest.mock import patch
-
-    import pytest
-
-    fake_fc = types.ModuleType("vllm.forward_context")
-    fake_fc.get_forward_context = lambda: types.SimpleNamespace()
-    with patch.dict(sys.modules, {"vllm.forward_context": fake_fc}):
-        import vllm_ascend.models.glm5next.mega_kernel_layer_bench as bench_mod
-
-    ref = torch.ones(2, 4, dtype=torch.bfloat16)
-    actual = ref.clone()
-    actual[1, 2] = ref[1, 2] + 0.25
-    with pytest.raises(AssertionError) as exc_info:
-        bench_mod._assert_pair((ref, None, None, None), (actual, None, None, None), rtol=0.03, atol=0.005)
-    msg = str(exc_info.value)
-    assert "mismatched=1/8" in msg
-    assert "worst_idx=(1, 2)" in msg
-    assert "cos=" in msg
-    assert "norm(ref)=" in msg
-    assert "abs_diff=" in msg
-
-
-def test_benchmark_deferred_status_and_pool_local_check():
-    """Benchmark mode skips in-window Gloo coordinate, passes clone_outputs=False, and checks status post-sync."""
-    from unittest.mock import patch
-
+def test_pool_check_pending_statuses_local():
+    """Verify pool.check_pending_statuses_local clears healthy statuses and fails closed on nonzero status."""
     import pytest
 
     pool = SharedStepBufferPool(torch.device("cpu"))
@@ -1121,65 +941,6 @@ def test_benchmark_deferred_status_and_pool_local_check():
         pool.check_pending_statuses_local()
     assert pool._pending == []
     assert fake_session._failed is True
-
-    # Verify MlaDecodeLayerAdapter defers status check when _benchmark_active + _megakernel_benchmark_defer_status
-    layer = _make_fake_mla_layer(layer_idx=7, is_mtp=False)
-    st_out = torch.zeros(8, dtype=torch.int32)
-    fake_binding = types.SimpleNamespace(outputs=[None, None, None, None, None, None, st_out])
-
-    class _FakeMlaSess:
-        def __init__(self):
-            self._pending_benchmark_status = None
-
-        def ensure_geometry(self, *a, **kw):
-            return fake_binding
-
-        def stage_step_metadata(self, *a, **kw):
-            pass
-
-        def run_binding(self, *a, **kw):
-            rows = kw["hidden_states"].shape[0]
-            return (
-                torch.zeros(rows, 4096, dtype=torch.bfloat16),
-                torch.zeros(rows, 4, 4096, dtype=torch.bfloat16),
-                torch.zeros(rows, 4, 1, dtype=torch.float32),
-                torch.zeros(rows, 4, 4, dtype=torch.float32),
-            )
-
-    mla_sess = _FakeMlaSess()
-    coord_calls = [0]
-    mla_adapter = MlaDecodeLayerAdapter(
-        types.SimpleNamespace(session=mla_sess),
-        lambda _l: True,
-        metadata_provider=lambda _l, pos: {"active_rows": int(pos.shape[0])},
-        coordinate=lambda _l, _e: (coord_calls.__setitem__(0, coord_calls[0] + 1) or True),
-        control_group=object(),
-        control_device="cpu",
-    )
-    mla_adapter.install(layer, use_custom_op=False)
-    mla_adapter._benchmark_active = True
-    layer._megakernel_benchmark_defer_status = True
-    try:
-        with (
-            patch.object(torch.distributed, "is_initialized", return_value=True),
-            patch.object(
-                torch.distributed,
-                "all_reduce",
-                side_effect=AssertionError("must not call all_reduce inside timed window"),
-            ),
-        ):
-            layer._megakernel_benchmark_forward(
-                torch.zeros(2, dtype=torch.int32),
-                torch.zeros(2, 4096, dtype=torch.bfloat16),
-                torch.zeros(2, 4, 4096, dtype=torch.bfloat16),
-                torch.zeros(2, 4, 1, dtype=torch.float32),
-                torch.zeros(2, 4, 4, dtype=torch.float32),
-            )
-    finally:
-        mla_adapter._benchmark_active = False
-        layer._megakernel_benchmark_defer_status = False
-    assert coord_calls[0] == 0
-    assert mla_sess._pending_benchmark_status is st_out
 
 
 def test_extract_mla_step_metadata_allows_unconditional_sfa_pcp_slot_mapping():

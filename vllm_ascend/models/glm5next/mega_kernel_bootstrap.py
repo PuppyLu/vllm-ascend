@@ -48,7 +48,6 @@ from vllm_ascend.models.glm5next.mega_kernel_adapter import (
     MegaKernelModelBackend,
     MlaDecodeLayerAdapter,
     StepDecodeCoordinator,
-    benchmark_consumer_ready,
     coordinate_layer_preflight,
     default_mla_metadata_provider,
     validate_model_path_config,
@@ -270,6 +269,382 @@ def _all_true(local, device, group):
     flag = torch.tensor([int(bool(local))], dtype=torch.int32, device=device)
     dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=group)
     return bool(flag.item())
+
+
+def _gather_equal(value: Any, world: int, group: Any, err_msg: str) -> None:
+    gathered: list[Any] = [None] * world
+    dist.all_gather_object(gathered, value, group=group)
+    if any(x != value for x in gathered):
+        raise RuntimeError(err_msg)
+
+
+def _mla_routed_expert_contract(weights: dict[str, Any]) -> tuple[Any, ...]:
+    up, down = weights["routed_gate_up_weight"], weights["routed_down_weight"]
+    up_s, down_s = weights.get("routed_gate_up_scale"), weights.get("routed_down_scale")
+    return (
+        str(up.dtype),
+        "fractal_nz" if _is_nz(up) else "dense",
+        str(down.dtype),
+        "fractal_nz" if _is_nz(down) else "dense",
+        str(up_s.dtype) if isinstance(up_s, torch.Tensor) else None,
+        str(down_s.dtype) if isinstance(down_s, torch.Tensor) else None,
+    )
+
+
+_MLA_REPLICATED_FIELDS = (
+    "attn_hc_fn",
+    "attn_hc_scale",
+    "attn_hc_base",
+    "input_norm_weight",
+    "qkv_a_weight",
+    "qkv_a_scale",
+    "q_a_norm_weight",
+    "kv_a_norm_weight",
+    "idx_wq_b_weight",
+    "idx_wq_b_scale",
+    "idx_wk_weights_proj",
+    "idx_k_norm_weight",
+    "idx_k_norm_bias",
+    "idx_compress_gate",
+    "idx_compress_ape",
+    "ffn_hc_fn",
+    "ffn_hc_scale",
+    "ffn_hc_base",
+    "ffn_norm_weight",
+    "router_weight",
+    "router_bias",
+)
+
+
+def _verify_hccl_domains_and_warmup(
+    *,
+    tp: Any,
+    ep: Any,
+    tp_name: str,
+    ep_name: str,
+    tp_partition: list[list[int]],
+    dp_size: int,
+    tp_size: int,
+    ep_world: int,
+    world: int,
+    routed_moe_tp: bool,
+    device: torch.device,
+    control_device: torch.device,
+    control: Any,
+) -> None:
+    """Verify TP/EP HCCL domain identity on CPU Gloo before running guarded device warmup collectives."""
+    all_domain_names: list[Any] = [None] * world
+    dist.all_gather_object(all_domain_names, (tp_name, ep_name), group=control)
+    ep_names = [pair[1] for pair in all_domain_names]
+    dp_tp_names = []
+    for d in range(dp_size):
+        grp_names = [all_domain_names[r][0] for r in tp_partition[d]]
+        if len(set(grp_names)) != 1:
+            raise RuntimeError(f"MC2 TP domain name disagrees within DP replica {d}")
+        dp_tp_names.append(grp_names[0])
+    if routed_moe_tp:
+        if len(set(ep_names)) != world:
+            raise RuntimeError("MC2 1-rank EP HCCL domain names must be distinct across ranks")
+        if len(set(dp_tp_names)) != dp_size or bool(set(ep_names) & set(dp_tp_names)):
+            raise RuntimeError("MC2 TP/EP HCCL communicator domains must be distinct across DP replicas")
+    else:
+        if len(set(ep_names)) != 1:
+            raise RuntimeError("MC2 EP HCCL domain name disagrees across ranks")
+        if len(set(dp_tp_names)) != dp_size or ep_name in dp_tp_names:
+            raise RuntimeError("MC2 TP/EP HCCL communicator domains must be distinct across DP replicas")
+
+    for label, group, expected_sum in (("TP", tp, tp_size), ("EP", ep, ep_world)):
+        if group is None:
+            continue
+        warmup_error: Exception | None = None
+        try:
+            ping = torch.ones(16, dtype=torch.float32, device=device)
+            dist.all_reduce(ping, group=group)
+            if not bool(torch.all(ping == expected_sum).item()):
+                raise ValueError(f"HCCL {label} domain warmup mismatch")
+        except Exception as exc:
+            warmup_error = exc
+        agree_or_abort(warmup_error, control_device, control, f"MC2 {label} HCCL warmup")
+        if warmup_error is not None:
+            raise warmup_error
+    torch.npu.synchronize(device)
+
+
+def _validate_mla_manifest_layer(
+    mla_item: Any,
+    m_weights: dict[str, Any],
+    *,
+    layer_idx: int,
+    mla_tp_digest: str,
+    mla_rep_digest: bytes,
+    rank: int,
+    world: int,
+    tp_rank: int,
+    tp_size: int,
+    routed_moe_tp: bool,
+    require_reviewed_mla_manifest: bool,
+) -> None:
+    """Validate optional/required MLA manifest digests for a single backbone MLA layer."""
+    if not isinstance(mla_item, dict):
+        if require_reviewed_mla_manifest:
+            raise ValueError(f"MLA manifest entry missing for layer {layer_idx}")
+        return
+    exp_len = tp_size if routed_moe_tp else world
+    exp_idx = tp_rank if routed_moe_tp else rank
+    digest_checks = (
+        (
+            "expert_shard_digests",
+            exp_len,
+            exp_idx,
+            expert_bank_digest(m_weights),
+            f"MLA manifest expert_shard_digests must be a list of {exp_len} SHA-256 hex strings",
+            f"MLA layer {layer_idx} local expert shard disagrees with manifest",
+        ),
+        (
+            "tp_shard_digests",
+            tp_size,
+            tp_rank,
+            mla_tp_digest,
+            "MLA manifest tp_shard_digests must be a list of TP-size SHA-256 hex strings",
+            f"MLA layer {layer_idx} local TP shard disagrees with manifest",
+        ),
+    )
+    for key, req_len, idx, actual_hex, bad_fmt_msg, mismatch_msg in digest_checks:
+        val = mla_item.get(key)
+        if val is not None:
+            if not isinstance(val, list) or len(val) != req_len or not all(_is_valid_sha256_hex(d) for d in val):
+                raise ValueError(bad_fmt_msg)
+            if actual_hex != val[idx]:
+                raise ValueError(mismatch_msg)
+        elif require_reviewed_mla_manifest:
+            raise ValueError(f"MLA manifest layer {layer_idx} missing required {key}")
+    exp_rep_hex = mla_item.get("observed_replicated_digest")
+    if exp_rep_hex is not None:
+        if not _is_valid_sha256_hex(exp_rep_hex):
+            raise ValueError(
+                f"MLA manifest layer {layer_idx} observed_replicated_digest must be a lowercase SHA-256 hex string"
+            )
+        if mla_rep_digest.hex() != exp_rep_hex:
+            raise ValueError(f"MLA layer {layer_idx} replicated weights differ from manifest digest")
+    elif require_reviewed_mla_manifest:
+        raise ValueError(f"MLA manifest layer {layer_idx} missing required observed_replicated_digest")
+
+
+def _bootstrap_mla_or_mtp_layer(
+    layer: Any,
+    *,
+    is_mtp: bool,
+    layer_ordinal: int,
+    cfg: dict[str, Any],
+    manifest_mla_layers: dict[str, Any] | None,
+    require_reviewed_mla_manifest: bool,
+    tp_name: str,
+    ep_name: str,
+    rank: int,
+    world: int,
+    dp_size: int,
+    tp_size: int,
+    tp_rank: int,
+    ep_rank: int,
+    ep_world: int,
+    routed_moe_tp: bool,
+    expert_interleave: bool,
+    mla_mode_cfg: int,
+    kda_heads_bank: int,
+    device: torch.device,
+    control_device: torch.device,
+    control: Any,
+    pool: SharedStepBufferPool,
+    mla_op: Any,
+    mla_prepare_fn: Any,
+) -> tuple[Any, MegaKernelMlaBackend]:
+    """Cold-admit and verify one MLA backbone layer or MTP block across all ranks."""
+    kind = "MTP" if is_mtp else "MLA"
+    eff_ep_rank = rank if is_mtp else ep_rank
+    eff_ep_world = world if is_mtp else ep_world
+    eff_routed_tp = False if is_mtp else routed_moe_tp
+    local_error = None
+    rep_digest = b""
+    tp_digest = ""
+    variant_bytes = b""
+    shared_width = 0
+    expert_contract: tuple[Any, ...] = ()
+    session = backend = None
+    try:
+        attn = layer.self_attn
+        model_heads = getattr(attn, "num_heads", None)
+        if type(model_heads) is int and int(attn.num_local_heads) * tp_size != model_heads:
+            raise ValueError(f"{kind} layer TP head shard disagrees with DPxTP=EP topology")
+        attn_tp_rank = getattr(attn, "tp_rank", None)
+        if type(attn_tp_rank) is int and attn_tp_rank != tp_rank:
+            raise ValueError(f"{kind} layer tp_rank disagrees with DPxTP=EP topology")
+        map_kwargs: dict[str, Any] = dict(
+            ep_rank=eff_ep_rank,
+            ep_world=eff_ep_world,
+            allow_nz=cfg.get("allow_nz") is True,
+            expert_postprocessed=True,
+            expert_interleave=expert_interleave,
+            validate_variant=False,
+        )
+        if not is_mtp:
+            map_kwargs.update(routed_moe_tp=eff_routed_tp, tp_size=tp_size, tp_rank=tp_rank)
+        weights = map_mla_static_weights(layer, **map_kwargs)
+        weights = _reuse_or_align_weights(
+            weights,
+            device,
+            check_abi_tensor,
+            aligned_copy,
+            allow_routed_tp_expert=eff_routed_tp,
+        )
+        variant_bytes = repr(validate_mla_dtype_variant(weights)).encode("ascii")
+        shared_width = int(weights["shared_down_weight"].shape[1])
+        expert_contract = _mla_routed_expert_contract(weights)
+        mla_item = None if is_mtp or manifest_mla_layers is None else manifest_mla_layers.get(str(layer.layer_idx))
+        manifest_shared = None
+        if isinstance(mla_item, dict) and "model_shared_intermediate" in mla_item:
+            manifest_shared = mla_item["model_shared_intermediate"]
+            if type(manifest_shared) is not int:
+                raise ValueError("MLA manifest model_shared_intermediate must be an integer")
+        validate_shared_expert_tp_layout(
+            layer,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
+            local_shared_width=shared_width,
+            model_shared_intermediate=manifest_shared,
+        )
+        rep_digest = tensor_sha256(
+            [(n, weights[n]) for n in _MLA_REPLICATED_FIELDS if isinstance(weights.get(n), torch.Tensor)]
+        )
+        need_tp_digest = dp_size > 1 or (
+            not is_mtp
+            and isinstance(mla_item, dict)
+            and (mla_item.get("tp_shard_digests") is not None or require_reviewed_mla_manifest)
+        )
+        if need_tp_digest:
+            tp_digest = tensor_sha256(
+                [(n, weights[n]) for n in MLA_TP_SHARDED_FIELDS if isinstance(weights.get(n), torch.Tensor)]
+            ).hex()
+        if not is_mtp:
+            _validate_mla_manifest_layer(
+                mla_item,
+                weights,
+                layer_idx=layer.layer_idx,
+                mla_tp_digest=tp_digest,
+                mla_rep_digest=rep_digest,
+                rank=rank,
+                world=world,
+                tp_rank=tp_rank,
+                tp_size=tp_size,
+                routed_moe_tp=eff_routed_tp,
+                require_reviewed_mla_manifest=require_reviewed_mla_manifest,
+            )
+        m_cfg = _build_mla_session_config(
+            layer,
+            tp_name=tp_name,
+            ep_name=ep_name,
+            tp_alg=cfg["tp_algorithm"],
+            ep_alg=cfg["ep_algorithm"],
+            ep_rank=eff_ep_rank,
+            ep_world=eff_ep_world,
+            device=device,
+            tp_size=tp_size,
+            mla_mode=mla_mode_cfg,
+            kda_heads_for_bank=kda_heads_bank,
+            routed_moe_tp=eff_routed_tp,
+        )
+        if (
+            not is_mtp
+            and abs(m_cfg.idx_k_norm_eps - m_cfg.rms_norm_eps) > 1e-12
+            and not mla_extension_supports_idx_k_norm_eps()
+        ):
+            raise RuntimeError(
+                f"MLA layer {layer.layer_idx} has idx_k_norm_eps={m_cfg.idx_k_norm_eps} != "
+                f"rms_norm_eps={m_cfg.rms_norm_eps}, which requires a 7-float MLA Torch extension"
+            )
+        session = create_mla_torch_session(
+            m_cfg,
+            layer_idx=layer.layer_idx,
+            layer_ordinal=layer_ordinal,
+            static_weights=weights,
+            buffer_pool=pool,
+            op=mla_op,
+            prepare_fn=mla_prepare_fn,
+        )
+        int_attrs = session._int_attrs()
+        expected_world_pair = [eff_ep_world, tp_size]
+        if len(int_attrs) != 16 or int_attrs[-2:] != expected_world_pair:
+            raise ValueError(
+                f"{kind} layer {layer.layer_idx} 16-int attr ABI mismatch: got {int_attrs[-2:]} "
+                f"expected {expected_world_pair}"
+            )
+        backend = MegaKernelMlaBackend(session, weights)
+        backend.validate_static_once(layer)
+    except Exception as exc:
+        local_error = exc
+    agree_or_abort(
+        local_error,
+        control_device,
+        control,
+        f"{kind} bootstrap layer {layer.layer_idx}",
+        scratch=pool.get_agree_scratch(),
+    )
+    if local_error is not None:
+        raise local_error
+
+    all_contracts: list[Any] = [None] * world
+    dist.all_gather_object(all_contracts, (shared_width, expert_contract), group=control)
+    all_shared_widths = [item[0] for item in all_contracts]
+    all_expert_contracts = [item[1] for item in all_contracts]
+    tp0_widths = all_shared_widths[:tp_size]
+    if any(all_shared_widths[d * tp_size : (d + 1) * tp_size] != tp0_widths for d in range(dp_size)):
+        raise RuntimeError(
+            f"startup {kind} shared-expert widths disagree across TP/DP replicas on layer {layer.layer_idx}"
+        )
+    if len(set(all_expert_contracts)) != 1:
+        raise RuntimeError(
+            f"startup {kind} routed-expert dtype/layout disagrees across EP ranks on layer "
+            f"{layer.layer_idx}: {all_expert_contracts}"
+        )
+    digest_agreement(
+        variant_bytes, control_device, control, f"startup {kind} dtype/layout variant layer {layer.layer_idx}"
+    )
+    if dp_size > 1:
+        all_tp_digests: list[Any] = [None] * world
+        dist.all_gather_object(all_tp_digests, tp_digest, group=control)
+        tp0_digests = all_tp_digests[:tp_size]
+        for d in range(1, dp_size):
+            if all_tp_digests[d * tp_size : (d + 1) * tp_size] != tp0_digests:
+                raise RuntimeError(
+                    f"startup {kind} TP-shard weights disagree across DP replicas on layer "
+                    f"{layer.layer_idx} (dp_rank={d})"
+                )
+    digest_agreement(
+        rep_digest, control_device, control, f"startup replicated {kind} weight contract layer {layer.layer_idx}"
+    )
+    assert session is not None and backend is not None
+    return session, backend
+
+
+def _mark_skip_gdn_conv_output_zero(runner: Any, layers: list[Any]) -> None:
+    fused_kda_prefixes = {
+        getattr(getattr(layer, "self_attn", None), "prefix", None)
+        for layer in layers
+        if isinstance(getattr(getattr(layer, "self_attn", None), "prefix", None), str)
+    }
+    attn_groups = getattr(runner, "attn_groups", None)
+    if not fused_kda_prefixes or not attn_groups:
+        return
+    for groups in attn_groups:
+        for group in groups:
+            g_names = getattr(group, "layer_names", None)
+            get_builder = getattr(group, "get_metadata_builder", None)
+            if g_names and callable(get_builder) and all(n in fused_kda_prefixes for n in g_names):
+                try:
+                    builder = get_builder(0)
+                    if hasattr(builder, "_conv_output_buffer"):
+                        builder._megakernel_skip_conv_output_zero = True
+                except Exception:
+                    pass
 
 
 def _collect_decoder_layers(
@@ -854,29 +1229,6 @@ def bootstrap(runner: Any, config_path: str):
         mtp_model = getattr(getattr(runner, "drafter", None), "model", None) if enable_mtp else None
         mtp_blocks = _mtp_block_list(mtp_model) if enable_mtp else []
         mtp_ids = [layer.layer_idx for layer in mtp_blocks]
-        valid_bench_ids = set(ids) | set(mla_ids)
-        bench_cfg = cfg.get("single_layer_benchmark")
-        if bench_cfg is not None:
-            if not isinstance(bench_cfg, dict):
-                raise ValueError("single_layer_benchmark must be an object")
-            if use_full_graph or cg_mode_name != "NONE":
-                raise ValueError(
-                    "single_layer_benchmark requires eager mode (cudagraph_mode NONE / enforce_eager=True)"
-                )
-            if (
-                type(bench_cfg.get("layer")) is not int
-                or bench_cfg["layer"] not in valid_bench_ids
-                or type(bench_cfg.get("rows")) is not int
-                or bench_cfg["rows"] <= 0
-                or type(bench_cfg.get("warmup")) is not int
-                or bench_cfg["warmup"] < 0
-                or type(bench_cfg.get("samples")) is not int
-                or bench_cfg["samples"] < 1
-                or not isinstance(bench_cfg.get("output"), str)
-                or not Path(bench_cfg["output"]).is_absolute()
-                or bench_cfg.get("event_stream_join_attested") is not True
-            ):
-                raise ValueError("invalid single-layer benchmark config or missing event-stream attestation")
     except Exception as exc:
         local_error = exc
     agree_or_abort(local_error, device, dist.group.WORLD, "MC2 bootstrap local setup")
@@ -929,24 +1281,12 @@ def bootstrap(runner: Any, config_path: str):
         getattr(compilation_cfg, "max_cudagraph_capture_size", None),
         getattr(scheduler_cfg, "max_num_seqs", None),
     )
-    all_cg_sigs: list[Any] = [None] * world
-    dist.all_gather_object(all_cg_sigs, local_cg_sig, group=control)
-    if any(sig != local_cg_sig for sig in all_cg_sigs):
-        raise RuntimeError("graph mode or cudagraph capture configuration disagrees across ranks")
-    all_ids = [None] * world
-    dist.all_gather_object(all_ids, ids, group=control)
-    if any(x != ids for x in all_ids):
-        raise RuntimeError("target layer lists disagree across ranks")
+    _gather_equal(local_cg_sig, world, control, "graph mode or cudagraph capture configuration disagrees across ranks")
+    _gather_equal(ids, world, control, "target layer lists disagree across ranks")
     if enable_mla:
-        all_mla_ids = [None] * world
-        dist.all_gather_object(all_mla_ids, mla_ids, group=control)
-        if any(x != mla_ids for x in all_mla_ids):
-            raise RuntimeError("target MLA layer lists disagree across ranks")
+        _gather_equal(mla_ids, world, control, "target MLA layer lists disagree across ranks")
     if enable_mtp:
-        all_mtp_ids = [None] * world
-        dist.all_gather_object(all_mtp_ids, mtp_ids, group=control)
-        if any(x != mtp_ids for x in all_mtp_ids):
-            raise RuntimeError("target MTP layer lists disagree across ranks")
+        _gather_equal(mtp_ids, world, control, "target MTP layer lists disagree across ranks")
     pre_resharded_kda: dict[int, Any] | None = None
     if hybrid_ep_to_tp:
         pre_resharded_kda = {}
@@ -1081,58 +1421,21 @@ def bootstrap(runner: Any, config_path: str):
             control,
             "MC2 MLA HCCL window budget",
         )
-    # Globally verify TP/EP HCCL domain names across all EP ranks on CPU Gloo
-    # BEFORE any TP/EP device collectives so a single TP subgroup mismatch can
-    # never leave peer DP replicas hanging in subsequent EP collectives.
-    all_domain_names: list[Any] = [None] * world
-    dist.all_gather_object(all_domain_names, (tp_name, ep_name), group=control)
-    ep_names = [pair[1] for pair in all_domain_names]
-    dp_tp_names = []
-    for d in range(dp_size):
-        grp_names = [all_domain_names[r][0] for r in tp_partition[d]]
-        if len(set(grp_names)) != 1:
-            raise RuntimeError(f"MC2 TP domain name disagrees within DP replica {d}")
-        dp_tp_names.append(grp_names[0])
-    if routed_moe_tp:
-        if len(set(ep_names)) != world:
-            raise RuntimeError("MC2 1-rank EP HCCL domain names must be distinct across ranks")
-        if len(set(dp_tp_names)) != dp_size or bool(set(ep_names) & set(dp_tp_names)):
-            raise RuntimeError("MC2 TP/EP HCCL communicator domains must be distinct across DP replicas")
-    else:
-        if len(set(ep_names)) != 1:
-            raise RuntimeError("MC2 EP HCCL domain name disagrees across ranks")
-        if len(set(dp_tp_names)) != dp_size or ep_name in dp_tp_names:
-            raise RuntimeError("MC2 TP/EP HCCL communicator domains must be distinct across DP replicas")
-
-    # Each device warmup collective is followed immediately by a full-EP CPU Gloo
-    # agree_or_abort barrier before any subsequent device collective runs so a
-    # local check failure on one rank can never strand peer ranks in a later
-    # device collective. Domain name identity was already proved above on control.
-    tp_warmup_error: Exception | None = None
-    try:
-        ping = torch.ones(16, dtype=torch.float32, device=device)
-        dist.all_reduce(ping, group=tp)
-        if not bool(torch.all(ping == tp_size).item()):
-            raise ValueError("HCCL TP domain warmup mismatch")
-    except Exception as exc:
-        tp_warmup_error = exc
-    agree_or_abort(tp_warmup_error, control_device, control, "MC2 TP HCCL warmup")
-    if tp_warmup_error is not None:
-        raise tp_warmup_error
-
-    if ep is not None:
-        ep_warmup_error: Exception | None = None
-        try:
-            ping = torch.ones(16, dtype=torch.float32, device=device)
-            dist.all_reduce(ping, group=ep)
-            if not bool(torch.all(ping == ep_world).item()):
-                raise ValueError("HCCL EP domain warmup mismatch")
-        except Exception as exc:
-            ep_warmup_error = exc
-        agree_or_abort(ep_warmup_error, control_device, control, "MC2 EP HCCL warmup")
-        if ep_warmup_error is not None:
-            raise ep_warmup_error
-    torch.npu.synchronize(device)
+    _verify_hccl_domains_and_warmup(
+        tp=tp,
+        ep=ep,
+        tp_name=tp_name,
+        ep_name=ep_name,
+        tp_partition=tp_partition,
+        dp_size=dp_size,
+        tp_size=tp_size,
+        ep_world=ep_world,
+        world=world,
+        routed_moe_tp=routed_moe_tp,
+        device=device,
+        control_device=control_device,
+        control=control,
+    )
 
     use_repeatable = repeatable_executor and prepare_fn is not None
     sync_per_layer = (not use_repeatable) if sync_per_layer_cfg is None else sync_per_layer_cfg
@@ -1527,91 +1830,23 @@ def bootstrap(runner: Any, config_path: str):
         del actual_layer
         return _gate.is_pure_decode()
 
-    def _record_benchmark_report(report: dict[str, Any]) -> bool:
-        report["consumer_timing_policy"] = "device_synchronize_only"
-        write_error = None
-        if rank == 0:
-            try:
-                with Path(bench_cfg["output"]).open("x", encoding="utf-8") as f:
-                    json.dump(report, f, ensure_ascii=False, indent=2)
-                    f.write("\n")
-            except Exception as exc:
-                write_error = exc
-        agree_or_abort(
-            write_error,
-            control_device,
-            control,
-            "single-layer benchmark report",
-            scratch=pool.get_agree_scratch(),
+    adapters = [
+        (
+            layer,
+            DecodeLayerAdapter(
+                backend,
+                coordinate,
+                execution_mode,
+                decode_evidence,
+                coordinator=coordinator,
+            ),
         )
-        if write_error is not None:
-            raise write_error
-        return True
-
-    adapters = []
-    for layer, backend in layer_backends:
-        benchmark = None
-        if bench_cfg is not None and layer.layer_idx == bench_cfg["layer"]:
-
-            def benchmark(actual_layer, positions, hidden_states, residual, post, comb, decode):
-                if decode.rows != bench_cfg["rows"]:
-                    return False
-                from vllm_ascend.models.glm5next.mega_kernel_layer_bench import measure
-
-                def consumer_ready(mode, outputs):
-                    del mode
-                    benchmark_consumer_ready(outputs)
-
-                report = measure(
-                    actual_layer,
-                    positions,
-                    hidden_states,
-                    residual,
-                    post,
-                    comb,
-                    control_group=control,
-                    control_device=control_device,
-                    consumer_ready=consumer_ready,
-                    events_join_required_work=True,
-                    logical_step_agreed=True,
-                    expected_rows=bench_cfg["rows"],
-                    warmup=bench_cfg["warmup"],
-                    samples=bench_cfg["samples"],
-                )
-                return _record_benchmark_report(report)
-
-        adapters.append(
-            (
-                layer,
-                DecodeLayerAdapter(
-                    backend,
-                    coordinate,
-                    execution_mode,
-                    decode_evidence,
-                    benchmark,
-                    coordinator=coordinator,
-                ),
-            )
-        )
+        for layer, backend in layer_backends
+    ]
 
     all_layer_backends = list(layer_backends)
     mla_adapters: list[tuple[Any, Any]] = []
     if enable_mla or enable_mtp:
-
-        def _mla_routed_expert_contract(weights: dict[str, Any]) -> tuple[Any, ...]:
-            up = weights["routed_gate_up_weight"]
-            down = weights["routed_down_weight"]
-            up_scale = weights.get("routed_gate_up_scale")
-            down_scale = weights.get("routed_down_scale")
-            return (
-                str(up.dtype),
-                "fractal_nz" if _is_nz(up) else "dense",
-                str(down.dtype),
-                "fractal_nz" if _is_nz(down) else "dense",
-                str(up_scale.dtype) if isinstance(up_scale, torch.Tensor) else None,
-                str(down_scale.dtype) if isinstance(down_scale, torch.Tensor) else None,
-            )
-
         local_mla_ext_error = None
         mla_op = None
         mla_prepare_fn = None
@@ -1646,32 +1881,31 @@ def bootstrap(runner: Any, config_path: str):
         if local_mla_ext_error is not None:
             raise local_mla_ext_error
         kda_heads_bank = int(layers[0].self_attn.local_num_heads) if layers else 8
-        _MLA_REPLICATED_FIELDS = (
-            "attn_hc_fn",
-            "attn_hc_scale",
-            "attn_hc_base",
-            "input_norm_weight",
-            "qkv_a_weight",
-            "qkv_a_scale",
-            "q_a_norm_weight",
-            "kv_a_norm_weight",
-            "idx_wq_b_weight",
-            "idx_wq_b_scale",
-            "idx_wk_weights_proj",
-            "idx_k_norm_weight",
-            "idx_k_norm_bias",
-            "idx_compress_gate",
-            "idx_compress_ape",
-            "ffn_hc_fn",
-            "ffn_hc_scale",
-            "ffn_hc_base",
-            "ffn_norm_weight",
-            "router_weight",
-            "router_bias",
+        shared_mla_kwargs = dict(
+            cfg=cfg,
+            manifest_mla_layers=manifest_mla_layers,
+            require_reviewed_mla_manifest=require_reviewed_mla_manifest,
+            tp_name=tp_name,
+            ep_name=ep_name,
+            rank=rank,
+            world=world,
+            dp_size=dp_size,
+            tp_size=tp_size,
+            tp_rank=tp_rank,
+            ep_rank=ep_rank,
+            ep_world=ep_world,
+            routed_moe_tp=routed_moe_tp,
+            expert_interleave=expert_interleave,
+            mla_mode_cfg=mla_mode_cfg,
+            kda_heads_bank=kda_heads_bank,
+            device=device,
+            control_device=control_device,
+            control=control,
+            pool=pool,
+            mla_op=mla_op,
+            mla_prepare_fn=mla_prepare_fn,
         )
         if enable_mla:
-            # Reassign layer_ordinal over sorted (KDA + MLA) backbone layers so alternating
-            # ping-pong _OutputBank slots enable zero-copy KDA <-> MLA direct_link!
             combined_backbone = sorted(
                 [(layer.layer_idx, layer) for layer in layers] + [(layer.layer_idx, layer) for layer in mla_layers],
                 key=lambda item: item[0],
@@ -1680,262 +1914,11 @@ def bootstrap(runner: Any, config_path: str):
             for layer, backend in layer_backends:
                 backend.session.layer_ordinal = ordinal_by_idx[layer.layer_idx]
             for mla_layer in mla_layers:
-                local_mla_error = None
-                mla_rep_digest = b""
-                mla_tp_digest = ""
-                mla_variant_bytes = b""
-                mla_shared_width = 0
-                mla_expert_contract: tuple[Any, ...] = ()
-                try:
-                    mla_attn = mla_layer.self_attn
-                    mla_model_heads = getattr(mla_attn, "num_heads", None)
-                    if type(mla_model_heads) is int and int(mla_attn.num_local_heads) * tp_size != mla_model_heads:
-                        raise ValueError("MLA layer TP head shard disagrees with DPxTP=EP topology")
-                    mla_attn_tp_rank = getattr(mla_attn, "tp_rank", None)
-                    if type(mla_attn_tp_rank) is int and mla_attn_tp_rank != tp_rank:
-                        raise ValueError("MLA layer tp_rank disagrees with DPxTP=EP topology")
-                    m_weights = map_mla_static_weights(
-                        mla_layer,
-                        ep_rank=ep_rank,
-                        ep_world=ep_world,
-                        allow_nz=cfg.get("allow_nz") is True,
-                        expert_postprocessed=True,
-                        expert_interleave=expert_interleave,
-                        validate_variant=False,
-                        routed_moe_tp=routed_moe_tp,
-                        tp_size=tp_size,
-                        tp_rank=tp_rank,
-                    )
-                    m_weights = _reuse_or_align_weights(
-                        m_weights,
-                        device,
-                        check_abi_tensor,
-                        aligned_copy,
-                        allow_routed_tp_expert=routed_moe_tp,
-                    )
-                    mla_variant = validate_mla_dtype_variant(m_weights)
-                    mla_variant_bytes = repr(mla_variant).encode("ascii")
-                    mla_shared_width = int(m_weights["shared_down_weight"].shape[1])
-                    mla_expert_contract = _mla_routed_expert_contract(m_weights)
-                    mla_item = (
-                        manifest_mla_layers.get(str(mla_layer.layer_idx)) if manifest_mla_layers is not None else None
-                    )
-                    mla_manifest_shared = None
-                    if isinstance(mla_item, dict) and "model_shared_intermediate" in mla_item:
-                        raw_mla_shared = mla_item["model_shared_intermediate"]
-                        if type(raw_mla_shared) is not int:
-                            raise ValueError("MLA manifest model_shared_intermediate must be an integer")
-                        mla_manifest_shared = raw_mla_shared
-                    validate_shared_expert_tp_layout(
-                        mla_layer,
-                        tp_rank=tp_rank,
-                        tp_size=tp_size,
-                        local_shared_width=mla_shared_width,
-                        model_shared_intermediate=mla_manifest_shared,
-                    )
-                    mla_rep_fields = [
-                        (name, m_weights[name])
-                        for name in _MLA_REPLICATED_FIELDS
-                        if isinstance(m_weights.get(name), torch.Tensor)
-                    ]
-                    mla_rep_digest = tensor_sha256(mla_rep_fields)
-                    need_mla_tp_digest = dp_size > 1 or (
-                        isinstance(mla_item, dict)
-                        and (mla_item.get("tp_shard_digests") is not None or require_reviewed_mla_manifest)
-                    )
-                    if need_mla_tp_digest:
-                        mla_tp_fields = [
-                            (name, m_weights[name])
-                            for name in MLA_TP_SHARDED_FIELDS
-                            if isinstance(m_weights.get(name), torch.Tensor)
-                        ]
-                        mla_tp_digest = tensor_sha256(mla_tp_fields).hex()
-                    if isinstance(mla_item, dict):
-                        exp_digests = mla_item.get("expert_shard_digests")
-                        if exp_digests is not None:
-                            expected_mla_exp_digests = tp_size if routed_moe_tp else world
-                            mla_exp_digest_idx = tp_rank if routed_moe_tp else rank
-                            if (
-                                not isinstance(exp_digests, list)
-                                or len(exp_digests) != expected_mla_exp_digests
-                                or not all(_is_valid_sha256_hex(d) for d in exp_digests)
-                            ):
-                                raise ValueError(
-                                    "MLA manifest expert_shard_digests must be a list of "
-                                    f"{expected_mla_exp_digests} SHA-256 hex strings"
-                                )
-                            if expert_bank_digest(m_weights) != exp_digests[mla_exp_digest_idx]:
-                                raise ValueError(
-                                    f"MLA layer {mla_layer.layer_idx} local expert shard disagrees with manifest"
-                                )
-                        elif require_reviewed_mla_manifest:
-                            raise ValueError(
-                                f"MLA manifest layer {mla_layer.layer_idx} missing required expert_shard_digests"
-                            )
-                        tp_digests = mla_item.get("tp_shard_digests")
-                        if tp_digests is not None:
-                            if (
-                                not isinstance(tp_digests, list)
-                                or len(tp_digests) != tp_size
-                                or not all(_is_valid_sha256_hex(d) for d in tp_digests)
-                            ):
-                                raise ValueError(
-                                    "MLA manifest tp_shard_digests must be a list of TP-size SHA-256 hex strings"
-                                )
-                            if mla_tp_digest != tp_digests[tp_rank]:
-                                raise ValueError(
-                                    f"MLA layer {mla_layer.layer_idx} local TP shard disagrees with manifest"
-                                )
-                        elif require_reviewed_mla_manifest:
-                            raise ValueError(
-                                f"MLA manifest layer {mla_layer.layer_idx} missing required tp_shard_digests"
-                            )
-                        if (
-                            "observed_replicated_digest" in mla_item
-                            and mla_item["observed_replicated_digest"] is not None
-                        ):
-                            exp_rep_hex = mla_item["observed_replicated_digest"]
-                            if not _is_valid_sha256_hex(exp_rep_hex):
-                                raise ValueError(
-                                    f"MLA manifest layer {mla_layer.layer_idx} observed_replicated_digest "
-                                    "must be a lowercase SHA-256 hex string"
-                                )
-                            if mla_rep_digest.hex() != exp_rep_hex:
-                                raise ValueError(
-                                    f"MLA layer {mla_layer.layer_idx} replicated weights differ from manifest digest"
-                                )
-                        elif require_reviewed_mla_manifest:
-                            raise ValueError(
-                                f"MLA manifest layer {mla_layer.layer_idx} missing required observed_replicated_digest"
-                            )
-                    elif require_reviewed_mla_manifest:
-                        raise ValueError(f"MLA manifest entry missing for layer {mla_layer.layer_idx}")
-                    m_cfg = _build_mla_session_config(
-                        mla_layer,
-                        tp_name=tp_name,
-                        ep_name=ep_name,
-                        tp_alg=cfg["tp_algorithm"],
-                        ep_alg=cfg["ep_algorithm"],
-                        ep_rank=ep_rank,
-                        ep_world=ep_world,
-                        device=device,
-                        tp_size=tp_size,
-                        mla_mode=mla_mode_cfg,
-                        kda_heads_for_bank=kda_heads_bank,
-                        routed_moe_tp=routed_moe_tp,
-                    )
-                    if (
-                        abs(m_cfg.idx_k_norm_eps - m_cfg.rms_norm_eps) > 1e-12
-                        and not mla_extension_supports_idx_k_norm_eps()
-                    ):
-                        raise RuntimeError(
-                            f"MLA layer {mla_layer.layer_idx} has idx_k_norm_eps={m_cfg.idx_k_norm_eps} != "
-                            f"rms_norm_eps={m_cfg.rms_norm_eps}, which requires a 7-float MLA Torch extension"
-                        )
-                    m_session = create_mla_torch_session(
-                        m_cfg,
-                        layer_idx=mla_layer.layer_idx,
-                        layer_ordinal=ordinal_by_idx[mla_layer.layer_idx],
-                        static_weights=m_weights,
-                        buffer_pool=pool,
-                        op=mla_op,
-                        prepare_fn=mla_prepare_fn,
-                    )
-                    int_attrs = m_session._int_attrs()
-                    expected_world_pair = [ep_world, tp_size]
-                    if len(int_attrs) != 16 or int_attrs[-2:] != expected_world_pair:
-                        raise ValueError(
-                            f"MLA layer {mla_layer.layer_idx} 16-int attr ABI mismatch: got {int_attrs[-2:]} "
-                            f"expected {expected_world_pair}"
-                        )
-                    m_backend = MegaKernelMlaBackend(m_session, m_weights)
-                    m_backend.validate_static_once(mla_layer)
-                except Exception as exc:
-                    local_mla_error = exc
-                agree_or_abort(
-                    local_mla_error,
-                    control_device,
-                    control,
-                    f"MLA bootstrap layer {mla_layer.layer_idx}",
-                    scratch=pool.get_agree_scratch(),
-                )
-                if local_mla_error is not None:
-                    raise local_mla_error
-                all_mla_contracts: list[Any] = [None] * world
-                dist.all_gather_object(all_mla_contracts, (mla_shared_width, mla_expert_contract), group=control)
-                all_mla_shared_widths = [item[0] for item in all_mla_contracts]
-                all_mla_expert_contracts = [item[1] for item in all_mla_contracts]
-                mla_tp0_widths = all_mla_shared_widths[:tp_size]
-                if any(
-                    all_mla_shared_widths[d * tp_size : (d + 1) * tp_size] != mla_tp0_widths for d in range(dp_size)
-                ):
-                    raise RuntimeError(
-                        f"startup MLA shared-expert widths disagree across TP/DP replicas on layer "
-                        f"{mla_layer.layer_idx}"
-                    )
-                if len(set(all_mla_expert_contracts)) != 1:
-                    raise RuntimeError(
-                        f"startup MLA routed-expert dtype/layout disagrees across EP ranks on layer "
-                        f"{mla_layer.layer_idx}: {all_mla_expert_contracts}"
-                    )
-                digest_agreement(
-                    mla_variant_bytes,
-                    control_device,
-                    control,
-                    f"startup MLA dtype/layout variant layer {mla_layer.layer_idx}",
-                )
-                if dp_size > 1:
-                    all_mla_tp_digests: list[Any] = [None] * world
-                    dist.all_gather_object(all_mla_tp_digests, mla_tp_digest, group=control)
-                    tp0_digests = all_mla_tp_digests[:tp_size]
-                    for d in range(1, dp_size):
-                        if all_mla_tp_digests[d * tp_size : (d + 1) * tp_size] != tp0_digests:
-                            raise RuntimeError(
-                                f"startup MLA TP-shard weights disagree across DP replicas on layer "
-                                f"{mla_layer.layer_idx} (dp_rank={d})"
-                            )
-                digest_agreement(
-                    mla_rep_digest,
-                    control_device,
-                    control,
-                    f"startup replicated MLA weight contract layer {mla_layer.layer_idx}",
+                m_session, m_backend = _bootstrap_mla_or_mtp_layer(
+                    mla_layer, is_mtp=False, layer_ordinal=ordinal_by_idx[mla_layer.layer_idx], **shared_mla_kwargs
                 )
                 sessions.append(m_session)
                 all_layer_backends.append((mla_layer, m_backend))
-                mla_benchmark = None
-                if bench_cfg is not None and mla_layer.layer_idx == bench_cfg["layer"]:
-
-                    def mla_benchmark(actual_layer, positions, hidden_states, residual, post, comb, meta):
-                        if (
-                            int(hidden_states.shape[0]) != bench_cfg["rows"]
-                            or int(meta.get("active_rows", -1)) != bench_cfg["rows"]
-                        ):
-                            return False
-                        from vllm_ascend.models.glm5next.mega_kernel_layer_bench import measure_mla
-
-                        def consumer_ready(mode, outputs):
-                            del mode
-                            benchmark_consumer_ready(outputs)
-
-                        report = measure_mla(
-                            actual_layer,
-                            positions,
-                            hidden_states,
-                            residual,
-                            post,
-                            comb,
-                            control_group=control,
-                            control_device=control_device,
-                            consumer_ready=consumer_ready,
-                            events_join_required_work=True,
-                            logical_step_agreed=True,
-                            expected_rows=bench_cfg["rows"],
-                            warmup=bench_cfg["warmup"],
-                            samples=bench_cfg["samples"],
-                            mla_meta=meta,
-                        )
-                        return _record_benchmark_report(report)
-
                 mla_adapters.append(
                     (
                         mla_layer,
@@ -1943,7 +1926,6 @@ def bootstrap(runner: Any, config_path: str):
                             m_backend,
                             decode_evidence,
                             metadata_provider=default_mla_metadata_provider,
-                            benchmark=mla_benchmark,
                             coordinate=coordinate,
                             coordinator=coordinator,
                             control_group=control,
@@ -1958,132 +1940,8 @@ def bootstrap(runner: Any, config_path: str):
             ids.sort()
         if enable_mtp:
             for mtp_block in mtp_blocks:
-                local_mtp_error = None
-                mtp_rep_digest = b""
-                mtp_tp_digest = ""
-                mtp_variant_bytes = b""
-                mtp_shared_width = 0
-                mtp_expert_contract: tuple[Any, ...] = ()
-                try:
-                    mtp_attn = mtp_block.self_attn
-                    mtp_model_heads = getattr(mtp_attn, "num_heads", None)
-                    if type(mtp_model_heads) is int and int(mtp_attn.num_local_heads) * tp_size != mtp_model_heads:
-                        raise ValueError("MTP layer TP head shard disagrees with DPxTP=EP topology")
-                    mtp_attn_tp_rank = getattr(mtp_attn, "tp_rank", None)
-                    if type(mtp_attn_tp_rank) is int and mtp_attn_tp_rank != tp_rank:
-                        raise ValueError("MTP layer tp_rank disagrees with DPxTP=EP topology")
-                    mtp_weights = map_mla_static_weights(
-                        mtp_block,
-                        ep_rank=rank,
-                        ep_world=world,
-                        allow_nz=cfg.get("allow_nz") is True,
-                        expert_postprocessed=True,
-                        expert_interleave=expert_interleave,
-                        validate_variant=False,
-                    )
-                    mtp_weights = _reuse_or_align_weights(mtp_weights, device, check_abi_tensor, aligned_copy)
-                    mtp_variant = validate_mla_dtype_variant(mtp_weights)
-                    mtp_variant_bytes = repr(mtp_variant).encode("ascii")
-                    mtp_shared_width = int(mtp_weights["shared_down_weight"].shape[1])
-                    mtp_expert_contract = _mla_routed_expert_contract(mtp_weights)
-                    validate_shared_expert_tp_layout(
-                        mtp_block,
-                        tp_rank=tp_rank,
-                        tp_size=tp_size,
-                        local_shared_width=mtp_shared_width,
-                    )
-                    mtp_rep_fields = [
-                        (name, mtp_weights[name])
-                        for name in _MLA_REPLICATED_FIELDS
-                        if isinstance(mtp_weights.get(name), torch.Tensor)
-                    ]
-                    mtp_rep_digest = tensor_sha256(mtp_rep_fields)
-                    if dp_size > 1:
-                        mtp_tp_fields = [
-                            (name, mtp_weights[name])
-                            for name in MLA_TP_SHARDED_FIELDS
-                            if isinstance(mtp_weights.get(name), torch.Tensor)
-                        ]
-                        mtp_tp_digest = tensor_sha256(mtp_tp_fields).hex()
-                    mtp_cfg = _build_mla_session_config(
-                        mtp_block,
-                        tp_name=tp_name,
-                        ep_name=ep_name,
-                        tp_alg=cfg["tp_algorithm"],
-                        ep_alg=cfg["ep_algorithm"],
-                        ep_rank=rank,
-                        ep_world=world,
-                        device=device,
-                        tp_size=tp_size,
-                        mla_mode=mla_mode_cfg,
-                        kda_heads_for_bank=kda_heads_bank,
-                    )
-                    mtp_session = create_mla_torch_session(
-                        mtp_cfg,
-                        layer_idx=mtp_block.layer_idx,
-                        layer_ordinal=0,
-                        static_weights=mtp_weights,
-                        buffer_pool=pool,
-                        op=mla_op,
-                        prepare_fn=mla_prepare_fn,
-                    )
-                    mtp_int_attrs = mtp_session._int_attrs()
-                    if len(mtp_int_attrs) != 16 or mtp_int_attrs[-2:] != [world, tp_size]:
-                        raise ValueError(
-                            f"MTP layer {mtp_block.layer_idx} 16-int attr ABI mismatch: got {mtp_int_attrs[-2:]} "
-                            f"expected [{world}, {tp_size}]"
-                        )
-                    mtp_backend = MegaKernelMlaBackend(mtp_session, mtp_weights)
-                    mtp_backend.validate_static_once(mtp_block)
-                except Exception as exc:
-                    local_mtp_error = exc
-                agree_or_abort(
-                    local_mtp_error,
-                    control_device,
-                    control,
-                    f"MTP bootstrap layer {mtp_block.layer_idx}",
-                    scratch=pool.get_agree_scratch(),
-                )
-                if local_mtp_error is not None:
-                    raise local_mtp_error
-                all_mtp_contracts: list[Any] = [None] * world
-                dist.all_gather_object(all_mtp_contracts, (mtp_shared_width, mtp_expert_contract), group=control)
-                all_mtp_shared_widths = [item[0] for item in all_mtp_contracts]
-                all_mtp_expert_contracts = [item[1] for item in all_mtp_contracts]
-                mtp_tp0_widths = all_mtp_shared_widths[:tp_size]
-                if any(
-                    all_mtp_shared_widths[d * tp_size : (d + 1) * tp_size] != mtp_tp0_widths for d in range(dp_size)
-                ):
-                    raise RuntimeError(
-                        f"startup MTP shared-expert widths disagree across TP/DP replicas on layer "
-                        f"{mtp_block.layer_idx}"
-                    )
-                if len(set(all_mtp_expert_contracts)) != 1:
-                    raise RuntimeError(
-                        f"startup MTP routed-expert dtype/layout disagrees across EP ranks on layer "
-                        f"{mtp_block.layer_idx}: {all_mtp_expert_contracts}"
-                    )
-                digest_agreement(
-                    mtp_variant_bytes,
-                    control_device,
-                    control,
-                    f"startup MTP dtype/layout variant layer {mtp_block.layer_idx}",
-                )
-                if dp_size > 1:
-                    all_mtp_tp_digests: list[Any] = [None] * world
-                    dist.all_gather_object(all_mtp_tp_digests, mtp_tp_digest, group=control)
-                    mtp_tp0_digests = all_mtp_tp_digests[:tp_size]
-                    for d in range(1, dp_size):
-                        if all_mtp_tp_digests[d * tp_size : (d + 1) * tp_size] != mtp_tp0_digests:
-                            raise RuntimeError(
-                                f"startup MTP TP-shard weights disagree across DP replicas on layer "
-                                f"{mtp_block.layer_idx} (dp_rank={d})"
-                            )
-                digest_agreement(
-                    mtp_rep_digest,
-                    control_device,
-                    control,
-                    f"startup replicated MTP weight contract layer {mtp_block.layer_idx}",
+                mtp_session, mtp_backend = _bootstrap_mla_or_mtp_layer(
+                    mtp_block, is_mtp=True, layer_ordinal=0, **shared_mla_kwargs
                 )
                 sessions.append(mtp_session)
                 mla_adapters.append(
@@ -2132,24 +1990,7 @@ def bootstrap(runner: Any, config_path: str):
         )
         controller.install()
         if skip_gdn_conv_output_zero:
-            fused_kda_prefixes = {
-                getattr(getattr(layer, "self_attn", None), "prefix", None)
-                for layer in layers
-                if isinstance(getattr(getattr(layer, "self_attn", None), "prefix", None), str)
-            }
-            attn_groups = getattr(runner, "attn_groups", None)
-            if fused_kda_prefixes and attn_groups:
-                for groups in attn_groups:
-                    for group in groups:
-                        g_names = getattr(group, "layer_names", None)
-                        get_builder = getattr(group, "get_metadata_builder", None)
-                        if g_names and callable(get_builder) and all(n in fused_kda_prefixes for n in g_names):
-                            try:
-                                builder = get_builder(0)
-                                if hasattr(builder, "_conv_output_buffer"):
-                                    builder._megakernel_skip_conv_output_zero = True
-                            except Exception:
-                                pass
+            _mark_skip_gdn_conv_output_zero(runner, layers)
         if dp_size > 1:
             _gate.set_dp_preflight_hook(controller.prepare_dp_unified_preflight)
             logger.info(
@@ -2165,14 +2006,7 @@ def bootstrap(runner: Any, config_path: str):
             _gate.set_steady_state_predicate(controller.is_verified_fast_replay)
             _gate.set_skip_non_decode_predicate(controller.can_skip_non_decode_step_agreement)
 
-    for layer, adapter in adapters:
-        adapter.install(
-            layer,
-            use_custom_op=use_custom_op,
-            needs_output_buffer=needs_output_buffer,
-            graph_controller=controller,
-        )
-    for layer, adapter in mla_adapters:
+    for layer, adapter in (*adapters, *mla_adapters):
         adapter.install(
             layer,
             use_custom_op=use_custom_op,

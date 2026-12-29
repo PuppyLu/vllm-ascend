@@ -218,12 +218,15 @@ def _ensure_custom_ops_registered() -> None:
             return torch.empty_like(hidden_states), torch.empty_like(hidden_states)
 
         # Resolve annotations eagerly so torch.library.infer_schema sees concrete types under future annotations.
-        layer_ann = {
+        base_ann = {
             "positions": torch.Tensor,
             "hidden_states": torch.Tensor,
             "residual": torch.Tensor | None,
             "post": torch.Tensor | None,
             "comb": torch.Tensor | None,
+        }
+        layer_ann = {
+            **base_ann,
             "out_hidden": torch.Tensor,
             "out_residual": torch.Tensor,
             "out_post": torch.Tensor,
@@ -231,35 +234,14 @@ def _ensure_custom_ops_registered() -> None:
             "layer_key": str,
             "return": None,
         }
-        final_ann = {
-            "positions": torch.Tensor,
-            "hidden_states": torch.Tensor,
-            "residual": torch.Tensor | None,
-            "post": torch.Tensor | None,
-            "comb": torch.Tensor | None,
-            "out_hidden": torch.Tensor,
-            "layer_key": str,
-            "return": None,
-        }
+        final_ann = {**base_ann, "out_hidden": torch.Tensor, "layer_key": str, "return": None}
         layer_ret_ann = {
-            "positions": torch.Tensor,
-            "hidden_states": torch.Tensor,
-            "residual": torch.Tensor | None,
-            "post": torch.Tensor | None,
-            "comb": torch.Tensor | None,
+            **base_ann,
             "hc_mult": int,
             "layer_key": str,
             "return": tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
         }
-        final_ret_ann = {
-            "positions": torch.Tensor,
-            "hidden_states": torch.Tensor,
-            "residual": torch.Tensor | None,
-            "post": torch.Tensor | None,
-            "comb": torch.Tensor | None,
-            "layer_key": str,
-            "return": torch.Tensor,
-        }
+        final_ret_ann = {**base_ann, "layer_key": str, "return": torch.Tensor}
         nomhc_ret_ann = {
             "positions": torch.Tensor,
             "hidden_states": torch.Tensor,
@@ -267,88 +249,138 @@ def _ensure_custom_ops_registered() -> None:
             "layer_key": str,
             "return": tuple[torch.Tensor, torch.Tensor],
         }
-        glm5next_megakernel_layer_forward_with_output.__annotations__ = dict(layer_ann)
-        glm5next_megakernel_layer_forward_with_output_fake.__annotations__ = dict(layer_ann)
-        glm5next_megakernel_final_layer_forward_with_output.__annotations__ = dict(final_ann)
-        glm5next_megakernel_final_layer_forward_with_output_fake.__annotations__ = dict(final_ann)
-        glm5next_megakernel_layer_forward.__annotations__ = dict(layer_ret_ann)
-        glm5next_megakernel_layer_forward_fake.__annotations__ = dict(layer_ret_ann)
-        glm5next_megakernel_final_layer_forward.__annotations__ = dict(final_ret_ann)
-        glm5next_megakernel_final_layer_forward_fake.__annotations__ = dict(final_ret_ann)
-        glm5next_megakernel_nomhc_layer_forward.__annotations__ = dict(nomhc_ret_ann)
-        glm5next_megakernel_nomhc_layer_forward_fake.__annotations__ = dict(nomhc_ret_ann)
-
         op_layer = eager_break_during_capture(glm5next_megakernel_layer_forward_with_output)
-        op_layer.__annotations__ = dict(layer_ann)
         op_final = eager_break_during_capture(glm5next_megakernel_final_layer_forward_with_output)
-        op_final.__annotations__ = dict(final_ann)
+
+        op_specs = (
+            (
+                "glm5next_megakernel_layer_forward_with_output",
+                op_layer,
+                glm5next_megakernel_layer_forward_with_output_fake,
+                layer_ann,
+                ("out_hidden", "out_residual", "out_post", "out_comb"),
+            ),
+            (
+                "glm5next_megakernel_final_layer_forward_with_output",
+                op_final,
+                glm5next_megakernel_final_layer_forward_with_output_fake,
+                final_ann,
+                ("out_hidden",),
+            ),
+            (
+                "glm5next_megakernel_layer_forward",
+                glm5next_megakernel_layer_forward,
+                glm5next_megakernel_layer_forward_fake,
+                layer_ret_ann,
+                (),
+            ),
+            (
+                "glm5next_megakernel_final_layer_forward",
+                glm5next_megakernel_final_layer_forward,
+                glm5next_megakernel_final_layer_forward_fake,
+                final_ret_ann,
+                (),
+            ),
+            (
+                "glm5next_megakernel_nomhc_layer_forward",
+                glm5next_megakernel_nomhc_layer_forward,
+                glm5next_megakernel_nomhc_layer_forward_fake,
+                nomhc_ret_ann,
+                (),
+            ),
+        )
+        for _name, op_fn, fake_fn, ann, _mut in op_specs:
+            op_fn.__annotations__ = dict(ann)
+            fake_fn.__annotations__ = dict(ann)
 
         try:
             from vllm.utils.torch_utils import direct_register_custom_op
 
-            direct_register_custom_op(
-                op_name="glm5next_megakernel_layer_forward_with_output",
-                op_func=op_layer,
-                mutates_args=["out_hidden", "out_residual", "out_post", "out_comb"],
-                fake_impl=glm5next_megakernel_layer_forward_with_output_fake,
-            )
-            direct_register_custom_op(
-                op_name="glm5next_megakernel_final_layer_forward_with_output",
-                op_func=op_final,
-                mutates_args=["out_hidden"],
-                fake_impl=glm5next_megakernel_final_layer_forward_with_output_fake,
-            )
-            direct_register_custom_op(
-                op_name="glm5next_megakernel_layer_forward",
-                op_func=glm5next_megakernel_layer_forward,
-                mutates_args=[],
-                fake_impl=glm5next_megakernel_layer_forward_fake,
-            )
-            direct_register_custom_op(
-                op_name="glm5next_megakernel_final_layer_forward",
-                op_func=glm5next_megakernel_final_layer_forward,
-                mutates_args=[],
-                fake_impl=glm5next_megakernel_final_layer_forward_fake,
-            )
-            direct_register_custom_op(
-                op_name="glm5next_megakernel_nomhc_layer_forward",
-                op_func=glm5next_megakernel_nomhc_layer_forward,
-                mutates_args=[],
-                fake_impl=glm5next_megakernel_nomhc_layer_forward_fake,
-            )
+            for op_name, op_fn, fake_fn, _ann, mutates in op_specs:
+                direct_register_custom_op(op_name=op_name, op_func=op_fn, mutates_args=list(mutates), fake_impl=fake_fn)
         except ImportError:
-            registered_layer = torch.library.custom_op(
-                "vllm::glm5next_megakernel_layer_forward_with_output",
-                op_layer,
-                mutates_args=("out_hidden", "out_residual", "out_post", "out_comb"),
-            )
-            registered_layer.register_fake(glm5next_megakernel_layer_forward_with_output_fake)
-            registered_final = torch.library.custom_op(
-                "vllm::glm5next_megakernel_final_layer_forward_with_output",
-                op_final,
-                mutates_args=("out_hidden",),
-            )
-            registered_final.register_fake(glm5next_megakernel_final_layer_forward_with_output_fake)
-            registered_layer_ret = torch.library.custom_op(
-                "vllm::glm5next_megakernel_layer_forward",
-                glm5next_megakernel_layer_forward,
-                mutates_args=(),
-            )
-            registered_layer_ret.register_fake(glm5next_megakernel_layer_forward_fake)
-            registered_final_ret = torch.library.custom_op(
-                "vllm::glm5next_megakernel_final_layer_forward",
-                glm5next_megakernel_final_layer_forward,
-                mutates_args=(),
-            )
-            registered_final_ret.register_fake(glm5next_megakernel_final_layer_forward_fake)
-            registered_nomhc_ret = torch.library.custom_op(
-                "vllm::glm5next_megakernel_nomhc_layer_forward",
-                glm5next_megakernel_nomhc_layer_forward,
-                mutates_args=(),
-            )
-            registered_nomhc_ret.register_fake(glm5next_megakernel_nomhc_layer_forward_fake)
+            for op_name, op_fn, fake_fn, _ann, mutates in op_specs:
+                torch.library.custom_op(f"vllm::{op_name}", op_fn, mutates_args=mutates).register_fake(fake_fn)
 
         _CUSTOM_OPS_REGISTERED = True
+
+
+def _install_custom_op_forward(
+    layer: Any,
+    dispatch_fn: Callable[..., Any],
+    *,
+    layer_key: str,
+    is_final: bool,
+    hc_mult: int,
+    enable_mhc: bool,
+    needs_output_buffer: bool,
+) -> None:
+    """Register dispatch_fn in _MEGAKERNEL_LAYER_REGISTRY and bind layer.forward to the matching custom op."""
+    import torch
+
+    _ensure_custom_ops_registered()
+    _MEGAKERNEL_LAYER_REGISTRY[layer_key] = dispatch_fn
+    layer._megakernel_layer_key = layer_key
+
+    if needs_output_buffer:
+
+        def custom_op_forward(
+            this: Any,
+            positions: Any,
+            hidden_states: Any,
+            residual: Any = None,
+            post: Any = None,
+            comb: Any = None,
+        ):
+            del this
+            out_h = torch.empty_like(hidden_states)
+            if is_final:
+                torch.ops.vllm.glm5next_megakernel_final_layer_forward_with_output(
+                    positions, hidden_states, residual, post, comb, out_h, layer_key
+                )
+                return out_h, None, None, None
+            if not enable_mhc:
+                out_r = torch.empty_like(hidden_states)
+                out_p = torch.empty((1,), dtype=torch.float32, device=hidden_states.device)
+                out_c = torch.empty((1,), dtype=torch.float32, device=hidden_states.device)
+                torch.ops.vllm.glm5next_megakernel_layer_forward_with_output(
+                    positions, hidden_states, residual, post, comb, out_h, out_r, out_p, out_c, layer_key
+                )
+                return out_h, out_r, None, None
+            rows = hidden_states.shape[0]
+            out_r = hidden_states.new_empty((rows, hc_mult, hidden_states.shape[-1]))
+            out_p = torch.empty((rows, hc_mult, 1), dtype=torch.float32, device=hidden_states.device)
+            out_c = torch.empty((rows, hc_mult, hc_mult), dtype=torch.float32, device=hidden_states.device)
+            torch.ops.vllm.glm5next_megakernel_layer_forward_with_output(
+                positions, hidden_states, residual, post, comb, out_h, out_r, out_p, out_c, layer_key
+            )
+            return out_h, out_r, out_p, out_c
+    else:
+
+        def custom_op_forward(
+            this: Any,
+            positions: Any,
+            hidden_states: Any,
+            residual: Any = None,
+            post: Any = None,
+            comb: Any = None,
+        ):
+            del this
+            if is_final:
+                out_h = torch.ops.vllm.glm5next_megakernel_final_layer_forward(
+                    positions, hidden_states, residual, post, comb, layer_key
+                )
+                return out_h, None, None, None
+            if not enable_mhc:
+                out_h, out_r = torch.ops.vllm.glm5next_megakernel_nomhc_layer_forward(
+                    positions, hidden_states, residual, layer_key
+                )
+                return out_h, out_r, None, None
+            return torch.ops.vllm.glm5next_megakernel_layer_forward(
+                positions, hidden_states, residual, post, comb, hc_mult, layer_key
+            )
+
+    layer.forward = types.MethodType(custom_op_forward, layer)
 
 
 class UnsupportedDecode(ValueError):
@@ -365,14 +397,6 @@ def validate_model_path_config(config: dict[str, Any]) -> None:
         raise ValueError("routed_moe_tp must be a boolean")
     if config.get("routed_moe_tp") is True and config.get("replicate_shared_experts") is True:
         raise ValueError("routed_moe_tp=True is incompatible with replicate_shared_experts=True")
-
-
-def benchmark_consumer_ready(outputs: Any) -> None:
-    """Use identical timing boundaries on the two replay paths."""
-    import torch
-
-    del outputs
-    torch.npu.synchronize()
 
 
 def coordinate_layer_preflight(
@@ -1286,19 +1310,13 @@ class DecodeLayerAdapter:
         coordinate: Callable[..., bool],
         execution_mode: Callable[[], str],
         decode_evidence: Callable[[Any], bool],
-        benchmark: Callable[..., bool] | None = None,
         coordinator: StepDecodeCoordinator | None = None,
     ):
         if not all(callable(f) for f in (backend, coordinate, execution_mode, decode_evidence)):
             raise TypeError("backend, coordinator and execution mode are required")
         self.backend, self.coordinate, self.execution_mode = backend, coordinate, execution_mode
         self.decode_evidence = decode_evidence
-        if benchmark is not None and not callable(benchmark):
-            raise TypeError("benchmark must be callable")
-        self.benchmark = benchmark
         self.coordinator = coordinator
-        self._benchmark_active = False
-        self._benchmark_done = False
 
     def install(
         self,
@@ -1311,7 +1329,6 @@ class DecodeLayerAdapter:
         """Wrap layer.forward with MegaKernel decode dispatch and optional custom-op/FULL-graph routing."""
         if hasattr(layer, "_megakernel_original_forward"):
             raise RuntimeError("already installed")
-        import torch
 
         original = layer.forward
         stats = {"hits": 0, "nondecode": 0, "group_fallback": 0}
@@ -1413,7 +1430,7 @@ class DecodeLayerAdapter:
             coord = adapter.coordinator
             forward_context = get_forward_context()
             exec_mode = adapter.execution_mode()
-            use_step_fast_path = coord is not None and not adapter._benchmark_active
+            use_step_fast_path = coord is not None
             step_cache = (
                 coord.gate.current_step_cache()
                 if coord is not None and hasattr(coord.gate, "current_step_cache")
@@ -1522,42 +1539,20 @@ class DecodeLayerAdapter:
                         adapter.backend.validate(this, inputs, step_hidden, step_residual, step_post, step_comb)
                     except Exception as exc:
                         local_error = exc
-                if adapter._benchmark_active:
-                    if local_error is not None or inputs is None:
-                        raise (local_error or RuntimeError("benchmark layer preflight failed"))
-                else:
-                    accepted = adapter.coordinate(this, local_error)
-                    if type(accepted) is not bool:
-                        raise RuntimeError("coordinator returned no definite decision")
-                    if not accepted:
-                        stats["group_fallback"] += 1
-                        if stats["group_fallback"] == 1:
-                            logger.warning(
-                                "MegaKernel layer %s used group fallback; local reason: %s",
-                                this.layer_idx,
-                                local_error,
-                            )
-                        return original(positions, hidden_states, residual, post, comb)
-                    if local_error is not None or inputs is None:
-                        raise RuntimeError("coordinator accepted an unsupported local call")
-
-            if adapter.benchmark is not None and not adapter._benchmark_active and not adapter._benchmark_done:
-                adapter._benchmark_active = True
-                saved_pending = None
-                if coord is not None and coord.pool is not None:
-                    saved_pending = list(coord.pool._pending)
-                    coord.pool._pending = []
-                try:
-                    completed = adapter.benchmark(
-                        this, positions, step_hidden, step_residual, step_post, step_comb, inputs
-                    )
-                    if type(completed) is not bool:
-                        raise RuntimeError("single-layer benchmark must return a completion flag")
-                    adapter._benchmark_done = completed
-                finally:
-                    if saved_pending is not None:
-                        coord.pool._pending = saved_pending
-                    adapter._benchmark_active = False
+                accepted = adapter.coordinate(this, local_error)
+                if type(accepted) is not bool:
+                    raise RuntimeError("coordinator returned no definite decision")
+                if not accepted:
+                    stats["group_fallback"] += 1
+                    if stats["group_fallback"] == 1:
+                        logger.warning(
+                            "MegaKernel layer %s used group fallback; local reason: %s",
+                            this.layer_idx,
+                            local_error,
+                        )
+                    return original(positions, hidden_states, residual, post, comb)
+                if local_error is not None or inputs is None:
+                    raise RuntimeError("coordinator accepted an unsupported local call")
 
             from vllm_ascend.models.glm5next.kda import (
                 maybe_save_kv_layer_to_connector,
@@ -1574,28 +1569,7 @@ class DecodeLayerAdapter:
                 and this.layer_idx == this.num_hidden_layers - 1
                 and isinstance(adapter.backend, MegaKernelModelBackend)
             )
-            if adapter._benchmark_active:
-                defer_status = bool(getattr(this, "_megakernel_benchmark_defer_status", False)) and isinstance(
-                    adapter.backend, MegaKernelModelBackend
-                )
-                bench_kwargs: dict[str, Any] = {
-                    "defer_commit": False,
-                    "capture_routes": None,
-                    "clone_outputs": False,
-                }
-                if defer_status:
-                    bench_kwargs["commit_without_sync"] = True
-                out = adapter.backend(
-                    this,
-                    positions,
-                    step_hidden,
-                    step_residual,
-                    step_post,
-                    step_comb,
-                    inputs,
-                    **bench_kwargs,
-                )
-            elif coord is not None:
+            if coord is not None:
                 backend_kwargs: dict[str, Any] = {
                     "defer_commit": coord.defer_state_commit,
                     "capture_routes": None,
@@ -1635,8 +1609,7 @@ class DecodeLayerAdapter:
             if physical_tokens < total_input_tokens:
                 out = tuple(_pad_zero_suffix(part, total_input_tokens) for part in out)
             stats["hits"] += 1
-            if not adapter._benchmark_active:
-                _advance_moe_layer_index(this, forward_context)
+            _advance_moe_layer_index(this, forward_context)
             if stats["hits"] == 1:
                 logger.info("MegaKernel layer %s first successful Decode call", this.layer_idx)
             return out
@@ -1653,95 +1626,23 @@ class DecodeLayerAdapter:
 
         layer._megakernel_original_forward = original
         layer._megakernel_session = getattr(adapter.backend, "session", None)
-        layer._megakernel_benchmark_forward = types.MethodType(forward_impl, layer)
 
         if use_custom_op:
-            _ensure_custom_ops_registered()
             prefix = getattr(getattr(layer, "self_attn", None), "prefix", None)
-            if isinstance(prefix, str) and prefix:
-                layer_key = f"megakernel:{prefix}:{layer.layer_idx}"
-            else:
-                layer_key = f"megakernel:layer_{layer.layer_idx}"
-            _MEGAKERNEL_LAYER_REGISTRY[layer_key] = types.MethodType(forward, layer)
-            layer._megakernel_layer_key = layer_key
-            is_final = layer.layer_idx == layer.num_hidden_layers - 1
-            hc_mult = int(getattr(layer, "n", 4))
-
-            if needs_output_buffer:
-
-                def custom_op_forward(
-                    this: Any,
-                    positions: Any,
-                    hidden_states: Any,
-                    residual: Any = None,
-                    post: Any = None,
-                    comb: Any = None,
-                ):
-                    del this
-                    out_hidden = torch.empty_like(hidden_states)
-                    if is_final:
-                        torch.ops.vllm.glm5next_megakernel_final_layer_forward_with_output(
-                            positions,
-                            hidden_states,
-                            residual,
-                            post,
-                            comb,
-                            out_hidden,
-                            layer_key,
-                        )
-                        return out_hidden, None, None, None
-                    out_residual = hidden_states.new_empty((hidden_states.shape[0], hc_mult, hidden_states.shape[1]))
-                    out_post = torch.empty(
-                        (hidden_states.shape[0], hc_mult, 1), dtype=torch.float32, device=hidden_states.device
-                    )
-                    out_comb = torch.empty(
-                        (hidden_states.shape[0], hc_mult, hc_mult), dtype=torch.float32, device=hidden_states.device
-                    )
-                    torch.ops.vllm.glm5next_megakernel_layer_forward_with_output(
-                        positions,
-                        hidden_states,
-                        residual,
-                        post,
-                        comb,
-                        out_hidden,
-                        out_residual,
-                        out_post,
-                        out_comb,
-                        layer_key,
-                    )
-                    return out_hidden, out_residual, out_post, out_comb
-            else:
-
-                def custom_op_forward(
-                    this: Any,
-                    positions: Any,
-                    hidden_states: Any,
-                    residual: Any = None,
-                    post: Any = None,
-                    comb: Any = None,
-                ):
-                    del this
-                    if is_final:
-                        out_hidden = torch.ops.vllm.glm5next_megakernel_final_layer_forward(
-                            positions,
-                            hidden_states,
-                            residual,
-                            post,
-                            comb,
-                            layer_key,
-                        )
-                        return out_hidden, None, None, None
-                    return torch.ops.vllm.glm5next_megakernel_layer_forward(
-                        positions,
-                        hidden_states,
-                        residual,
-                        post,
-                        comb,
-                        hc_mult,
-                        layer_key,
-                    )
-
-            layer.forward = types.MethodType(custom_op_forward, layer)
+            layer_key = (
+                f"megakernel:{prefix}:{layer.layer_idx}"
+                if isinstance(prefix, str) and prefix
+                else f"megakernel:layer_{layer.layer_idx}"
+            )
+            _install_custom_op_forward(
+                layer,
+                types.MethodType(forward, layer),
+                layer_key=layer_key,
+                is_final=(layer.layer_idx == layer.num_hidden_layers - 1),
+                hc_mult=int(getattr(layer, "n", 4)),
+                enable_mhc=True,
+                needs_output_buffer=needs_output_buffer,
+            )
         else:
             layer.forward = types.MethodType(forward, layer)
 
@@ -1833,6 +1734,20 @@ def _finish_final_layer(
         if callable(sync):
             sync()
     return output, None, None, None
+
+
+def _finish_final_layer_agreed(
+    layer: Any, result: tuple[Any, Any, Any, Any], device: Any, control_device: Any, control_group: Any
+) -> tuple[Any, Any, Any, Any]:
+    final_error: Exception | None = None
+    try:
+        result = _finish_final_layer(layer, result, device)
+    except Exception as exc:
+        final_error = exc
+    agree_or_abort(final_error, control_device, control_group, "model final layer contraction")
+    if final_error is not None:
+        raise final_error
+    return result
 
 
 class MegaKernelModelBackend:
@@ -1976,20 +1891,13 @@ class MegaKernelModelBackend:
             if layer.layer_idx == layer.num_hidden_layers - 1 and not defer_final_contract:
                 if commit_without_sync:
                     return _finish_final_layer(layer, result, hidden_states.device, sync_stream=False)
-                final_error: Exception | None = None
-                try:
-                    result = _finish_final_layer(layer, result, hidden_states.device)
-                except Exception as exc:
-                    final_error = exc
-                agree_or_abort(
-                    final_error,
+                return _finish_final_layer_agreed(
+                    layer,
+                    result,
+                    hidden_states.device,
                     self.session.config.control_device,
                     self.session.config.control_group,
-                    "model final layer contraction",
                 )
-                if final_error is not None:
-                    raise final_error
-                return result
             return result
 
         if getattr(decode, "tokens_per_req", 1) > 1 or getattr(decode, "actual_rows", 0) not in (0, decode.rows):
@@ -2052,20 +1960,13 @@ class MegaKernelModelBackend:
         if error is not None:
             raise error
         if layer.layer_idx == layer.num_hidden_layers - 1:
-            final_error = None
-            try:
-                result = _finish_final_layer(layer, result, hidden_states.device)
-            except Exception as exc:
-                final_error = exc
-            agree_or_abort(
-                final_error,
+            return _finish_final_layer_agreed(
+                layer,
+                result,
+                hidden_states.device,
                 self.session.config.control_device,
                 self.session.config.control_group,
-                "model final layer contraction",
             )
-            if final_error is not None:
-                raise final_error
-            return result
         return result
 
 
@@ -2237,33 +2138,27 @@ def _validate_mla_cache_layouts(
     kv_rank = int(getattr(attn, "kv_lora_rank", 512))
     idx_d = int(getattr(indexer, "head_dim", 128)) if indexer is not None else 128
 
-    if isinstance(kv_cache, torch.Tensor) and kv_cache.numel() > 0:
-        if kv_cache.ndim == 4:
-            kv_cache = _normalize_dense_bf16_mla_cache(kv_cache, kv_rank, "kv_cache")
-        if kv_cache.dtype != torch.bfloat16 or kv_cache.ndim != 3 or int(kv_cache.shape[2]) != kv_rank:
-            raise UnsupportedDecode(
-                f"FULL_MLA requires 3D BF16 kv_cache [blocks, block_size, {kv_rank}], got "
-                f"{kv_cache.dtype} {tuple(kv_cache.shape)}"
-            )
-        if not kv_cache.is_contiguous():
-            raise UnsupportedDecode(
-                "FULL_MLA requires contiguous kv_cache (hybrid page-padded strided kv_cache is unsupported)"
-            )
-    elif not allow_unbound:
-        raise UnsupportedDecode("FULL_MLA requires bound BF16 kv_cache")
-
-    if isinstance(idx_k_cache, torch.Tensor) and idx_k_cache.numel() > 0:
-        if idx_k_cache.ndim == 4:
-            idx_k_cache = _normalize_dense_bf16_mla_cache(idx_k_cache, idx_d, "idx_k_cache")
-        if idx_k_cache.dtype != torch.bfloat16 or idx_k_cache.ndim != 3 or int(idx_k_cache.shape[2]) != idx_d:
-            raise UnsupportedDecode(
-                f"FULL_MLA requires 3D BF16 idx_k_cache [blocks, block_size, {idx_d}], got "
-                f"{idx_k_cache.dtype} {tuple(idx_k_cache.shape)}"
-            )
-        if not idx_k_cache.is_contiguous():
-            raise UnsupportedDecode("FULL_MLA requires contiguous idx_k_cache")
-    elif not allow_unbound:
-        raise UnsupportedDecode("FULL_MLA requires bound BF16 idx_k_cache")
+    for cache_name, tensor, width, contig_msg in (
+        (
+            "kv_cache",
+            kv_cache,
+            kv_rank,
+            "FULL_MLA requires contiguous kv_cache (hybrid page-padded strided kv_cache is unsupported)",
+        ),
+        ("idx_k_cache", idx_k_cache, idx_d, "FULL_MLA requires contiguous idx_k_cache"),
+    ):
+        if isinstance(tensor, torch.Tensor) and tensor.numel() > 0:
+            if tensor.ndim == 4:
+                tensor = _normalize_dense_bf16_mla_cache(tensor, width, cache_name)
+            if tensor.dtype != torch.bfloat16 or tensor.ndim != 3 or int(tensor.shape[2]) != width:
+                raise UnsupportedDecode(
+                    f"FULL_MLA requires 3D BF16 {cache_name} [blocks, block_size, {width}], got "
+                    f"{tensor.dtype} {tuple(tensor.shape)}"
+                )
+            if not tensor.is_contiguous():
+                raise UnsupportedDecode(contig_msg)
+        elif not allow_unbound:
+            raise UnsupportedDecode(f"FULL_MLA requires bound BF16 {cache_name}")
 
     if isinstance(idx_tail_cache, torch.Tensor) and idx_tail_cache.numel() > 0:
         tail_d = 2 * idx_d
@@ -2423,46 +2318,32 @@ def extract_mla_step_metadata(
         raise UnsupportedDecode("MLA MegaKernel requires positions tensor")
     if actual_rows < 1 or (max_rows is not None and actual_rows > max_rows):
         raise UnsupportedDecode("MLA active_rows out of range")
-    for vec_name, vec in (
-        ("seq_lens", seq_lens),
-        ("slot_mapping", slot_mapping),
-        ("positions", eff_pos),
-        ("idx_slot_mapping", idx_slots),
-        ("idx_tail_slot_mapping", tail_slots),
+    for name, tensor, expected_ndim in (
+        ("seq_lens", seq_lens, 1),
+        ("slot_mapping", slot_mapping, 1),
+        ("positions", eff_pos, 1),
+        ("idx_slot_mapping", idx_slots, 1),
+        ("idx_tail_slot_mapping", tail_slots, 1),
+        ("block_table", block_table, 2),
+        ("idx_block_table", idx_bt, 2),
+        ("idx_tail_block_table", tail_bt, 2),
     ):
         if (
-            vec.layout != torch.strided
-            or vec.dtype not in (torch.int32, torch.int64)
-            or vec.device.type not in ("cpu", "npu")
+            tensor.layout != torch.strided
+            or tensor.dtype not in (torch.int32, torch.int64)
+            or tensor.device.type not in ("cpu", "npu")
         ):
             raise UnsupportedDecode(
-                f"MLA {vec_name} must be dense strided int32/int64 on cpu/npu, got "
-                f"layout={vec.layout} dtype={vec.dtype} device={vec.device}"
+                f"MLA {name} must be dense strided int32/int64 on cpu/npu, got "
+                f"layout={tensor.layout} dtype={tensor.dtype} device={tensor.device}"
             )
-        if vec.ndim != 1:
-            raise UnsupportedDecode(f"MLA {vec_name} must be 1D, got ndim={vec.ndim} shape={tuple(vec.shape)}")
-        if int(vec.shape[0]) < actual_rows:
-            raise UnsupportedDecode(f"MLA {vec_name} rows ({vec.shape[0]}) smaller than actual_rows ({actual_rows})")
-    for tbl_name, tbl in (
-        ("block_table", block_table),
-        ("idx_block_table", idx_bt),
-        ("idx_tail_block_table", tail_bt),
-    ):
-        if (
-            tbl.layout != torch.strided
-            or tbl.dtype not in (torch.int32, torch.int64)
-            or tbl.device.type not in ("cpu", "npu")
-        ):
+        if tensor.ndim != expected_ndim or (expected_ndim == 2 and int(tensor.shape[1]) < 1):
+            suffix = " with width >= 1" if expected_ndim == 2 else ""
             raise UnsupportedDecode(
-                f"MLA {tbl_name} must be dense strided int32/int64 on cpu/npu, got "
-                f"layout={tbl.layout} dtype={tbl.dtype} device={tbl.device}"
+                f"MLA {name} must be {expected_ndim}D{suffix}, got ndim={tensor.ndim} shape={tuple(tensor.shape)}"
             )
-        if tbl.ndim != 2 or int(tbl.shape[1]) < 1:
-            raise UnsupportedDecode(
-                f"MLA {tbl_name} must be 2D with width >= 1, got ndim={tbl.ndim} shape={tuple(tbl.shape)}"
-            )
-        if int(tbl.shape[0]) < actual_rows:
-            raise UnsupportedDecode(f"MLA {tbl_name} rows ({tbl.shape[0]}) smaller than actual_rows ({actual_rows})")
+        if int(tensor.shape[0]) < actual_rows:
+            raise UnsupportedDecode(f"MLA {name} rows ({tensor.shape[0]}) smaller than actual_rows ({actual_rows})")
 
     raw_tail_cap = getattr(tail_meta, "block_size", int(idx_tail_cache.shape[1]))
     if isinstance(raw_tail_cap, bool) or not isinstance(raw_tail_cap, int):
@@ -2630,7 +2511,6 @@ class MlaDecodeLayerAdapter:
         decode_evidence: Callable[[Any], bool],
         *,
         metadata_provider: Callable[[Any, Any], dict[str, Any] | None] | None = None,
-        benchmark: Callable[..., bool] | None = None,
         coordinate: Callable[..., bool] | None = None,
         coordinator: StepDecodeCoordinator | None = None,
         control_group: Any = None,
@@ -2641,15 +2521,12 @@ class MlaDecodeLayerAdapter:
         self.backend = backend
         self.decode_evidence = decode_evidence
         self.metadata_provider = metadata_provider
-        self.benchmark = benchmark
         self.coordinate = coordinate
         self.coordinator = coordinator
         self.control_group = control_group
         self.control_device = control_device
         self.max_rows_per_source = int(max_rows_per_source) if max_rows_per_source is not None else None
         self.max_total_rows = int(max_total_rows) if max_total_rows is not None else None
-        self._benchmark_active = False
-        self._benchmark_done = False
 
     def install(
         self,
@@ -2711,7 +2588,7 @@ class MlaDecodeLayerAdapter:
                 return original(positions, hidden_states, residual, post, comb)
 
             coord = adapter.coordinator
-            if coord is not None and not adapter._benchmark_active:
+            if coord is not None:
                 verdict = coord.gate.get_step_preflight()
                 if verdict == "fallback":
                     stats["group_fallback"] += 1
@@ -2790,7 +2667,7 @@ class MlaDecodeLayerAdapter:
                     local_error = UnsupportedDecode(
                         f"MLA rows*ep_world={rows * ep_world} exceeds reviewed max_total_rows={adapter.max_total_rows}"
                     )
-                elif coord is not None and not adapter._benchmark_active:
+                elif coord is not None:
                     agreed_rows = int(coord.gate.current_step_rows())
                     if agreed_rows > 0 and rows != agreed_rows:
                         local_error = UnsupportedDecode(
@@ -2840,7 +2717,7 @@ class MlaDecodeLayerAdapter:
                     local_error = exc
                     binding = None
 
-            if adapter.coordinate is not None and not adapter._benchmark_active:
+            if adapter.coordinate is not None:
                 accepted = adapter.coordinate(this, local_error)
                 if type(accepted) is not bool:
                     raise RuntimeError("MLA coordinator returned no definite decision")
@@ -2869,12 +2746,7 @@ class MlaDecodeLayerAdapter:
 
             # Enforce lockstep EP row-count agreement before launching HCCL EP AlltoAll strictly
             # when no backbone step coordinator has already proven uniform step rows (e.g. MTP).
-            if (
-                not adapter._benchmark_active
-                and adapter.control_group is not None
-                and dist.is_initialized()
-                and (coord is None or agreed_rows <= 0)
-            ):
+            if adapter.control_group is not None and dist.is_initialized() and (coord is None or agreed_rows <= 0):
                 ctrl_dev = (
                     torch.device(adapter.control_device) if adapter.control_device is not None else torch.device("cpu")
                 )
@@ -2893,27 +2765,6 @@ class MlaDecodeLayerAdapter:
                         )
                     return original(positions, hidden_states, residual, post, comb)
 
-            if adapter.benchmark is not None and not adapter._benchmark_active and not adapter._benchmark_done:
-                adapter._benchmark_active = True
-                pool = (
-                    getattr(coord, "pool", None)
-                    if coord is not None
-                    else getattr(adapter.backend.session, "pool", None)
-                )
-                saved_pending = None
-                if pool is not None and hasattr(pool, "_pending"):
-                    saved_pending = list(pool._pending)
-                    pool._pending = []
-                try:
-                    completed = adapter.benchmark(this, positions, hidden_states, residual, post, comb, meta)
-                    if type(completed) is not bool:
-                        raise RuntimeError("single-layer benchmark must return a completion flag")
-                    adapter._benchmark_done = completed
-                finally:
-                    if saved_pending is not None and pool is not None:
-                        pool._pending = saved_pending
-                    adapter._benchmark_active = False
-
             out = adapter.backend.session.run_binding(
                 binding,
                 hidden_states=hidden_states,
@@ -2922,29 +2773,23 @@ class MlaDecodeLayerAdapter:
                 comb=comb,
                 reset_status=True,
             )
-            if adapter._benchmark_active and getattr(this, "_megakernel_benchmark_defer_status", False):
-                adapter.backend.session._pending_benchmark_status = binding.outputs[6]
+            local_bad = int(bool(torch.any(binding.outputs[6] != 0).item()))
+            if adapter.control_group is not None and dist.is_initialized():
+                ctrl_dev = (
+                    torch.device(adapter.control_device) if adapter.control_device is not None else torch.device("cpu")
+                )
+                flag = torch.tensor([local_bad], dtype=torch.int32, device=ctrl_dev)
+                dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=adapter.control_group)
+                any_bad = bool(flag.item())
             else:
-                local_bad = int(bool(torch.any(binding.outputs[6] != 0).item()))
-                if adapter.control_group is not None and dist.is_initialized():
-                    ctrl_dev = (
-                        torch.device(adapter.control_device)
-                        if adapter.control_device is not None
-                        else torch.device("cpu")
-                    )
-                    flag = torch.tensor([local_bad], dtype=torch.int32, device=ctrl_dev)
-                    dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=adapter.control_group)
-                    any_bad = bool(flag.item())
-                else:
-                    any_bad = bool(local_bad)
-                if any_bad:
-                    pool = getattr(adapter.backend.session, "pool", None)
-                    if pool is not None and hasattr(pool, "_mark_sessions_failed"):
-                        pool._mark_sessions_failed()
-                    raise MegaKernelCollectiveError(f"MLA status check failed on layer {this.layer_idx}; abort job")
+                any_bad = bool(local_bad)
+            if any_bad:
+                pool = getattr(adapter.backend.session, "pool", None)
+                if pool is not None and hasattr(pool, "_mark_sessions_failed"):
+                    pool._mark_sessions_failed()
+                raise MegaKernelCollectiveError(f"MLA status check failed on layer {this.layer_idx}; abort job")
             stats["hits"] += 1
-            if not adapter._benchmark_active:
-                _advance_moe_layer_index(this)
+            _advance_moe_layer_index(this)
             if (not getattr(this, "is_mtp_layer", False)) and (
                 this.layer_idx == getattr(this, "num_hidden_layers", -1) - 1
             ):
@@ -2953,85 +2798,24 @@ class MlaDecodeLayerAdapter:
 
         layer._megakernel_original_forward = original
         layer._megakernel_session = getattr(adapter.backend, "session", None)
-        layer._megakernel_benchmark_forward = types.MethodType(forward_impl, layer)
         if use_custom_op:
-            _ensure_custom_ops_registered()
             is_mtp = bool(getattr(layer, "is_mtp_layer", False))
             enable_mhc = bool(getattr(layer, "mhc", False)) and not is_mtp
             prefix = getattr(getattr(layer, "self_attn", None), "prefix", None)
-            if isinstance(prefix, str) and prefix:
-                layer_key = f"megakernel:mla:{prefix}:{getattr(layer, 'layer_idx', 0)}"
-            else:
-                layer_key = f"megakernel:mla:{'mtp_' if is_mtp else ''}layer_{getattr(layer, 'layer_idx', 0)}"
-            _MEGAKERNEL_LAYER_REGISTRY[layer_key] = lambda pos, h, r, p, c: forward_impl(layer, pos, h, r, p, c)
-            is_final = (not is_mtp) and (getattr(layer, "layer_idx", -1) == getattr(layer, "num_hidden_layers", -1) - 1)
-            hc_mult = int(getattr(layer, "n", 4))
-
-            if needs_output_buffer:
-
-                def custom_op_forward(
-                    this: Any,
-                    positions: Any,
-                    hidden_states: Any,
-                    residual: Any = None,
-                    post: Any = None,
-                    comb: Any = None,
-                ):
-                    del this
-                    if is_final:
-                        out_h = torch.empty_like(hidden_states)
-                        torch.ops.vllm.glm5next_megakernel_final_layer_forward_with_output(
-                            positions, hidden_states, residual, post, comb, out_h, layer_key
-                        )
-                        return out_h, None, None, None
-                    if not enable_mhc:
-                        out_h = torch.empty_like(hidden_states)
-                        out_r = torch.empty_like(hidden_states)
-                        out_p = torch.empty((1,), dtype=torch.float32, device=hidden_states.device)
-                        out_c = torch.empty((1,), dtype=torch.float32, device=hidden_states.device)
-                        torch.ops.vllm.glm5next_megakernel_layer_forward_with_output(
-                            positions, hidden_states, residual, post, comb, out_h, out_r, out_p, out_c, layer_key
-                        )
-                        return out_h, out_r, None, None
-                    rows = hidden_states.shape[0]
-                    out_h = torch.empty_like(hidden_states)
-                    out_r = torch.empty(
-                        (rows, hc_mult, hidden_states.shape[-1]),
-                        dtype=hidden_states.dtype,
-                        device=hidden_states.device,
-                    )
-                    out_p = torch.empty((rows, hc_mult, 1), dtype=torch.float32, device=hidden_states.device)
-                    out_c = torch.empty((rows, hc_mult, hc_mult), dtype=torch.float32, device=hidden_states.device)
-                    torch.ops.vllm.glm5next_megakernel_layer_forward_with_output(
-                        positions, hidden_states, residual, post, comb, out_h, out_r, out_p, out_c, layer_key
-                    )
-                    return out_h, out_r, out_p, out_c
-            else:
-
-                def custom_op_forward(
-                    this: Any,
-                    positions: Any,
-                    hidden_states: Any,
-                    residual: Any = None,
-                    post: Any = None,
-                    comb: Any = None,
-                ):
-                    del this
-                    if is_final:
-                        out_h = torch.ops.vllm.glm5next_megakernel_final_layer_forward(
-                            positions, hidden_states, residual, post, comb, layer_key
-                        )
-                        return out_h, None, None, None
-                    if not enable_mhc:
-                        out_h, out_r = torch.ops.vllm.glm5next_megakernel_nomhc_layer_forward(
-                            positions, hidden_states, residual, layer_key
-                        )
-                        return out_h, out_r, None, None
-                    return torch.ops.vllm.glm5next_megakernel_layer_forward(
-                        positions, hidden_states, residual, post, comb, hc_mult, layer_key
-                    )
-
-            layer.forward = types.MethodType(custom_op_forward, layer)
-            layer._megakernel_layer_key = layer_key
+            layer_key = (
+                f"megakernel:mla:{prefix}:{getattr(layer, 'layer_idx', 0)}"
+                if isinstance(prefix, str) and prefix
+                else f"megakernel:mla:{'mtp_' if is_mtp else ''}layer_{getattr(layer, 'layer_idx', 0)}"
+            )
+            _install_custom_op_forward(
+                layer,
+                lambda pos, h, r, p, c: forward_impl(layer, pos, h, r, p, c),
+                layer_key=layer_key,
+                is_final=(not is_mtp)
+                and (getattr(layer, "layer_idx", -1) == getattr(layer, "num_hidden_layers", -1) - 1),
+                hc_mult=int(getattr(layer, "n", 4)),
+                enable_mhc=enable_mhc,
+                needs_output_buffer=needs_output_buffer,
+            )
         else:
             layer.forward = types.MethodType(forward_impl, layer)

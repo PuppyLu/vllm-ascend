@@ -9,7 +9,6 @@ import datetime
 import sys
 import tempfile
 from pathlib import Path
-from types import ModuleType
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
@@ -35,8 +34,6 @@ _STACK = load_megakernel_modules(
         "mega_kernel_torch_session",
         "mega_kernel_adapter",
         "mega_kernel_graph",
-        "mega_kernel_step_events",
-        "mega_kernel_step_trace",
         "mega_kernel_bootstrap",
     )
 )
@@ -45,7 +42,6 @@ coord_mod = _STACK["mega_kernel_collectives"]
 weights_mod = _STACK["mega_kernel_weights"]
 manifest_mod = _STACK["mega_kernel_manifest"]
 sched_mod = _STACK["mega_kernel_scheduler"]
-trace_mod = _STACK["mega_kernel_step_trace"]
 boot_mod = _STACK["mega_kernel_bootstrap"]
 
 
@@ -109,122 +105,6 @@ def _worker(rank: int, world_size: int, tp_size: int, store_file: str, header_pa
         tp_group = tp_groups[dp_rank]
         ep_group = dist.new_group(ranks=list(range(world_size)), backend="gloo")
         dev = torch.device("cpu")
-
-        # MK-07: Real Gloo install_decode_step_trace(group_agreed=False) topology agreement
-        class _TraceRunner:
-            device = torch.device("cpu")
-            vllm_config = NS(
-                model_config=NS(enforce_eager=True),
-                compilation_config=NS(
-                    cudagraph_mode=NS(name="NONE"),
-                    fast_moe_cold_start=False,
-                    static_forward_context={},
-                ),
-                parallel_config=NS(data_parallel_size=1, use_sequence_parallel_moe=False, is_moe_model=False),
-            )
-
-            def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc, num_active_loras=0):
-                return None
-
-            def execute_model(self, scheduler_output, intermediate_tensors=None, dummy_run=False, is_profile=False):
-                return None
-
-        trace_cfg = NS(
-            decode_step_output_join_attested=True,
-            decode_step_target_requests=4,
-            decode_step_trace_dir=trace_dir,
-            decode_step_trace_label=f"dp{dp_size}_tp{tp_size}",
-        )
-        fake_ps = ModuleType("vllm.distributed.parallel_state")
-        fake_ps.get_pp_group = lambda: NS(world_size=1, device_group="pp")  # type: ignore[attr-defined]
-        fake_ps.get_tp_group = lambda: NS(world_size=tp_size, rank_in_group=tp_rank, device_group=tp_group)  # type: ignore[attr-defined]
-        fake_ps.get_ep_group = lambda: NS(world_size=world_size, rank_in_group=rank, device_group=ep_group)  # type: ignore[attr-defined]
-        fake_vllm = ModuleType("vllm")
-        fake_dist = ModuleType("vllm.distributed")
-        fake_dist.parallel_state = fake_ps  # type: ignore[attr-defined]
-        fake_vllm.distributed = fake_dist  # type: ignore[attr-defined]
-        stubs = {
-            "vllm": fake_vllm,
-            "vllm.distributed": fake_dist,
-            "vllm.distributed.parallel_state": fake_ps,
-            "vllm_ascend": ModuleType("vllm_ascend"),
-            "vllm_ascend.models": ModuleType("vllm_ascend.models"),
-            "vllm_ascend.models.glm5next": ModuleType("vllm_ascend.models.glm5next"),
-            **{f"vllm_ascend.models.glm5next.{k}": v for k, v in _STACK.items()},
-        }
-        fake_npu = NS(Event=lambda enable_timing=True: NS(), current_stream=lambda d: NS())
-        trace_gate = sched_mod.V2SchedulerEvidence(_TraceRunner, capture_guard=lambda: True)
-        trace_gate.install()
-        try:
-            with (
-                patch.dict(sys.modules, stubs),
-                patch.object(torch, "npu", fake_npu, create=True),
-            ):
-                hook = trace_mod.install_decode_step_trace(_TraceRunner(), trace_gate, trace_cfg, group_agreed=False)
-                hook.uninstall()
-
-                # Asymmetric TP partition (e.g. DP0 sees [0,1], DP1 sees [2],[3] in world=4) must fail on ALL ranks
-                # BEFORE creating any TP subgroups!
-                orig_new_group = dist.new_group
-                subgroup_calls: list[list[int]] = []
-
-                def _tracking_new_group(ranks=None, backend=None, **kw):
-                    if ranks is not None and len(ranks) < world_size:
-                        subgroup_calls.append(list(ranks))
-                    return orig_new_group(ranks=ranks, backend=backend, **kw)
-
-                bad_ranks = [rank] if dp_rank == 1 and tp_size > 1 else tp_partition[dp_rank]
-                bad_tp_rank = 0 if (dp_rank == 1 and tp_size > 1) else tp_rank
-                # Also inject unilateral config error when tp_size == 1 (rank 1 fails attestation)
-                bad_cfg = (
-                    NS(
-                        decode_step_output_join_attested=(rank != 1),
-                        decode_step_target_requests=4,
-                        decode_step_trace_dir=trace_dir,
-                        decode_step_trace_label="bad",
-                    )
-                    if tp_size == 1
-                    else trace_cfg
-                )
-                fake_ps.get_tp_group = lambda: NS(
-                    world_size=len(bad_ranks), rank_in_group=bad_tp_rank, device_group="bad_tp"
-                )  # type: ignore[attr-defined]
-                orig_get_pg_ranks = dist.get_process_group_ranks
-                rejected_trace = False
-                with (
-                    patch.object(dist, "new_group", side_effect=_tracking_new_group),
-                    patch.object(
-                        dist,
-                        "get_process_group_ranks",
-                        side_effect=lambda g: bad_ranks if g == "bad_tp" else orig_get_pg_ranks(g),
-                    ),
-                ):
-                    try:
-                        trace_mod.install_decode_step_trace(_TraceRunner(), trace_gate, bad_cfg, group_agreed=False)
-                    except (ValueError, RuntimeError):
-                        rejected_trace = True
-                assert rejected_trace, f"rank {rank} did not reject asymmetric trace topology/config (MK-07)"
-                assert subgroup_calls == [], (
-                    f"rank {rank} created TP subgroup before topology agreement: {subgroup_calls}"
-                )
-
-                # MK-07: non-int rank_in_group on rank 0 only must fail cleanly on ALL ranks with 0 TP subgroups!
-                subgroup_calls.clear()
-                fake_ps.get_tp_group = lambda: NS(
-                    world_size=tp_size,
-                    rank_in_group=("bad" if rank == 0 else tp_rank),
-                    device_group=tp_group,
-                )  # type: ignore[attr-defined]
-                rejected_bad_rank = False
-                with patch.object(dist, "new_group", side_effect=_tracking_new_group):
-                    try:
-                        trace_mod.install_decode_step_trace(_TraceRunner(), trace_gate, trace_cfg, group_agreed=False)
-                    except (ValueError, RuntimeError):
-                        rejected_bad_rank = True
-                assert rejected_bad_rank, f"rank {rank} did not reject non-int rank_in_group (MK-07)"
-                assert subgroup_calls == [], f"rank {rank} created TP subgroup on bad rank_in_group: {subgroup_calls}"
-        finally:
-            trace_gate.uninstall()
 
         # 4. MK-02: Global domain name validation + TP warmup error propagation across EP
         # 4a: Single TP subgroup name mismatch ([a, x, b, b]) caught on all ranks via all_gather_object

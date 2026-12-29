@@ -8,7 +8,6 @@ from __future__ import annotations
 import importlib
 import threading
 from collections.abc import Mapping
-from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
 
@@ -26,9 +25,9 @@ from vllm_ascend.models.glm5next.mega_kernel_abi import (
 )
 from vllm_ascend.models.glm5next.mega_kernel_torch_session import (
     SharedStepBufferPool,
-    _current_npu_stream_ptr,
     _GeometryBucket,
     _OutputBank,
+    _prepare_with_stream_workspace,
     _stage_input,
 )
 
@@ -98,42 +97,39 @@ def load_torch_mla_extension(*, load_module: bool = True):
         raise last_exc
     cpp_mod = module._builder.load() if load_module else None
     ns = torch.ops.cann_ops_transformer
-    if ".lightning_glm_mla_moe" in loaded_mod_name:
-        op = getattr(ns, "lightning_glm_mla_moe_out", None) or ns.megakernel_mhc_mla_moe_out
-        prepare_fn = getattr(module, "prepare_lightning_glm_mla_moe", None) or getattr(
-            module, "prepare_megakernel_mhc_mla_moe", None
+    names = (
+        (
+            "lightning_glm_mla_moe_out",
+            "megakernel_mhc_mla_moe_out",
+            "prepare_lightning_glm_mla_moe",
+            "prepare_megakernel_mhc_mla_moe",
         )
-        probe_op = (
-            getattr(module, "lightning_glm_mla_moe_out", None)
-            or getattr(module, "megakernel_mhc_mla_moe_out", None)
-            or op
+        if ".lightning_glm_mla_moe" in loaded_mod_name
+        else (
+            "megakernel_mhc_mla_moe_out",
+            "lightning_glm_mla_moe_out",
+            "prepare_megakernel_mhc_mla_moe",
+            "prepare_lightning_glm_mla_moe",
         )
-    else:
-        op = getattr(ns, "megakernel_mhc_mla_moe_out", None) or ns.lightning_glm_mla_moe_out
-        prepare_fn = getattr(module, "prepare_megakernel_mhc_mla_moe", None) or getattr(
-            module, "prepare_lightning_glm_mla_moe", None
-        )
-        probe_op = (
-            getattr(module, "megakernel_mhc_mla_moe_out", None)
-            or getattr(module, "lightning_glm_mla_moe_out", None)
-            or op
-        )
-    supports_tp_fn = getattr(module, "supports_tp_world_size", None)
-    if not callable(supports_tp_fn) and cpp_mod is not None:
-        supports_tp_fn = getattr(cpp_mod, "supports_tp_world_size", None)
-    max_int_attrs = getattr(module, "max_int_attrs", None)
-    if type(max_int_attrs) is not int and cpp_mod is not None:
-        max_int_attrs = getattr(cpp_mod, "max_int_attrs", None)
-    supports_idx_eps_fn = getattr(module, "supports_idx_k_norm_eps", None)
-    if not callable(supports_idx_eps_fn) and cpp_mod is not None:
-        supports_idx_eps_fn = getattr(cpp_mod, "supports_idx_k_norm_eps", None)
-    max_float_attrs = getattr(module, "max_float_attrs", None)
-    if type(max_float_attrs) is not int and cpp_mod is not None:
-        max_float_attrs = getattr(cpp_mod, "max_float_attrs", None)
-    if callable(supports_tp_fn):
+    )
+    op = getattr(ns, names[0], None) or getattr(ns, names[1])
+    prepare_fn = getattr(module, names[2], None) or getattr(module, names[3], None)
+    probe_op = getattr(module, names[0], None) or getattr(module, names[1], None) or op
+
+    def _ext_attr(attr: str, check) -> Any:
+        val = getattr(module, attr, None)
+        if not check(val) and cpp_mod is not None:
+            val = getattr(cpp_mod, attr, None)
+        return val if check(val) else None
+
+    supports_tp_fn = _ext_attr("supports_tp_world_size", callable)
+    max_int_attrs = _ext_attr("max_int_attrs", lambda v: type(v) is int)
+    supports_idx_eps_fn = _ext_attr("supports_idx_k_norm_eps", callable)
+    max_float_attrs = _ext_attr("max_float_attrs", lambda v: type(v) is int)
+    if supports_tp_fn is not None:
         _MLA_EXTENSION_SUPPORTS_TP_WORLD_SIZE = bool(supports_tp_fn())
         _MLA_EXTENSION_CAPABILITY_DECLARED = True
-    elif type(max_int_attrs) is int:
+    elif max_int_attrs is not None:
         _MLA_EXTENSION_SUPPORTS_TP_WORLD_SIZE = max_int_attrs >= len(MLA_INT_ATTR_NAMES)
         _MLA_EXTENSION_CAPABILITY_DECLARED = True
     else:
@@ -142,11 +138,11 @@ def load_torch_mla_extension(*, load_module: bool = True):
             _MLA_EXTENSION_CAPABILITY_DECLARED,
             _MLA_EXTENSION_SUPPORTS_IDX_K_NORM_EPS,
         ) = _probe_mla_op_supports_tp_world_size(probe_op)
-    if callable(supports_idx_eps_fn):
+    if supports_idx_eps_fn is not None:
         _MLA_EXTENSION_SUPPORTS_IDX_K_NORM_EPS = bool(supports_idx_eps_fn())
-    elif type(max_float_attrs) is int:
+    elif max_float_attrs is not None:
         _MLA_EXTENSION_SUPPORTS_IDX_K_NORM_EPS = max_float_attrs >= len(MLA_FLOAT_ATTR_NAMES)
-    elif callable(supports_tp_fn) or type(max_int_attrs) is int:
+    elif supports_tp_fn is not None or max_int_attrs is not None:
         _, _, _MLA_EXTENSION_SUPPORTS_IDX_K_NORM_EPS = _probe_mla_op_supports_tp_world_size(probe_op)
     if load_module and prepare_fn is not None:
         supports_fn = getattr(module, "supports_repeatable_executor", None)
@@ -611,27 +607,26 @@ class MegaKernelMlaTorchSession:
                 post_h_post_buf = aligned_empty((int(rows), 4, 1), torch.float32, dev) if c.enable_mhc else None
 
             # Static FULL_MLA metadata pointers (shared across KV-cache group when shared_meta_bufs is supplied).
-            if shared_meta_bufs is not None:
-                row_valid_buf = shared_meta_bufs.row_valid_buf
-                block_table_buf = shared_meta_bufs.block_table_buf
-                slot_mapping_buf = shared_meta_bufs.slot_mapping_buf
-                seq_lens_buf = shared_meta_bufs.seq_lens_buf
-                positions_buf = shared_meta_bufs.positions_buf
-                idx_block_table_buf = shared_meta_bufs.idx_block_table_buf
-                idx_slot_mapping_buf = shared_meta_bufs.idx_slot_mapping_buf
-                idx_tail_slot_mapping_buf = shared_meta_bufs.idx_tail_slot_mapping_buf
-                idx_tail_block_table_buf = shared_meta_bufs.idx_tail_block_table_buf
-            else:
-                row_valid_buf = aligned_empty((int(rows),), torch.int32, dev)
-                row_valid_buf.zero_()
-                block_table_buf = aligned_empty((int(rows), eff_kv_blocks), torch.int32, dev).fill_(-1)
-                slot_mapping_buf = aligned_empty((int(rows),), torch.int64, dev).fill_(-1)
-                seq_lens_buf = aligned_empty((int(rows),), torch.int32, dev).zero_()
-                positions_buf = aligned_empty((int(rows),), torch.int32, dev).zero_()
-                idx_block_table_buf = aligned_empty((int(rows), eff_idx_blocks), torch.int32, dev).fill_(-1)
-                idx_slot_mapping_buf = aligned_empty((int(rows),), torch.int64, dev).fill_(-1)
-                idx_tail_slot_mapping_buf = aligned_empty((int(rows),), torch.int64, dev).fill_(-1)
-                idx_tail_block_table_buf = aligned_empty((int(rows), eff_tail_cols), torch.int32, dev).fill_(-1)
+            meta_src = (
+                shared_meta_bufs
+                if shared_meta_bufs is not None
+                else MlaMetadataGroupBuffers.allocate(
+                    int(rows),
+                    max_kv_blocks=eff_kv_blocks,
+                    max_idx_blocks=eff_idx_blocks,
+                    tail_bt_cols=eff_tail_cols,
+                    device=dev,
+                )
+            )
+            row_valid_buf = meta_src.row_valid_buf
+            block_table_buf = meta_src.block_table_buf
+            slot_mapping_buf = meta_src.slot_mapping_buf
+            seq_lens_buf = meta_src.seq_lens_buf
+            positions_buf = meta_src.positions_buf
+            idx_block_table_buf = meta_src.idx_block_table_buf
+            idx_slot_mapping_buf = meta_src.idx_slot_mapping_buf
+            idx_tail_slot_mapping_buf = meta_src.idx_tail_slot_mapping_buf
+            idx_tail_block_table_buf = meta_src.idx_tail_block_table_buf
 
             dynamic_inputs: dict[str, torch.Tensor | None] = {
                 "x": x_buf,
@@ -656,19 +651,10 @@ class MegaKernelMlaTorchSession:
                 for name in MLA_INPUT_NAMES
             ]
 
-            prepared_handle = None
-            if self.prepare_fn is not None:
-                stream_ws = self.pool.get_workspace(stream_ptr)
-                shared_ws = stream_ws if stream_ws is not None else bucket.shared_workspace
-                npu_mod, cur_ptr = _current_npu_stream_ptr(dev)
-                stream_ctx = getattr(npu_mod, "stream", None)
-                ctx = (
-                    stream_ctx(stream)
-                    if stream is not None and callable(stream_ctx) and cur_ptr is not None and cur_ptr != stream_ptr
-                    else nullcontext()
-                )
-                with ctx:
-                    prepared_handle = self.prepare_fn(
+            prepared_handle = (
+                _prepare_with_stream_workspace(
+                    self.prepare_fn,
+                    (
                         ordered_inputs,
                         outputs,
                         self._int_attrs(),
@@ -678,12 +664,16 @@ class MegaKernelMlaTorchSession:
                         c.tp_algorithm,
                         c.ep_algorithm,
                         c.ep_rank,
-                        shared_ws,
-                    )
-                ws = prepared_handle.workspace() if hasattr(prepared_handle, "workspace") else None
-                self.pool.update_workspace(ws, stream_ptr=stream_ptr)
-                stream_ws_after = self.pool.get_workspace(stream_ptr)
-                bucket.update_workspace(stream_ws_after if stream_ws_after is not None else ws)
+                    ),
+                    pool=self.pool,
+                    bucket=bucket,
+                    device=dev,
+                    stream=stream,
+                    stream_ptr=stream_ptr,
+                )
+                if self.prepare_fn is not None
+                else None
+            )
 
             binding = MlaGeometryBinding(
                 rows=int(rows),
@@ -769,47 +759,20 @@ class MegaKernelMlaTorchSession:
             ):
                 if vec is not None and (vec.ndim != 1 or int(vec.shape[0]) < n):
                     raise ValueError(f"MLA {vec_name} must be 1D with at least {n} rows, got shape={tuple(vec.shape)}")
-            if binding.block_table_buf is not None and block_table is not None:
-                if block_table.ndim != 2 or int(block_table.shape[0]) < n or int(block_table.shape[1]) < 1:
-                    raise ValueError(
-                        f"MLA block_table must be 2D with >= ({n}, 1), got shape={tuple(block_table.shape)}"
-                    )
-                src_cols = int(block_table.shape[1])
-                buf_cols = int(binding.block_table_buf.shape[1])
-                if src_cols > buf_cols:
-                    raise ValueError(f"MLA block_table width ({src_cols}) exceeds pinned graph buffer ({buf_cols})")
-            if binding.idx_block_table_buf is not None and idx_block_table is not None:
-                if idx_block_table.ndim != 2 or int(idx_block_table.shape[0]) < n or int(idx_block_table.shape[1]) < 1:
-                    raise ValueError(
-                        f"MLA idx_block_table must be 2D with >= ({n}, 1), got shape={tuple(idx_block_table.shape)}"
-                    )
-                src_cols = int(idx_block_table.shape[1])
-                buf_cols = int(binding.idx_block_table_buf.shape[1])
-                if src_cols > buf_cols:
-                    raise ValueError(f"MLA idx_block_table width ({src_cols}) exceeds pinned graph buffer ({buf_cols})")
-            if binding.idx_tail_block_table_buf is not None and idx_tail_block_table is not None:
-                if (
-                    idx_tail_block_table.ndim != 2
-                    or int(idx_tail_block_table.shape[0]) < n
-                    or int(idx_tail_block_table.shape[1]) < 1
-                ):
-                    raise ValueError(
-                        f"MLA idx_tail_block_table must be 2D with >= ({n}, 1), "
-                        f"got shape={tuple(idx_tail_block_table.shape)}"
-                    )
-                src_cols = int(idx_tail_block_table.shape[1])
-                buf_cols = int(binding.idx_tail_block_table_buf.shape[1])
-                if not (buf_cols == 2 and src_cols == 1) and src_cols > buf_cols:
-                    raise ValueError(
-                        f"MLA idx_tail_block_table width ({src_cols}) exceeds pinned graph buffer ({buf_cols})"
-                    )
+            for tbl_name, dst_tbl, src_tbl, allow_2_1 in (
+                ("block_table", binding.block_table_buf, block_table, False),
+                ("idx_block_table", binding.idx_block_table_buf, idx_block_table, False),
+                ("idx_tail_block_table", binding.idx_tail_block_table_buf, idx_tail_block_table, True),
+            ):
+                if dst_tbl is None or src_tbl is None:
+                    continue
+                if src_tbl.ndim != 2 or int(src_tbl.shape[0]) < n or int(src_tbl.shape[1]) < 1:
+                    raise ValueError(f"MLA {tbl_name} must be 2D with >= ({n}, 1), got shape={tuple(src_tbl.shape)}")
+                src_cols, buf_cols = int(src_tbl.shape[1]), int(dst_tbl.shape[1])
+                if not (allow_2_1 and buf_cols == 2 and src_cols == 1) and src_cols > buf_cols:
+                    raise ValueError(f"MLA {tbl_name} width ({src_cols}) exceeds pinned graph buffer ({buf_cols})")
 
-        def _stage_2d_opt(
-            dst: torch.Tensor | None,
-            src: torch.Tensor | None,
-            prev_n: int,
-            prev_cols: int,
-        ) -> int:
+        def _stage_2d_opt(dst: torch.Tensor | None, src: torch.Tensor | None, prev_n: int, prev_cols: int) -> int:
             if dst is None:
                 return 0
             if src is None or n == 0:
@@ -836,166 +799,58 @@ class MegaKernelMlaTorchSession:
             return src_cols
 
         shared = getattr(binding, "shared_meta_bufs", None)
-        if shared is not None:
-            prev_n = shared.last_active_rows
-            try:
-                if prev_n < 0:
-                    binding.row_valid_buf.zero_()
-                    if n > 0:
-                        binding.row_valid_buf[:n].fill_(1)
-                elif n > prev_n:
+        state = shared if shared is not None else binding
+        is_shared = shared is not None
+        prev_n = state.last_active_rows
+        try:
+            if is_shared and prev_n >= 0:
+                if n > prev_n:
                     binding.row_valid_buf[prev_n:n].fill_(1)
                 elif n < prev_n:
                     binding.row_valid_buf[n:prev_n].zero_()
+            else:
+                binding.row_valid_buf.zero_()
+                if n > 0:
+                    binding.row_valid_buf[:n].fill_(1)
 
-                def _stage_1d_opt(
-                    dst: torch.Tensor | None,
-                    src: torch.Tensor | None,
-                    target_dtype: torch.dtype,
-                    pad_val: int,
-                ) -> None:
-                    if dst is None:
-                        return
-                    if src is None:
-                        if pad_val == 0:
-                            dst.zero_()
-                        else:
-                            dst.fill_(pad_val)
-                        return
-                    if n > 0:
+            def _stage_1d(dst: torch.Tensor | None, src: torch.Tensor | None, dtype: torch.dtype, pad_val: int) -> None:
+                if dst is None:
+                    return
+                if not is_shared or src is None:
+                    dst.zero_() if pad_val == 0 else dst.fill_(pad_val)
+                    if src is not None and n > 0:
                         s_view = src[:n]
-                        dst[:n].copy_(s_view if s_view.dtype == target_dtype else s_view.to(target_dtype))
-                    if prev_n < 0:
-                        if n < rows:
-                            if pad_val == 0:
-                                dst[n:].zero_()
-                            else:
-                                dst[n:].fill_(pad_val)
-                    elif n < prev_n:
-                        if pad_val == 0:
-                            dst[n:prev_n].zero_()
-                        else:
-                            dst[n:prev_n].fill_(pad_val)
+                        dst[:n].copy_(s_view if s_view.dtype == dtype else s_view.to(dtype))
+                    return
+                if n > 0:
+                    s_view = src[:n]
+                    dst[:n].copy_(s_view if s_view.dtype == dtype else s_view.to(dtype))
+                if prev_n < 0:
+                    if n < rows:
+                        dst[n:].zero_() if pad_val == 0 else dst[n:].fill_(pad_val)
+                elif n < prev_n:
+                    dst[n:prev_n].zero_() if pad_val == 0 else dst[n:prev_n].fill_(pad_val)
 
-                _stage_1d_opt(binding.slot_mapping_buf, slot_mapping, torch.int64, -1)
-                _stage_1d_opt(binding.seq_lens_buf, seq_lens, torch.int32, 0)
-                _stage_1d_opt(binding.positions_buf, positions, torch.int32, 0)
-                shared.last_kv_bt_cols = _stage_2d_opt(
-                    binding.block_table_buf, block_table, prev_n, shared.last_kv_bt_cols
-                )
-                _stage_1d_opt(binding.idx_slot_mapping_buf, idx_slot_mapping, torch.int64, -1)
-                _stage_1d_opt(binding.idx_tail_slot_mapping_buf, idx_tail_slot_mapping, torch.int64, -1)
-                shared.last_idx_bt_cols = _stage_2d_opt(
-                    binding.idx_block_table_buf, idx_block_table, prev_n, shared.last_idx_bt_cols
-                )
-                if binding.idx_tail_block_table_buf is not None:
-                    prev_tail_cols = shared.last_tail_bt_cols
-                    if idx_tail_block_table is None or n == 0:
-                        if prev_n < 0:
-                            binding.idx_tail_block_table_buf.fill_(-1)
-                        elif prev_n > 0 and prev_tail_cols > 0:
-                            binding.idx_tail_block_table_buf[:prev_n, :prev_tail_cols].fill_(-1)
-                        shared.last_tail_bt_cols = 0
-                        shared.last_ring_cap = -1
-                        shared.last_ring_cap_rows = 0
-                    else:
-                        src_cols = int(idx_tail_block_table.shape[1])
-                        buf_cols = int(binding.idx_tail_block_table_buf.shape[1])
-                        if buf_cols == 2 and src_cols in (1, 2):
-                            ring_cap = int(tail_ring_cap) if tail_ring_cap is not None else int(binding.tail_ring_cap)
-                            tbt_src = idx_tail_block_table[:n, 0]
-                            binding.idx_tail_block_table_buf[:n, 0].copy_(
-                                tbt_src if tbt_src.dtype == torch.int32 else tbt_src.to(torch.int32)
-                            )
-                            if ring_cap != shared.last_ring_cap:
-                                binding.idx_tail_block_table_buf[:n, 1].fill_(ring_cap)
-                                shared.last_ring_cap = ring_cap
-                                shared.last_ring_cap_rows = n
-                            elif n > shared.last_ring_cap_rows:
-                                binding.idx_tail_block_table_buf[shared.last_ring_cap_rows : n, 1].fill_(ring_cap)
-                                shared.last_ring_cap_rows = n
-                            if prev_n < 0:
-                                if n < rows:
-                                    binding.idx_tail_block_table_buf[n:].fill_(-1)
-                                shared.last_ring_cap_rows = n
-                            elif n < prev_n:
-                                binding.idx_tail_block_table_buf[n:prev_n, :2].fill_(-1)
-                                shared.last_ring_cap_rows = min(shared.last_ring_cap_rows, n)
-                            shared.last_tail_bt_cols = 2
-                        else:
-                            shared.last_tail_bt_cols = _stage_2d_opt(
-                                binding.idx_tail_block_table_buf, idx_tail_block_table, prev_n, prev_tail_cols
-                            )
-                            shared.last_ring_cap = -1
-                            shared.last_ring_cap_rows = 0
-                if (
-                    slot_mapping is None
-                    or seq_lens is None
-                    or positions is None
-                    or idx_slot_mapping is None
-                    or idx_tail_slot_mapping is None
-                ):
-                    shared.last_active_rows = -1
-                else:
-                    shared.last_active_rows = n
-            except BaseException:
-                shared.last_active_rows = -1
-                shared.last_ring_cap = -1
-                shared.last_ring_cap_rows = 0
-                shared.last_kv_bt_cols = 0
-                shared.last_idx_bt_cols = 0
-                shared.last_tail_bt_cols = 0
-                raise
-            return
-
-        prev_n = binding.last_active_rows
-        try:
-            binding.row_valid_buf.zero_()
-            if n > 0:
-                binding.row_valid_buf[:n].fill_(1)
-            if binding.slot_mapping_buf is not None:
-                binding.slot_mapping_buf.fill_(-1)
-                if slot_mapping is not None and n > 0:
-                    s_src = slot_mapping[:n]
-                    binding.slot_mapping_buf[:n].copy_(s_src if s_src.dtype == torch.int64 else s_src.to(torch.int64))
-            if binding.seq_lens_buf is not None:
-                binding.seq_lens_buf.zero_()
-                if seq_lens is not None and n > 0:
-                    sl_src = seq_lens[:n]
-                    binding.seq_lens_buf[:n].copy_(sl_src if sl_src.dtype == torch.int32 else sl_src.to(torch.int32))
-            if binding.positions_buf is not None:
-                binding.positions_buf.zero_()
-                if positions is not None and n > 0:
-                    p_src = positions[:n]
-                    binding.positions_buf[:n].copy_(p_src if p_src.dtype == torch.int32 else p_src.to(torch.int32))
-            binding.last_kv_bt_cols = _stage_2d_opt(
-                binding.block_table_buf, block_table, prev_n, binding.last_kv_bt_cols
-            )
-            if binding.idx_slot_mapping_buf is not None:
-                binding.idx_slot_mapping_buf.fill_(-1)
-                if idx_slot_mapping is not None and n > 0:
-                    is_src = idx_slot_mapping[:n]
-                    binding.idx_slot_mapping_buf[:n].copy_(
-                        is_src if is_src.dtype == torch.int64 else is_src.to(torch.int64)
-                    )
-            if binding.idx_tail_slot_mapping_buf is not None:
-                binding.idx_tail_slot_mapping_buf.fill_(-1)
-                if idx_tail_slot_mapping is not None and n > 0:
-                    ts_src = idx_tail_slot_mapping[:n]
-                    binding.idx_tail_slot_mapping_buf[:n].copy_(
-                        ts_src if ts_src.dtype == torch.int64 else ts_src.to(torch.int64)
-                    )
-            binding.last_idx_bt_cols = _stage_2d_opt(
-                binding.idx_block_table_buf, idx_block_table, prev_n, binding.last_idx_bt_cols
+            _stage_1d(binding.slot_mapping_buf, slot_mapping, torch.int64, -1)
+            _stage_1d(binding.seq_lens_buf, seq_lens, torch.int32, 0)
+            _stage_1d(binding.positions_buf, positions, torch.int32, 0)
+            state.last_kv_bt_cols = _stage_2d_opt(binding.block_table_buf, block_table, prev_n, state.last_kv_bt_cols)
+            _stage_1d(binding.idx_slot_mapping_buf, idx_slot_mapping, torch.int64, -1)
+            _stage_1d(binding.idx_tail_slot_mapping_buf, idx_tail_slot_mapping, torch.int64, -1)
+            state.last_idx_bt_cols = _stage_2d_opt(
+                binding.idx_block_table_buf, idx_block_table, prev_n, state.last_idx_bt_cols
             )
             if binding.idx_tail_block_table_buf is not None:
-                prev_tail_cols = binding.last_tail_bt_cols
+                prev_tail_cols = state.last_tail_bt_cols
                 if idx_tail_block_table is None or n == 0:
                     if prev_n < 0:
                         binding.idx_tail_block_table_buf.fill_(-1)
                     elif prev_n > 0 and prev_tail_cols > 0:
                         binding.idx_tail_block_table_buf[:prev_n, :prev_tail_cols].fill_(-1)
-                    binding.last_tail_bt_cols = 0
+                    state.last_tail_bt_cols = 0
+                    if is_shared:
+                        shared.last_ring_cap = -1
+                        shared.last_ring_cap_rows = 0
                 else:
                     src_cols = int(idx_tail_block_table.shape[1])
                     buf_cols = int(binding.idx_tail_block_table_buf.shape[1])
@@ -1005,23 +860,47 @@ class MegaKernelMlaTorchSession:
                         binding.idx_tail_block_table_buf[:n, 0].copy_(
                             tbt_src if tbt_src.dtype == torch.int32 else tbt_src.to(torch.int32)
                         )
-                        binding.idx_tail_block_table_buf[:n, 1].fill_(ring_cap)
+                        if is_shared:
+                            if ring_cap != shared.last_ring_cap:
+                                binding.idx_tail_block_table_buf[:n, 1].fill_(ring_cap)
+                                shared.last_ring_cap = ring_cap
+                                shared.last_ring_cap_rows = n
+                            elif n > shared.last_ring_cap_rows:
+                                binding.idx_tail_block_table_buf[shared.last_ring_cap_rows : n, 1].fill_(ring_cap)
+                                shared.last_ring_cap_rows = n
+                        else:
+                            binding.idx_tail_block_table_buf[:n, 1].fill_(ring_cap)
                         if prev_n < 0:
                             if n < rows:
                                 binding.idx_tail_block_table_buf[n:].fill_(-1)
+                            if is_shared:
+                                shared.last_ring_cap_rows = n
                         elif n < prev_n:
                             binding.idx_tail_block_table_buf[n:prev_n, :2].fill_(-1)
-                        binding.last_tail_bt_cols = 2
+                            if is_shared:
+                                shared.last_ring_cap_rows = min(shared.last_ring_cap_rows, n)
+                        state.last_tail_bt_cols = 2
                     else:
-                        binding.last_tail_bt_cols = _stage_2d_opt(
+                        state.last_tail_bt_cols = _stage_2d_opt(
                             binding.idx_tail_block_table_buf, idx_tail_block_table, prev_n, prev_tail_cols
                         )
-            binding.last_active_rows = n
+                        if is_shared:
+                            shared.last_ring_cap = -1
+                            shared.last_ring_cap_rows = 0
+            if is_shared and any(
+                t is None for t in (slot_mapping, seq_lens, positions, idx_slot_mapping, idx_tail_slot_mapping)
+            ):
+                state.last_active_rows = -1
+            else:
+                state.last_active_rows = n
         except BaseException:
-            binding.last_active_rows = -1
-            binding.last_kv_bt_cols = 0
-            binding.last_idx_bt_cols = 0
-            binding.last_tail_bt_cols = 0
+            state.last_active_rows = -1
+            state.last_kv_bt_cols = 0
+            state.last_idx_bt_cols = 0
+            state.last_tail_bt_cols = 0
+            if is_shared:
+                shared.last_ring_cap = -1
+                shared.last_ring_cap_rows = 0
             raise
 
     def run_binding(

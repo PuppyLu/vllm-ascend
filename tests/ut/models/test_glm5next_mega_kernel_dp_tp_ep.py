@@ -37,8 +37,6 @@ _ABI = _MODS["mega_kernel_abi"]
 _COLLECTIVES = _MODS["mega_kernel_collectives"]
 _BOOTSTRAP = _MODS["mega_kernel_bootstrap"]
 _GRAPH = _MODS["mega_kernel_graph"]
-_BENCH = _MODS["mega_kernel_layer_bench"]
-_TRACE = _MODS["mega_kernel_step_trace"]
 _SESSION = _MODS["mega_kernel_torch_session"]
 _SCHED = _MODS["mega_kernel_scheduler"]
 
@@ -379,7 +377,6 @@ def _run_bootstrap_simulation(
     fast_full_graph_replay: bool = True,
     dp_async_status_check: bool | None = None,
     replicate_shared_experts: bool | None = None,
-    bench_layer: int | None = None,
     mla_prepare_fn: Any = _DEFAULT_MLA_PREPARE,
     peer_mla_expert_contract: tuple[Any, ...] | None = None,
     peer_mtp_expert_contract: tuple[Any, ...] | None = None,
@@ -474,15 +471,6 @@ def _run_bootstrap_simulation(
         cfg_dict["dp_async_status_check"] = dp_async_status_check
     if replicate_shared_experts is not None:
         cfg_dict["replicate_shared_experts"] = replicate_shared_experts
-    if bench_layer is not None:
-        cfg_dict["single_layer_benchmark"] = {
-            "layer": bench_layer,
-            "rows": 32,
-            "warmup": 1,
-            "samples": 2,
-            "output": str(tmp_path / f"bench_{world}_{tp_size}_{bench_layer}.json"),
-            "event_stream_join_attested": True,
-        }
     cfg_file = tmp_path / f"cfg_{world}_{tp_size}_{enable_mla}.json"
     cfg_file.write_text(json.dumps(cfg_dict), encoding="utf-8")
 
@@ -752,30 +740,6 @@ def test_bootstrap_dp2_tp8_ep16_with_mla_and_mtp_takeover(tmp_path: Path):
     )
     assert runner_sync._megakernel_graph_controller.dp_async_status_check is False
 
-    # Targeting MLA layer 3 for single-layer benchmark under DP=2 eager mode is accepted; unknown layer 99 rejected
-    ids_bench, _, _, _ = _run_bootstrap_simulation(
-        tmp_path,
-        world=16,
-        tp_size=8,
-        rank=11,
-        enable_mla=True,
-        cudagraph_mode_name="NONE",
-        enforce_eager=True,
-        bench_layer=3,
-    )
-    assert ids_bench == [0, 3]
-    with pytest.raises(ValueError, match="invalid single-layer benchmark config"):
-        _run_bootstrap_simulation(
-            tmp_path,
-            world=16,
-            tp_size=8,
-            rank=11,
-            enable_mla=True,
-            cudagraph_mode_name="NONE",
-            enforce_eager=True,
-            bench_layer=99,
-        )
-
 
 def test_bootstrap_dp2_tp1_ep2_uses_stage25_padding_protocol(tmp_path: Path):
     ids, runner, created_groups, gate = _run_bootstrap_simulation(
@@ -812,131 +776,6 @@ def test_bootstrap_dp2_tp1_ep2_uses_stage25_padding_protocol(tmp_path: Path):
         ("hccl", [1]),
         ("hccl", [0, 1]),
     ]
-
-
-def test_layer_bench_route_indices_and_fp32_ref_for_dp_tp_ep():
-    class _Prepare:
-        tp_size = 8
-        tp_rank = 3
-        replace_allreduce = False
-
-    _Prepare.__name__ = "PrepareAndFinalizeWithMC2"
-    _Prepare.__module__ = "vllm_ascend.ops.fused_moe.prepare_finalize"
-
-    extra_mod = types.ModuleType("vllm_ascend.ascend_forward_context")
-    extra_mod._EXTRA_CTX = types.SimpleNamespace(  # type: ignore[attr-defined]
-        moe_comm_method=types.SimpleNamespace(prepare_finalize=_Prepare()),
-        padded_num_tokens=64,
-        mc2_mask=torch.ones(64, dtype=torch.bool),
-    )
-    with patch.dict(sys.modules, {"vllm_ascend.ascend_forward_context": extra_mod}):
-        # DP2+TP8+EP16 rank=11 -> tp_rank=3, tp_size=8 -> rows [24..31]
-        idx = _BENCH._original_route_indices(64, 8, rank=11, world=16, tp_rank=3, tp_size=8)
-        assert torch.equal(idx, torch.arange(24, 32, dtype=torch.int64))
-        # Mismatched tp_rank must still fail closed
-        with pytest.raises(ValueError, match="original router token partition"):
-            _BENCH._original_route_indices(64, 8, rank=11, world=16, tp_rank=2, tp_size=8)
-
-    # MK-10: DP2+TP2+EP4 rows=1 padded to 2 rows -> tp_rank=1 receives 1 pure-padding row (captured_rows == rows == 1);
-    # must NOT short-circuit to identity [0] before checking MC2 sharding and mc2_mask!
-    class _PrepareTp2:
-        tp_size = 2
-        tp_rank = 1
-        replace_allreduce = False
-
-    _PrepareTp2.__name__ = "PrepareAndFinalizeWithMC2"
-    _PrepareTp2.__module__ = "vllm_ascend.ops.fused_moe.prepare_finalize"
-    extra_mod_pad = types.ModuleType("vllm_ascend.ascend_forward_context")
-    extra_mod_pad._EXTRA_CTX = types.SimpleNamespace(  # type: ignore[attr-defined]
-        moe_comm_method=types.SimpleNamespace(prepare_finalize=_PrepareTp2()),
-        padded_num_tokens=2,
-        mc2_mask=torch.tensor([True, False], dtype=torch.bool),
-    )
-    with patch.dict(sys.modules, {"vllm_ascend.ascend_forward_context": extra_mod_pad}):
-        with pytest.raises(ValueError, match="padded original router partitions"):
-            _BENCH._original_route_indices(1, 1, rank=3, world=4, tp_rank=1, tp_size=2)
-        # TP=1 still maps identity cleanly
-        assert torch.equal(
-            _BENCH._original_route_indices(1, 1, rank=1, world=2, tp_rank=0, tp_size=1), torch.tensor([0])
-        )
-
-    # MK-10 strict: under TP>1, missing prepare_finalize must NOT guess identity from captured_rows == rows!
-    extra_mod_empty = types.ModuleType("vllm_ascend.ascend_forward_context")
-    extra_mod_empty._EXTRA_CTX = types.SimpleNamespace(moe_comm_method=None)  # type: ignore[attr-defined]
-    with (
-        patch.dict(sys.modules, {"vllm_ascend.ascend_forward_context": extra_mod_empty}),
-        pytest.raises(ValueError, match="original router token partition"),
-    ):
-        _BENCH._original_route_indices(1, 1, rank=3, world=4, tp_rank=1, tp_size=2)
-
-    # _resolve_fp32_ref_allreduce keys off tp_size (TP=1 under DP2+EP2 -> False; TP=8 -> True)
-    with patch.dict("os.environ", {}, clear=False):
-        assert _BENCH._resolve_fp32_ref_allreduce(1, None) is False
-        assert _BENCH._resolve_fp32_ref_allreduce(2, None) is False
-        assert _BENCH._resolve_fp32_ref_allreduce(8, None) is True
-
-
-def test_step_trace_accepts_dp_tp_ep_and_rejects_noncontiguous(tmp_path: Path):
-    class _DummyRunner:
-        device = torch.device("cpu")
-        vllm_config = types.SimpleNamespace(
-            model_config=types.SimpleNamespace(enforce_eager=True),
-            compilation_config=types.SimpleNamespace(cudagraph_mode=types.SimpleNamespace(name="NONE")),
-        )
-
-        def execute_model(self, scheduler_output, intermediate_tensors=None, dummy_run=False, is_profile=False):
-            return None
-
-        def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc, num_active_loras=0):
-            return None
-
-    gate = types.SimpleNamespace(
-        set_step_agreement=lambda fn: None,
-        set_dp_unified_agreement=lambda fn, **kw: None,
-        step_id=lambda *a: "0" * 64,
-        is_pure_decode=lambda: False,
-    )
-    cfg = types.SimpleNamespace(
-        decode_step_output_join_attested=True,
-        decode_step_target_requests=4,
-        decode_step_trace_dir=str(tmp_path / "trace"),
-        decode_step_trace_label="dp2_tp8_ep16",
-    )
-    fake_ps = types.ModuleType("vllm.distributed.parallel_state")
-    fake_ps.get_pp_group = lambda: types.SimpleNamespace(world_size=1, device_group="pp")  # type: ignore[attr-defined]
-    fake_ps.get_tp_group = lambda: types.SimpleNamespace(world_size=8, device_group="tp")  # type: ignore[attr-defined]
-    fake_ps.get_ep_group = lambda: types.SimpleNamespace(world_size=16, device_group="ep")  # type: ignore[attr-defined]
-    fake_vllm = types.ModuleType("vllm")
-    fake_dist = types.ModuleType("vllm.distributed")
-    fake_dist.parallel_state = fake_ps  # type: ignore[attr-defined]
-    fake_vllm.distributed = fake_dist  # type: ignore[attr-defined]
-    stubs = {
-        **_pkg_stubs(_MODS),
-        "vllm": fake_vllm,
-        "vllm.distributed": fake_dist,
-        "vllm.distributed.parallel_state": fake_ps,
-    }
-    ranks_map = {"tp": list(range(8, 16)), "ep": list(range(16))}
-    fake_npu = types.SimpleNamespace(
-        Event=lambda enable_timing=True: types.SimpleNamespace(),
-        current_stream=lambda dev: types.SimpleNamespace(),
-    )
-    with (
-        patch.dict(sys.modules, stubs),
-        patch.object(torch, "npu", fake_npu, create=True),
-        patch.object(_TRACE.dist, "is_initialized", return_value=True),
-        patch.object(_TRACE.dist, "get_world_size", return_value=16),
-        patch.object(_TRACE.dist, "get_rank", return_value=11),
-        patch.object(_TRACE.dist, "get_process_group_ranks", side_effect=lambda g: ranks_map[g]),
-        patch.object(_TRACE.dist, "new_group", return_value=None),
-    ):
-        hook = _TRACE.install_decode_step_trace(_DummyRunner(), gate, cfg, group_agreed=True)
-        hook.uninstall()
-
-        # Non-contiguous TP must still be rejected
-        ranks_map["tp"] = [1, 3, 5, 7, 9, 11, 13, 15]
-        with pytest.raises(ValueError, match="DPxTP=EP"):
-            _TRACE.install_decode_step_trace(_DummyRunner(), gate, cfg, group_agreed=True)
 
 
 def test_mk03_mk06_dp_full_graph_fallback_preserves_batch_and_zero_extra_gloo():
@@ -2489,9 +2328,8 @@ def _run_cr01_to_cr13_hardening_regressions():
     ok_c10, _, _, err_c10 = ctrl_c9.prepare_dp_unified_preflight("d_c9", frame_c9)
     assert ok_c10 is False and err_c10 is None
 
-    # CR-06 + CR-07 + CR-08 + CR-11: execution-level trace under unified DP, late dispatch rebind,
-    # graph-controller detach of earlier gate hook, and post-prepare_inputs vote!
-    step_events_mod = _MODS["mega_kernel_step_events"]
+    # CR-07 + CR-08 + CR-11: late dispatch rebind, graph-controller detach of earlier gate hook,
+    # and post-prepare_inputs vote!
     dispatch_mod = types.SimpleNamespace(
         dispatch_cg_and_sync_dp=lambda *a, **k: (
             types.SimpleNamespace(name="NONE"),
@@ -2582,29 +2420,6 @@ def _run_cr01_to_cr13_hardening_regressions():
     cr_ctrl.install()
     assert "run_fullgraph" not in cr_runner.cudagraph_manager.__dict__
 
-    # CR-06: V2DecodeStepHook under unified DP records accepted sample with 64-hex step_id and drops rejected sample!
-    class _FakeEvt:
-        def record(self, s):
-            return None
-
-        def query(self):
-            return True
-
-        def elapsed_time(self, other):
-            return 1.25
-
-    trace_hook = step_events_mod.V2DecodeStepHook(
-        _CRRunner,
-        event_factory=lambda r: _FakeEvt(),
-        stream_provider=lambda r: None,
-        rank_provider=lambda r: 0,
-        step_id_provider=cr_gate.step_id,
-        sample_gate=lambda r: cr_gate.is_pure_decode(),
-        output_dependencies_joined_by_execute_return=True,
-        provisional_sample_gate=lambda r: cr_gate.is_provisional_pure_decode(),
-        provisional_confirm_register=cr_gate.register_step_cleanup,
-    )
-    trace_hook.install()
     try:
         req_ids = ["t0", "t1"]
         so = types.SimpleNamespace(
@@ -2635,18 +2450,10 @@ def _run_cr01_to_cr13_hardening_regressions():
             is_prefilling_np=np.zeros(2, dtype=np.bool_),
             prefill_runs_as_decode_np=np.zeros(2, dtype=np.bool_),
         )
-        # Accepted step -> 1 traced sample with canonical 64-hex step_id!
         accept_flag[0] = True
         cr_runner.execute_model(so, dummy_run=False, is_profile=False)
-        snap = trace_hook.snapshot(cr_runner)
-        assert len(snap["samples"]) == 1 and len(snap["samples"][0]["step_id"]) == 64
-
-        # Rejected step -> 0 new samples, counted in group_step_rejected!
         accept_flag[0] = False
         cr_runner.execute_model(so, dummy_run=False, is_profile=False)
-        snap2 = trace_hook.snapshot(cr_runner)
-        assert len(snap2["samples"]) == 1
-        assert snap2["skipped"]["group_step_rejected"] == 1
 
         # CR-07: zero-token exit after late rebind emits 0 votes!
         votes_seen.clear()
@@ -2662,7 +2469,6 @@ def _run_cr01_to_cr13_hardening_regressions():
             cr_runner.execute_model(so, dummy_run=False, is_profile=False)
         assert len(votes_seen) == 1 and isinstance(votes_seen[0]["local_error"], RuntimeError)
     finally:
-        trace_hook.uninstall()
         cr_ctrl.close()
         cr_gate.uninstall()
 

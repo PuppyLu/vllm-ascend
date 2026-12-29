@@ -77,29 +77,11 @@ class DecodeMetadataTests(unittest.TestCase):
             scheduler_pure_decode=evidence,
         )
 
-    def test_benchmark_consumer_has_no_host_read(self):
-        calls = []
-        fake_npu = NS(synchronize=lambda: calls.append("sync"))
-        orig_cpu = torch.Tensor.cpu
-
-        def observe(tensor, *args, **kwargs):
-            calls.append("d2h")
-            return orig_cpu(tensor, *args, **kwargs)
-
-        with patch.object(torch, "npu", fake_npu, create=True), patch.object(torch.Tensor, "cpu", observe):
-            module.benchmark_consumer_ready((self.hidden, None, self.post))
-        self.assertEqual(calls, ["sync"])
-
     def test_stale_mode_options_are_rejected(self):
         module.validate_model_path_config({})
         for config in ({"routing_mode": "internal"}, {"routing_mode": "external"}, {"execution_mode": "fast"}):
             with self.assertRaisesRegex(ValueError, "remove obsolete"):
                 module.validate_model_path_config(config)
-
-    def test_real_layer_replay_protocol_in_isolated_cpu_process(self):
-        worker = Path(__file__).with_name("mega_kernel_layer_bench_fake_worker.py")
-        result = subprocess.run([sys.executable, str(worker)], capture_output=True, text=True, check=False)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_group_preflight_in_two_gloo_processes(self):
         worker = Path(__file__).with_name("mega_kernel_coordination_gloo_worker.py")
@@ -1627,16 +1609,8 @@ class GraphAndMtpAdapterTests(unittest.TestCase):
             layer4.forward(pos, h, r, p, c)
             self.assertEqual(fc.moe_layer_index, 2)
 
-            # Reset to 1 and simulate benchmark replay: must not advance cursor.
-            fc.moe_layer_index = 1
-            adapter._benchmark_active = True
-            try:
-                layer4._megakernel_benchmark_forward(pos, h, r, p, c)
-            finally:
-                adapter._benchmark_active = False
-            self.assertEqual(fc.moe_layer_index, 1)
-
             # Fallback to original lets original advance cursor once (no double increment).
+            fc.moe_layer_index = 1
             pure_decode[0] = False
             layer4.forward(pos, h, r, p, c)
             self.assertEqual(fc.moe_layer_index, 2)

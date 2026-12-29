@@ -331,11 +331,7 @@ class NPUModelRunner(GPUModelRunner):
 
                 self.debugger = AclGraphDumper(dump_cfg)
         self._decode_layer_kernel_gate = None
-        self._decode_step_trace = None
-        if (
-            self.ascend_config.decode_layer_kernel_config_path is not None
-            or self.ascend_config.decode_step_trace_dir is not None
-        ):
+        if self.ascend_config.decode_layer_kernel_config_path is not None:
             from vllm_ascend.models.glm5next.mega_kernel_bootstrap import install_runner_hooks
 
             self._decode_layer_kernel_gate = install_runner_hooks(type(self))
@@ -394,15 +390,6 @@ class NPUModelRunner(GPUModelRunner):
             from vllm_ascend.models.glm5next.mega_kernel_bootstrap import bootstrap
 
             bootstrap(self, self.ascend_config.decode_layer_kernel_config_path)
-        if self.ascend_config.decode_step_trace_dir is not None:
-            from vllm_ascend.models.glm5next.mega_kernel_step_trace import install_decode_step_trace
-
-            self._decode_step_trace = install_decode_step_trace(
-                self,
-                self._decode_layer_kernel_gate,
-                self.ascend_config,
-                group_agreed=self.ascend_config.decode_layer_kernel_config_path is not None,
-            )
 
     @runtime_guard_sample_tokens
     def sample_tokens(self, grammar_output):

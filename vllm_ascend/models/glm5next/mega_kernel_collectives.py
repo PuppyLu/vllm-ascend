@@ -519,6 +519,45 @@ def _valid_int32_pos(val: Any) -> bool:
     return not isinstance(val, bool) and isinstance(val, int) and 1 <= val <= _INT32_MAX
 
 
+def _validate_dp_unified_geom_and_tp_words(
+    *,
+    is_dummy: bool,
+    execution_mode: str,
+    rows: int,
+    tokens_per_req: int,
+    padded_tokens: int,
+    max_rows_per_source: int,
+    max_total_rows: int,
+    world: int,
+    tp_size: int,
+    tp_fingerprint_words: Sequence[int] | None,
+) -> tuple[int | None, list[int] | None]:
+    """Validate DP-unified geometry and TP fingerprint words; return (None, None) on soft reject."""
+    mode_code = _EXEC_MODE_TO_CODE.get(execution_mode)
+    if not (
+        mode_code is not None
+        and _valid_int32_pos(rows)
+        and _valid_int32_pos(tokens_per_req)
+        and _valid_int32_pos(padded_tokens)
+        and rows <= max_rows_per_source
+        and rows * world <= max_total_rows
+    ):
+        return None, None
+    words_checked: list[int] | None = None
+    if tp_size > 1:
+        if tp_fingerprint_words is None or len(tp_fingerprint_words) != _DP_TP_DIGEST_WORDS:
+            return None, None
+        words_checked = []
+        for w in tp_fingerprint_words:
+            if is_dummy:
+                if type(w) is not int or w != _DUMMY_TP_ROLE_WORD:
+                    raise ValueError(f"invalid dummy TP role word: {w!r}")
+            elif type(w) is not int or not 0 <= w <= 0xFFFF:
+                raise ValueError(f"invalid TP fingerprint word: {w!r}")
+            words_checked.append(w)
+    return mode_code, words_checked
+
+
 def _pack_dp_unified_payload(
     *,
     is_dummy: bool,
@@ -547,10 +586,9 @@ def _pack_dp_unified_payload(
     payload[2] = 0 if bool(is_dummy) else 1
     payload[3] = 1 if bool(need_sync_status) else 0
     payload[12] = 1 if bool(has_full_plan) else 0
-    err = local_error
-    if err is not None:
+    if local_error is not None:
         payload[0] = 2
-        return payload, err
+        return payload, local_error
     if tp_size > 1:
         base = _DP_UNIFIED_HEADER_WORDS + 2 * _DP_TP_DIGEST_WORDS * dp_rank
         if is_dummy:
@@ -564,41 +602,32 @@ def _pack_dp_unified_payload(
         payload[0] = 1
         return payload, None
     try:
-        mode_code = _EXEC_MODE_TO_CODE.get(execution_mode)
-        valid_geom = (
-            mode_code is not None
-            and _valid_int32_pos(rows)
-            and _valid_int32_pos(tokens_per_req)
-            and _valid_int32_pos(padded_tokens)
-            and rows <= max_rows_per_source
-            and rows * world <= max_total_rows
+        mode_code, words_checked = _validate_dp_unified_geom_and_tp_words(
+            is_dummy=is_dummy,
+            execution_mode=execution_mode,
+            rows=rows,
+            tokens_per_req=tokens_per_req,
+            padded_tokens=padded_tokens,
+            max_rows_per_source=max_rows_per_source,
+            max_total_rows=max_total_rows,
+            world=world,
+            tp_size=tp_size,
+            tp_fingerprint_words=tp_fingerprint_words,
         )
-        if not valid_geom:
+        if mode_code is None:
             payload[0] = 1
             return payload, None
-        words_checked: list[int] | None = None
-        if tp_size > 1:
-            if tp_fingerprint_words is None or len(tp_fingerprint_words) != _DP_TP_DIGEST_WORDS:
-                payload[0] = 1
-                return payload, None
-            words_checked = []
-            for w in tp_fingerprint_words:
-                if is_dummy:
-                    if type(w) is not int or w != _DUMMY_TP_ROLE_WORD:
-                        raise ValueError(f"invalid dummy TP role word: {w!r}")
-                elif type(w) is not int or not 0 <= w <= 0xFFFF:
-                    raise ValueError(f"invalid TP fingerprint word: {w!r}")
-                words_checked.append(w)
-        assert mode_code is not None
         payload[0] = 0
-        payload[4] = mode_code
-        payload[5] = -mode_code
-        payload[6] = rows
-        payload[7] = -rows
-        payload[8] = tokens_per_req
-        payload[9] = -tokens_per_req
-        payload[10] = padded_tokens
-        payload[11] = -padded_tokens
+        payload[4:12] = [
+            mode_code,
+            -mode_code,
+            rows,
+            -rows,
+            tokens_per_req,
+            -tokens_per_req,
+            padded_tokens,
+            -padded_tokens,
+        ]
         if words_checked is not None:
             base = _DP_UNIFIED_HEADER_WORDS + 2 * _DP_TP_DIGEST_WORDS * dp_rank
             for idx, w in enumerate(words_checked):
@@ -607,11 +636,9 @@ def _pack_dp_unified_payload(
         return payload, None
     except Exception as exc:
         payload[0] = 2
-        for i in range(4, _DP_UNIFIED_HEADER_WORDS):
-            payload[i] = 0
+        payload[4:_DP_UNIFIED_HEADER_WORDS] = [0] * (_DP_UNIFIED_HEADER_WORDS - 4)
         if tp_size > 1:
-            for i in range(_DP_UNIFIED_HEADER_WORDS, numel):
-                payload[i] = _SLOT_UNSET
+            payload[_DP_UNIFIED_HEADER_WORDS:numel] = [_SLOT_UNSET] * (numel - _DP_UNIFIED_HEADER_WORDS)
         return payload, exc
 
 
@@ -808,38 +835,27 @@ def _pack_dp_unified_compact_bor(
         words[0] = w0 | _COMPACT_BIT_REJECTED
         return words, None
     try:
-        mode_code = _EXEC_MODE_TO_CODE.get(execution_mode)
-        valid_geom = (
-            mode_code is not None
-            and _valid_int32_pos(rows)
-            and _valid_int32_pos(tokens_per_req)
-            and _valid_int32_pos(padded_tokens)
-            and rows <= max_rows_per_source
-            and rows * world <= max_total_rows
-        )
-        if not valid_geom:
-            words[0] = w0 | _COMPACT_BIT_REJECTED
-            return words, None
         ar_enc = 0
         if not is_dummy and actual_rows is not None:
             if type(actual_rows) is not int or not 1 <= actual_rows <= rows:
                 words[0] = w0 | _COMPACT_BIT_REJECTED
                 return words, None
             ar_enc = actual_rows
-        words_checked: list[int] | None = None
-        if tp_size > 1:
-            if tp_fingerprint_words is None or len(tp_fingerprint_words) != _DP_TP_DIGEST_WORDS:
-                words[0] = w0 | _COMPACT_BIT_REJECTED
-                return words, None
-            words_checked = []
-            for w in tp_fingerprint_words:
-                if is_dummy:
-                    if type(w) is not int or w != _DUMMY_TP_ROLE_WORD:
-                        raise ValueError(f"invalid dummy TP role word: {w!r}")
-                elif type(w) is not int or not 0 <= w <= 0xFFFF:
-                    raise ValueError(f"invalid TP fingerprint word: {w!r}")
-                words_checked.append(w)
-        assert mode_code is not None
+        mode_code, words_checked = _validate_dp_unified_geom_and_tp_words(
+            is_dummy=is_dummy,
+            execution_mode=execution_mode,
+            rows=rows,
+            tokens_per_req=tokens_per_req,
+            padded_tokens=padded_tokens,
+            max_rows_per_source=max_rows_per_source,
+            max_total_rows=max_total_rows,
+            world=world,
+            tp_size=tp_size,
+            tp_fingerprint_words=tp_fingerprint_words,
+        )
+        if mode_code is None:
+            words[0] = w0 | _COMPACT_BIT_REJECTED
+            return words, None
         if (
             rows > _COMPACT_MAX_ROWS
             or tokens_per_req > _COMPACT_MAX_TPR

@@ -949,6 +949,48 @@ def install_kda_tp_prefill_moe_fallback(
     moe.forward = types.MethodType(_tp_prefill_moe_forward, moe)
 
 
+def _validate_map_topology(
+    *,
+    ep_rank: int,
+    ep_world: int,
+    routed_moe_tp: bool,
+    tp_size: int,
+    tp_rank: int | None,
+    expert_interleave: bool,
+    expert_postprocessed: bool,
+) -> int:
+    if type(ep_world) is not int or type(ep_rank) is not int or not 1 <= ep_world <= 256 or not 0 <= ep_rank < ep_world:
+        raise WeightContractError("invalid EP rank/world")
+    if type(routed_moe_tp) is not bool:
+        raise WeightContractError("routed_moe_tp must be a boolean")
+    if routed_moe_tp:
+        if ep_world != 1 or ep_rank != 0 or expert_interleave:
+            raise WeightContractError("routed_moe_tp requires ep_rank=0, ep_world=1, and expert_interleave=False")
+        if type(tp_size) is not int or not 2 <= tp_size <= 16 or 2048 % tp_size != 0 or (2048 // tp_size) % 128 != 0:
+            raise WeightContractError(f"routed_moe_tp requires tp_size in {{2, 4, 8, 16}}, got {tp_size!r}")
+        if type(tp_rank) is not int or not 0 <= tp_rank < tp_size:
+            raise WeightContractError("routed_moe_tp requires a valid tp_rank")
+        w_tp = 2048 // tp_size
+    else:
+        w_tp = 2048
+    if not expert_postprocessed:
+        raise WeightContractError("explicitly verify vLLM expert post-load transposition before mapping")
+    return w_tp
+
+
+def _extract_shared_width(shared: Any, *, min_width: int = 1, label: str = "shared") -> int:
+    gate_up = _tensor(shared.gate_up_proj, "weight")
+    if gate_up.ndim != 2:
+        raise WeightContractError(f"{label} gate/up shape invalid")
+    gate_up_n = gate_up.shape[1] if gate_up.dtype == torch.int8 else gate_up.shape[0]
+    if gate_up_n % 2:
+        raise WeightContractError(f"{label} gate/up shape invalid")
+    width = int(gate_up_n // 2)
+    if not min_width <= width <= 2048 or width % 128:
+        raise WeightContractError(f"{label} width must be 128-aligned in {min_width}..2048, got {width}")
+    return width
+
+
 def map_static_weights(
     layer,
     *,
@@ -975,24 +1017,17 @@ def map_static_weights(
     binding the dense MLP into the shared-expert slots with tiny 1-tile dummy
     router/routed placeholders for the unchanged C ABI.
     """
-    if type(ep_world) is not int or type(ep_rank) is not int or not 1 <= ep_world <= 256 or not 0 <= ep_rank < ep_world:
-        raise WeightContractError("invalid EP rank/world")
-    if type(routed_moe_tp) is not bool or type(allow_dense_mlp) is not bool:
+    if type(allow_dense_mlp) is not bool:
         raise WeightContractError("routed_moe_tp and allow_dense_mlp must be booleans")
-    if routed_moe_tp:
-        if ep_world != 1 or ep_rank != 0:
-            raise WeightContractError("routed_moe_tp requires ep_world=1 and ep_rank=0")
-        if expert_interleave:
-            raise WeightContractError("expert_interleave is unsupported in routed_moe_tp mode")
-        if type(tp_size) is not int or not 2 <= tp_size <= 16 or 2048 % tp_size != 0 or (2048 // tp_size) % 128 != 0:
-            raise WeightContractError(f"routed_moe_tp requires tp_size in {{2, 4, 8, 16}}, got {tp_size!r}")
-        if type(tp_rank) is not int or not 0 <= tp_rank < tp_size:
-            raise WeightContractError("routed_moe_tp requires a valid tp_rank")
-        w_tp = 2048 // tp_size
-    else:
-        w_tp = 2048
-    if not expert_postprocessed:
-        raise WeightContractError("explicitly verify vLLM expert post-load transposition before mapping")
+    w_tp = _validate_map_topology(
+        ep_rank=ep_rank,
+        ep_world=ep_world,
+        routed_moe_tp=routed_moe_tp,
+        tp_size=tp_size,
+        tp_rank=tp_rank,
+        expert_interleave=expert_interleave,
+        expert_postprocessed=expert_postprocessed,
+    )
     is_moe_layer = bool(getattr(layer, "_mlp_is_moe", False))
     is_dense_kda = (
         allow_dense_mlp
@@ -1025,15 +1060,7 @@ def map_static_weights(
         shared = moe
         if getattr(shared, "gate_up_proj", None) is None or getattr(shared, "down_proj", None) is None:
             raise WeightContractError("dense KDA layer requires Glm5NextMLP with gate_up_proj and down_proj")
-        gate_up = _tensor(shared.gate_up_proj, "weight")
-        if gate_up.ndim != 2:
-            raise WeightContractError("dense MLP gate/up shape invalid")
-        gate_up_n = gate_up.shape[1] if gate_up.dtype == torch.int8 else gate_up.shape[0]
-        if gate_up_n % 2:
-            raise WeightContractError("dense MLP gate/up shape invalid")
-        width = int(gate_up_n // 2)
-        if not 128 <= width <= 2048 or width % 128:
-            raise WeightContractError(f"dense KDA TP width must be 128-aligned in 128..2048, got {width}")
+        width = _extract_shared_width(shared, min_width=128, label="dense KDA TP")
         shared_up, shared_up_scale = _projection_pair(shared.gate_up_proj, width * 2, 4096, allow_nz=allow_nz)
         shared_down, shared_down_scale = _projection_pair(shared.down_proj, 4096, width, allow_nz=allow_nz)
         if shared_up.dtype != torch.int8 or shared_down.dtype != torch.int8:
@@ -1069,15 +1096,7 @@ def map_static_weights(
         if moe.shared_experts is None:
             raise WeightContractError("shared expert absent")
         shared = moe.shared_experts
-        gate_up = _tensor(shared.gate_up_proj, "weight")
-        if gate_up.ndim != 2:
-            raise WeightContractError("shared gate/up shape invalid")
-        gate_up_n = gate_up.shape[1] if gate_up.dtype == torch.int8 else gate_up.shape[0]
-        if gate_up_n % 2:
-            raise WeightContractError("shared gate/up shape invalid")
-        width = int(gate_up_n // 2)
-        if not 1 <= width <= 2048 or width % 128:
-            raise WeightContractError("MC2 compact shared width must be 128-aligned, in 1..2048")
+        width = _extract_shared_width(shared, min_width=1, label="MC2 compact shared")
         slice_replicated_shared = bool(allow_replicated_shared_slice and routed_moe_tp and width == w_tp * tp_size)
         if routed_moe_tp and not slice_replicated_shared and width != w_tp:
             raise WeightContractError(
@@ -1236,25 +1255,15 @@ def map_mla_static_weights(
     FRACTAL_NZ [E, K, N] storage directly. Supports both enable_mhc=True (11 backbone
     MLA layers) and enable_mhc=False (MTP mtp_block), under EP or Routed MoE-TP.
     """
-    if type(routed_moe_tp) is not bool:
-        raise WeightContractError("routed_moe_tp must be a boolean")
-    if routed_moe_tp:
-        if ep_rank != 0 or ep_world != 1 or expert_interleave:
-            raise WeightContractError("routed_moe_tp requires ep_rank=0, ep_world=1, and expert_interleave=False")
-        from vllm_ascend.models.glm5next.mega_kernel_abi import routed_tp_intermediate_width
-
-        try:
-            w_tp = routed_tp_intermediate_width(tp_size)
-        except ValueError as exc:
-            raise WeightContractError(str(exc)) from exc
-        if type(tp_rank) is not int or not 0 <= tp_rank < tp_size:
-            raise WeightContractError("invalid tp_rank for routed_moe_tp")
-    else:
-        w_tp = 2048
-    if type(ep_world) is not int or type(ep_rank) is not int or not 1 <= ep_world <= 256 or not 0 <= ep_rank < ep_world:
-        raise WeightContractError("invalid EP rank/world")
-    if not expert_postprocessed:
-        raise WeightContractError("explicitly verify vLLM expert post-load transposition before mapping")
+    w_tp = _validate_map_topology(
+        ep_rank=ep_rank,
+        ep_world=ep_world,
+        routed_moe_tp=routed_moe_tp,
+        tp_size=tp_size,
+        tp_rank=tp_rank,
+        expert_interleave=expert_interleave,
+        expert_postprocessed=expert_postprocessed,
+    )
     if getattr(layer, "layer_kind", None) != "mla" or not getattr(layer, "_mlp_is_moe", False):
         raise WeightContractError("expected MLA + MoE layer")
     is_mtp = bool(getattr(layer, "is_mtp_layer", False))
@@ -1279,11 +1288,7 @@ def map_mla_static_weights(
     if moe.shared_experts is None:
         raise WeightContractError("shared expert absent")
     shared = moe.shared_experts
-    gate_up = _tensor(shared.gate_up_proj, "weight")
-    gate_up_n = gate_up.shape[1] if gate_up.dtype == torch.int8 else gate_up.shape[0]
-    width = int(gate_up_n // 2)
-    if gate_up.ndim != 2 or gate_up_n % 2 or not 1 <= width <= 2048 or width % 128:
-        raise WeightContractError("shared width must be 128-aligned in 1..2048")
+    width = _extract_shared_width(shared, min_width=1, label="shared")
     if routed_moe_tp and width != w_tp:
         raise WeightContractError(
             f"routed_moe_tp requires TP-sharded shared expert width == W_tp ({w_tp}), got {width}"

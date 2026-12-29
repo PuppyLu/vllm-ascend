@@ -976,19 +976,10 @@ def validate_mla_dtype_variant(
             raise ValueError("INT8 MLA shared_down_scale and routed_down_scale must share BF16 or FP32 dtype")
         down_scale_dtype = s_down.dtype
 
-    proj_pairs = (
-        ("qkv_a_weight", "qkv_a_scale"),
-        ("q_b_weight", "q_b_scale"),
-        ("o_weight", "o_scale"),
-    )
-    proj_dtypes: list[torch.dtype] = []
-    present_scale_dtypes: list[tuple[str, torch.dtype]] = []
-    for w_name, s_name in proj_pairs:
-        w = weights.get(w_name)
-        s = weights.get(s_name)
+    def _check_proj_pair(w_name: str, s_name: str) -> torch.dtype:
+        w, s = weights.get(w_name), weights.get(s_name)
         if not isinstance(w, torch.Tensor) or w.dtype not in (torch.int8, torch.bfloat16):
             raise ValueError(f"MLA projection {w_name} must be INT8 or BF16")
-        proj_dtypes.append(w.dtype)
         if w.dtype == torch.bfloat16:
             if s is not None:
                 raise ValueError(f"BF16 MLA projection {w_name} must not supply {s_name}")
@@ -996,24 +987,19 @@ def validate_mla_dtype_variant(
             if not isinstance(s, torch.Tensor) or s.dtype not in (torch.bfloat16, torch.float32):
                 raise ValueError(f"INT8 MLA projection {w_name} requires BF16 or FP32 {s_name}")
             present_scale_dtypes.append((s_name, s.dtype))
+        return w.dtype
+
+    present_scale_dtypes: list[tuple[str, torch.dtype]] = []
+    proj_dtypes = [
+        _check_proj_pair(w, s)
+        for w, s in (("qkv_a_weight", "qkv_a_scale"), ("q_b_weight", "q_b_scale"), ("o_weight", "o_scale"))
+    ]
     if len(set(proj_dtypes)) != 1:
         raise ValueError(
             f"MLA qkv_a_weight, q_b_weight, and o_weight must share one dtype (got {[str(d) for d in proj_dtypes]})"
         )
     qkv_qb_o_dtype = proj_dtypes[0]
-
-    idx_w = weights.get("idx_wq_b_weight")
-    idx_s = weights.get("idx_wq_b_scale")
-    if not isinstance(idx_w, torch.Tensor) or idx_w.dtype not in (torch.int8, torch.bfloat16):
-        raise ValueError("MLA idx_wq_b_weight must be INT8 or BF16")
-    idx_wq_b_dtype = idx_w.dtype
-    if idx_wq_b_dtype == torch.bfloat16:
-        if idx_s is not None:
-            raise ValueError("BF16 MLA idx_wq_b_weight must not supply idx_wq_b_scale")
-    else:
-        if not isinstance(idx_s, torch.Tensor) or idx_s.dtype not in (torch.bfloat16, torch.float32):
-            raise ValueError("INT8 MLA idx_wq_b_weight requires BF16 or FP32 idx_wq_b_scale")
-        present_scale_dtypes.append(("idx_wq_b_scale", idx_s.dtype))
+    idx_wq_b_dtype = _check_proj_pair("idx_wq_b_weight", "idx_wq_b_scale")
 
     if present_scale_dtypes:
         unique_scale_dtypes = {dtype for _, dtype in present_scale_dtypes}

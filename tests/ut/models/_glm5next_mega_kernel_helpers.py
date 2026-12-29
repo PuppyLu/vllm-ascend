@@ -29,9 +29,6 @@ ALL_MEGA_KERNEL_MODULES = (
     "mega_kernel_mla_session",
     "mega_kernel_adapter",
     "mega_kernel_graph",
-    "mega_kernel_layer_bench",
-    "mega_kernel_step_events",
-    "mega_kernel_step_trace",
     "mega_kernel_bootstrap",
 )
 

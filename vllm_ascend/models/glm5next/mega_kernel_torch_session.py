@@ -364,6 +364,70 @@ def _entry_matches_status_slab(entry: Any) -> bool:
     return True
 
 
+def _prepare_with_stream_workspace(
+    prepare_fn: Any,
+    args: tuple[Any, ...],
+    *,
+    pool: SharedStepBufferPool,
+    bucket: _GeometryBucket,
+    device: Any,
+    stream: Any,
+    stream_ptr: int,
+) -> Any:
+    """Invoke repeatable C++ prepare_fn on the bound stream and register its shared workspace."""
+    stream_ws = pool.get_workspace(stream_ptr)
+    shared_ws = stream_ws if stream_ws is not None else bucket.shared_workspace
+    npu_mod, cur_ptr = _current_npu_stream_ptr(device)
+    stream_ctx = getattr(npu_mod, "stream", None)
+    ctx = (
+        stream_ctx(stream)
+        if stream is not None and callable(stream_ctx) and cur_ptr is not None and cur_ptr != stream_ptr
+        else nullcontext()
+    )
+    with ctx:
+        handle = prepare_fn(*args, shared_ws)
+    ws = handle.workspace() if hasattr(handle, "workspace") else None
+    pool.update_workspace(ws, stream_ptr=stream_ptr)
+    stream_ws_after = pool.get_workspace(stream_ptr)
+    bucket.update_workspace(stream_ws_after if stream_ws_after is not None else ws)
+    return handle
+
+
+def _can_batch_triton_scatter(dst: torch.Tensor, src: torch.Tensor, slots: torch.Tensor, eff_rows: int) -> bool:
+    return (
+        dst.device.type == "npu"
+        and src.device == dst.device
+        and slots.device == dst.device
+        and dst.dtype == src.dtype
+        and slots.dtype == torch.int64
+        and slots.ndim == 1
+        and int(slots.numel()) == eff_rows
+        and _is_row_contiguous_strided(dst)
+        and _is_row_contiguous_strided(src)
+        and tuple(src.shape) == (eff_rows, *dst.shape[1:])
+    )
+
+
+def _commit_rec_fallback(entry: _PendingCommit) -> None:
+    if entry.spec_rec_snapshots is not None and entry.spec_rec_slots is not None:
+        for step_idx, snap in enumerate(entry.spec_rec_snapshots):
+            _commit_compact_slots(
+                entry.dst_rec,
+                snap,
+                entry.spec_rec_slots[:, step_idx],
+                is_conv=False,
+                active_rows=entry.active_rows,
+            )
+    else:
+        _commit_compact_slots(
+            entry.dst_rec,
+            entry.prov_rec,
+            entry.rec_slots,
+            is_conv=False,
+            active_rows=entry.active_rows,
+        )
+
+
 def _gather_compact_slots(dst: torch.Tensor, src: torch.Tensor, slots_i64: torch.Tensor, *, is_conv: bool) -> None:
     if not slots_i64.numel():
         return
@@ -1197,29 +1261,9 @@ class SharedStepBufferPool:
         if triton_ops is None:
             for entry in entries:
                 _commit_compact_slots(
-                    entry.dst_conv,
-                    entry.prov_conv,
-                    entry.conv_slots,
-                    is_conv=True,
-                    active_rows=entry.active_rows,
+                    entry.dst_conv, entry.prov_conv, entry.conv_slots, is_conv=True, active_rows=entry.active_rows
                 )
-                if entry.spec_rec_snapshots is not None and entry.spec_rec_slots is not None:
-                    for step_idx, snap in enumerate(entry.spec_rec_snapshots):
-                        _commit_compact_slots(
-                            entry.dst_rec,
-                            snap,
-                            entry.spec_rec_slots[:, step_idx],
-                            is_conv=False,
-                            active_rows=entry.active_rows,
-                        )
-                else:
-                    _commit_compact_slots(
-                        entry.dst_rec,
-                        entry.prov_rec,
-                        entry.rec_slots,
-                        is_conv=False,
-                        active_rows=entry.active_rows,
-                    )
+                _commit_rec_fallback(entry)
                 if entry.conv_writeback is not None:
                     entry.conv_writeback.copy_(entry.dst_conv)
             return
@@ -1236,114 +1280,59 @@ class SharedStepBufferPool:
             if entry.active_rows is not None and entry.active_rows <= 0:
                 continue
 
-            # Conv state commit grouping
             if entry.active_rows is not None:
-                eff_conv_rows = entry.active_rows
-                src_conv = entry.prov_conv[:eff_conv_rows]
-                c_slots = entry.conv_slots[:eff_conv_rows]
-                eff_rec_rows = entry.active_rows
-                src_rec = entry.prov_rec[:eff_rec_rows]
-                r_slots = entry.rec_slots[:eff_rec_rows]
+                eff_conv_rows = eff_rec_rows = entry.active_rows
+                src_conv, c_slots = entry.prov_conv[:eff_conv_rows], entry.conv_slots[:eff_conv_rows]
+                src_rec, r_slots = entry.prov_rec[:eff_rec_rows], entry.rec_slots[:eff_rec_rows]
             else:
-                eff_conv_rows = int(entry.conv_slots.numel())
-                src_conv = entry.prov_conv
-                c_slots = entry.conv_slots
-                eff_rec_rows = int(entry.rec_slots.numel())
-                src_rec = entry.prov_rec
-                r_slots = entry.rec_slots
+                eff_conv_rows, src_conv, c_slots = int(entry.conv_slots.numel()), entry.prov_conv, entry.conv_slots
+                eff_rec_rows, src_rec, r_slots = int(entry.rec_slots.numel()), entry.prov_rec, entry.rec_slots
 
             if eff_conv_rows > 0:
                 write_len = int(src_conv.shape[1]) if src_conv.ndim >= 2 else 0
-                if not _physical_dim_first_conv(entry.dst_conv) and entry.dst_conv.ndim >= 2 and write_len > 0:
-                    dst_conv_view = (
-                        entry.dst_conv
-                        if int(entry.dst_conv.shape[1]) == write_len
-                        else entry.dst_conv[:, :write_len, :]
+                dst_conv_view = (
+                    (entry.dst_conv if int(entry.dst_conv.shape[1]) == write_len else entry.dst_conv[:, :write_len, :])
+                    if (not _physical_dim_first_conv(entry.dst_conv) and entry.dst_conv.ndim >= 2 and write_len > 0)
+                    else None
+                )
+                if dst_conv_view is not None and _can_batch_triton_scatter(
+                    dst_conv_view, src_conv, c_slots, eff_conv_rows
+                ):
+                    conv_key = (
+                        dst_conv_view.device.type,
+                        dst_conv_view.device.index,
+                        dst_conv_view.dtype,
+                        math.prod(dst_conv_view.shape[1:]),
+                        eff_conv_rows,
                     )
-                    if (
-                        dst_conv_view.device.type == "npu"
-                        and src_conv.device == dst_conv_view.device
-                        and c_slots.device == dst_conv_view.device
-                        and dst_conv_view.dtype == src_conv.dtype
-                        and c_slots.dtype == torch.int64
-                        and c_slots.ndim == 1
-                        and int(c_slots.numel()) == eff_conv_rows
-                        and _is_row_contiguous_strided(dst_conv_view)
-                        and _is_row_contiguous_strided(src_conv)
-                        and tuple(src_conv.shape) == (eff_conv_rows, *dst_conv_view.shape[1:])
-                    ):
-                        conv_row_size = math.prod(dst_conv_view.shape[1:])
-                        conv_key = (
-                            dst_conv_view.device.type,
-                            dst_conv_view.device.index,
-                            dst_conv_view.dtype,
-                            conv_row_size,
-                            eff_conv_rows,
-                        )
-                        conv_groups.setdefault(conv_key, []).append((dst_conv_view, src_conv, c_slots))
-                    else:
-                        fallback_conv.append(entry)
+                    conv_groups.setdefault(conv_key, []).append((dst_conv_view, src_conv, c_slots))
                 else:
                     fallback_conv.append(entry)
 
-            # Recurrent state commit grouping
             if entry.spec_rec_snapshots is not None and entry.spec_rec_slots is not None:
                 fallback_rec.append(entry)
             elif eff_rec_rows > 0:
-                if (
-                    entry.dst_rec.device.type == "npu"
-                    and src_rec.device == entry.dst_rec.device
-                    and r_slots.device == entry.dst_rec.device
-                    and entry.dst_rec.dtype == src_rec.dtype
-                    and r_slots.dtype == torch.int64
-                    and r_slots.ndim == 1
-                    and int(r_slots.numel()) == eff_rec_rows
-                    and _is_row_contiguous_strided(entry.dst_rec)
-                    and _is_row_contiguous_strided(src_rec)
-                    and tuple(src_rec.shape) == (eff_rec_rows, *entry.dst_rec.shape[1:])
-                ):
-                    rec_row_size = math.prod(entry.dst_rec.shape[1:])
+                if _can_batch_triton_scatter(entry.dst_rec, src_rec, r_slots, eff_rec_rows):
                     rec_key = (
                         entry.dst_rec.device.type,
                         entry.dst_rec.device.index,
                         entry.dst_rec.dtype,
-                        rec_row_size,
+                        math.prod(entry.dst_rec.shape[1:]),
                         eff_rec_rows,
                     )
                     rec_groups.setdefault(rec_key, []).append((entry.dst_rec, src_rec, r_slots))
                 else:
                     fallback_rec.append(entry)
 
-        for (_, _, _, row_size, active_rows), group_items in conv_groups.items():
-            self._dispatch_batched_scatter_group(group_items, active_rows, row_size, triton_ops)
-        for (_, _, _, row_size, active_rows), group_items in rec_groups.items():
-            self._dispatch_batched_scatter_group(group_items, active_rows, row_size, triton_ops)
+        for groups in (conv_groups, rec_groups):
+            for (_, _, _, row_size, active_rows), group_items in groups.items():
+                self._dispatch_batched_scatter_group(group_items, active_rows, row_size, triton_ops)
         for entry in fallback_conv:
             _commit_compact_slots(
-                entry.dst_conv,
-                entry.prov_conv,
-                entry.conv_slots,
-                is_conv=True,
-                active_rows=entry.active_rows,
+                entry.dst_conv, entry.prov_conv, entry.conv_slots, is_conv=True, active_rows=entry.active_rows
             )
         for entry in fallback_rec:
-            if entry.spec_rec_snapshots is not None and entry.spec_rec_slots is not None:
-                for step_idx, snap in enumerate(entry.spec_rec_snapshots):
-                    _commit_compact_slots(
-                        entry.dst_rec,
-                        snap,
-                        entry.spec_rec_slots[:, step_idx],
-                        is_conv=False,
-                        active_rows=entry.active_rows,
-                    )
-            else:
-                _commit_compact_slots(
-                    entry.dst_rec,
-                    entry.prov_rec,
-                    entry.rec_slots,
-                    is_conv=False,
-                    active_rows=entry.active_rows,
-                )
+            _commit_rec_fallback(entry)
         for entry in writebacks:
             entry.conv_writeback.copy_(entry.dst_conv)
 
@@ -1817,28 +1806,15 @@ class MegaKernelTorchSession:
         groups = self._resolve_comm_groups()
         input_list = [inputs[name] for name in MC2_INPUT_NAMES]
         if self.config.repeatable_executor and self._prepare_fn is not None:
-            stream_ws = self.pool.get_workspace(stream_ptr)
-            shared_ws = stream_ws if stream_ws is not None else bucket.shared_workspace
-            npu_mod, cur_ptr = _current_npu_stream_ptr(self.device)
-            stream_ctx = getattr(npu_mod, "stream", None)
-            ctx = (
-                stream_ctx(stream)
-                if callable(stream_ctx) and cur_ptr is not None and cur_ptr != stream_ptr
-                else nullcontext()
+            handle = _prepare_with_stream_workspace(
+                self._prepare_fn,
+                (input_list, outputs, self._int_attrs, self._float_attrs, *groups),
+                pool=self.pool,
+                bucket=bucket,
+                device=self.device,
+                stream=stream,
+                stream_ptr=stream_ptr,
             )
-            with ctx:
-                handle = self._prepare_fn(
-                    input_list,
-                    outputs,
-                    self._int_attrs,
-                    self._float_attrs,
-                    *groups,
-                    shared_ws,
-                )
-            ws = handle.workspace()
-            self.pool.update_workspace(ws, stream_ptr=stream_ptr)
-            stream_ws_after = self.pool.get_workspace(stream_ptr)
-            bucket.update_workspace(stream_ws_after if stream_ws_after is not None else ws)
             runner: _PreparedCppRunner | _TorchBoundBuffers = _PreparedCppRunner(handle, inputs, outputs, stream)
         else:
             runner = _TorchBoundBuffers(
@@ -2056,6 +2032,16 @@ class MegaKernelTorchSession:
                 return tuple(binding.outputs)
         return binding.runner.run(sync=sync)
 
+    def _reset_binding_status(self, binding: _LayerGeometryBinding, rows: int) -> None:
+        if binding.status_slab_slice is not None:
+            reset_kda_status_slab(
+                binding.status_slab_slice,
+                rows,
+                skip_unused_diag=self.skip_unused_diag_outputs,
+            )
+        else:
+            reset_status_outputs(binding.outputs, skip_unused_diag=self.skip_unused_diag_outputs)
+
     def _run_bound_step(
         self,
         *,
@@ -2191,14 +2177,7 @@ class MegaKernelTorchSession:
                         _gather_compact_slots(binding.prov_conv, conv_state, conv_slots_i64, is_conv=True)
                     _gather_compact_slots(binding.prov_rec, recurrent_state, rec_slots_i64, is_conv=False)
             if reset_status:
-                if binding.status_slab_slice is not None:
-                    reset_kda_status_slab(
-                        binding.status_slab_slice,
-                        rows,
-                        skip_unused_diag=self.skip_unused_diag_outputs,
-                    )
-                else:
-                    reset_status_outputs(binding.outputs, skip_unused_diag=self.skip_unused_diag_outputs)
+                self._reset_binding_status(binding, rows)
             out = self._invoke_binding_runner(
                 binding,
                 sync=sync,
@@ -2263,14 +2242,7 @@ class MegaKernelTorchSession:
                 shared["post_h_out"].copy_(hidden_3d[:, t])
                 shared["post_h_post"][:, :4].copy_(post_4d[:, t].squeeze(-1))
                 shared["post_h_res"][:, :16].unflatten(1, (4, 4)).copy_(comb_4d[:, t])
-            if binding.status_slab_slice is not None:
-                reset_kda_status_slab(
-                    binding.status_slab_slice,
-                    rows,
-                    skip_unused_diag=self.skip_unused_diag_outputs,
-                )
-            else:
-                reset_status_outputs(binding.outputs, skip_unused_diag=self.skip_unused_diag_outputs)
+            self._reset_binding_status(binding, rows)
             out = self._invoke_binding_runner(binding, sync=sync, allow_dynamic_stream_op=allow_dynamic_stream_op)
             if readback:
                 _ = out[37].detach().cpu()
@@ -2505,14 +2477,7 @@ class MegaKernelTorchSession:
             shared["post_h_res"].copy_(inputs["post_h_res"])
             _gather_compact_slots(binding.prov_conv, conv, conv_slots, is_conv=True)
             _gather_compact_slots(binding.prov_rec, rec, rec_slots, is_conv=False)
-            if binding.status_slab_slice is not None:
-                reset_kda_status_slab(
-                    binding.status_slab_slice,
-                    rows,
-                    skip_unused_diag=self.skip_unused_diag_outputs,
-                )
-            else:
-                reset_status_outputs(binding.outputs, skip_unused_diag=self.skip_unused_diag_outputs)
+            self._reset_binding_status(binding, rows)
             out = binding.runner.run(sync=True)
             entry = _PendingCommit(
                 session=self,

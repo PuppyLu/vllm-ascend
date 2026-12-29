@@ -1380,13 +1380,11 @@ def test_platform_splitting_ops_setup_compile_backend() -> None:
         assert cfg_full.compilation_config.splitting_ops == []
 
 
-def test_step_trace_and_bootstrap_graph_mode_validation(tmp_path: Path) -> None:
-    step_trace_mod = MODS["mega_kernel_step_trace"]
+def test_bootstrap_graph_mode_validation(tmp_path: Path) -> None:
     bootstrap_mod = MODS["mega_kernel_bootstrap"]
     stubs = _runtime_stubs(mods=MODS)
     npu_env = _FakeNpuEnv(_RecordingStream(1), _RecordingStream(2))
     npu_env.current_device = lambda: 0  # type: ignore[attr-defined]
-    npu_env.Event = lambda enable_timing=True: NS()  # type: ignore[attr-defined]
 
     class _DummyRunner:
         def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc, num_active_loras=0):
@@ -1394,14 +1392,6 @@ def test_step_trace_and_bootstrap_graph_mode_validation(tmp_path: Path) -> None:
 
         def execute_model(self, scheduler_output, dummy_run=False, is_profile=False):
             return None
-
-    gate = NS(set_step_agreement=lambda fn: None, step_id=lambda: 1, is_pure_decode=lambda: False)
-    trace_cfg = NS(
-        decode_step_output_join_attested=True,
-        decode_step_target_requests=4,
-        decode_step_trace_dir=str(tmp_path / "trace"),
-        decode_step_trace_label="test",
-    )
 
     with (
         patch.dict(sys.modules, stubs),
@@ -1412,33 +1402,6 @@ def test_step_trace_and_bootstrap_graph_mode_validation(tmp_path: Path) -> None:
         patch.object(dist, "get_process_group_ranks", return_value=[0]),
         patch.object(dist, "new_group", return_value=None),
     ):
-        for mode_name in ("NONE", "PIECEWISE", "FULL", "FULL_DECODE_ONLY", "FULL_AND_PIECEWISE"):
-            runner = _DummyRunner()
-            runner.device = torch.device("cpu")
-            runner.vllm_config = NS(
-                model_config=NS(enforce_eager=(mode_name == "NONE")),
-                compilation_config=NS(cudagraph_mode=NS(name=mode_name)),
-            )
-            hook = step_trace_mod.install_decode_step_trace(runner, gate, trace_cfg, group_agreed=True)
-            hook.uninstall()
-
-        # Inconsistent enforce_eager=True + FULL fails
-        bad_runner = _DummyRunner()
-        bad_runner.vllm_config = NS(
-            model_config=NS(enforce_eager=True),
-            compilation_config=NS(cudagraph_mode=NS(name="FULL")),
-        )
-        with pytest.raises(ValueError, match="inconsistent enforce_eager"):
-            step_trace_mod.install_decode_step_trace(bad_runner, gate, trace_cfg, group_agreed=True)
-
-        # Unsupported mode fails
-        bad_runner.vllm_config = NS(
-            model_config=NS(enforce_eager=False),
-            compilation_config=NS(cudagraph_mode=NS(name="UNKNOWN")),
-        )
-        with pytest.raises(ValueError, match="unsupported cudagraph_mode"):
-            step_trace_mod.install_decode_step_trace(bad_runner, gate, trace_cfg, group_agreed=True)
-
         # Bootstrap validation rejects unsupported cudagraph_mode and enforce_eager=True + FULL/PIECEWISE
         cfg_file = tmp_path / "mc2_cfg.json"
         cfg_file.write_text(

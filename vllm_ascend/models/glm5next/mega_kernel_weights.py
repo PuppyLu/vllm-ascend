@@ -463,6 +463,45 @@ def _validate_expert_placement(moe, ep_rank, ep_world, expert_interleave):
     return expert, hi - lo
 
 
+def _validate_routed_moe_tp_config(
+    expert: Any, tp_size: int | None, tp_rank: int | None, ep_world: int, ep_rank: int, w_tp: int
+) -> None:
+    moe_cfg = getattr(expert, "moe_config", None)
+    for field, expected in (("tp_size", tp_size), ("tp_rank", tp_rank), ("ep_size", ep_world), ("ep_rank", ep_rank)):
+        actual = getattr(moe_cfg, field, None)
+        if type(actual) is not int or actual != expected:
+            raise WeightContractError(f"routed_experts.moe_config.{field}={actual!r} disagrees with {expected}")
+    part_inter = getattr(moe_cfg, "intermediate_size_per_partition", w_tp)
+    if part_inter != w_tp:
+        raise WeightContractError(
+            f"routed_moe_tp intermediate_size_per_partition={part_inter} disagrees with W_tp={w_tp}"
+        )
+
+
+def _extract_routed_expert_weights(
+    expert: Any, local_count: int, w_tp: int, routed_moe_tp: bool, allow_nz: bool
+) -> tuple[torch.dtype, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    expert_weight = _tensor(expert, "w13_weight")
+    if expert_weight.dtype == torch.bfloat16:
+        if routed_moe_tp:
+            raise WeightContractError("routed_moe_tp requires verified W8A8_DYNAMIC INT8 experts (BF16 unsupported)")
+        if not _known_unquantized_expert(expert):
+            raise WeightContractError("unsupported BF16 expert implementation")
+        expert_dtype = torch.bfloat16
+        routed_up_scale = routed_down_scale = None
+    elif expert_weight.dtype == torch.int8 and _dynamic_scheme(expert, "AscendW8A8DynamicFusedMoEMethod"):
+        expert_dtype = torch.int8
+        routed_up_scale = _scale(expert, "w13_weight_scale", (local_count, 2 * w_tp), allow_nz=allow_nz)
+        routed_down_scale = _scale(expert, "w2_weight_scale", (local_count, 4096), allow_nz=allow_nz)
+    else:
+        raise WeightContractError("routed expert type is not verified BF16 or W8A8_DYNAMIC")
+    # vLLM post-load: checkpoint [E,N,K] -> native [E,K,N], ND or BF16/INT8 NZ.
+    # Both layouts are passed in their native shape with contiguous strides.
+    # Never convert whole expert banks. Keep original weights for prefill.
+    w13, w2 = _expert_weight_pair(expert, (local_count, 4096, 2 * w_tp), (local_count, w_tp, 4096), expert_dtype)
+    return expert_dtype, w13, w2, routed_up_scale, routed_down_scale
+
+
 @dataclass
 class ReshardedRoutedTpBank:
     """TP-sharded [E_full, ...] routed expert tensors resharded from EP at startup."""
@@ -477,15 +516,19 @@ class ReshardedRoutedTpBank:
     tp_rank: int
 
 
-def _all_gather_ep_tensor(tensor: torch.Tensor, group: Any, world_size: int) -> list[torch.Tensor]:
+def _all_gather_tensor_shards(
+    tensor: torch.Tensor, group: Any, world_size: int, *, all_gather_fn: Any = None
+) -> list[torch.Tensor]:
+    """All-gather equal-shaped contiguous tensor shards across ``group`` (HCCL and CPU Gloo safe)."""
+    gather = dist.all_gather if all_gather_fn is None else all_gather_fn
     src = tensor.contiguous()
     if src.device.type == "cpu" and src.dtype == torch.bfloat16:
         src_bytes = src.view(torch.uint8)
         byte_shards = [torch.empty_like(src_bytes) for _ in range(world_size)]
-        dist.all_gather(byte_shards, src_bytes, group=group)
+        gather(byte_shards, src_bytes, group=group)
         return [b.view(torch.bfloat16).reshape(src.shape) for b in byte_shards]
     shards = [torch.empty_like(src) for _ in range(world_size)]
-    dist.all_gather(shards, src, group=group)
+    gather(shards, src, group=group)
     return shards
 
 
@@ -628,7 +671,7 @@ def reshard_kda_ep_to_tp_weights(
     w13_scale_tp = recv_s13
 
     # w2_scale: [E_local, 4096] -> all-gather across TP ranks -> [288, 4096].
-    w2_scale_shards = _all_gather_ep_tensor(w2_scale, tp_group, tp_size)
+    w2_scale_shards = _all_gather_tensor_shards(w2_scale, tp_group, tp_size)
     w2_scale_tp = aligned_empty((total_experts, 4096), w2_scale.dtype, device)
     w2_scale_tp.copy_(torch.cat(w2_scale_shards, dim=0))
     del w2_scale_shards
@@ -1022,23 +1065,7 @@ def map_static_weights(
         else:
             expert, local_count = _validate_expert_placement(moe, ep_rank, ep_world, expert_interleave)
             if routed_moe_tp:
-                moe_cfg = getattr(expert, "moe_config", None)
-                for field, expected in (
-                    ("tp_size", tp_size),
-                    ("tp_rank", tp_rank),
-                    ("ep_size", ep_world),
-                    ("ep_rank", ep_rank),
-                ):
-                    actual = getattr(moe_cfg, field, None)
-                    if type(actual) is not int or actual != expected:
-                        raise WeightContractError(
-                            f"routed_experts.moe_config.{field}={actual!r} disagrees with {expected}"
-                        )
-                part_inter = getattr(moe_cfg, "intermediate_size_per_partition", w_tp)
-                if part_inter != w_tp:
-                    raise WeightContractError(
-                        f"routed_moe_tp intermediate_size_per_partition={part_inter} disagrees with W_tp={w_tp}"
-                    )
+                _validate_routed_moe_tp_config(expert, tp_size, tp_rank, ep_world, ep_rank, w_tp)
         if moe.shared_experts is None:
             raise WeightContractError("shared expert absent")
         shared = moe.shared_experts
@@ -1071,27 +1098,8 @@ def map_static_weights(
             routed_up_scale = pre_resharded_routed.w13_weight_scale.float().contiguous()
             routed_down_scale = pre_resharded_routed.w2_weight_scale.float().contiguous()
         else:
-            expert_weight = _tensor(expert, "w13_weight")
-            if expert_weight.dtype == torch.bfloat16:
-                if routed_moe_tp:
-                    raise WeightContractError(
-                        "routed_moe_tp requires verified W8A8_DYNAMIC INT8 experts (BF16 unsupported)"
-                    )
-                if not _known_unquantized_expert(expert):
-                    raise WeightContractError("unsupported BF16 expert implementation")
-                expert_dtype = torch.bfloat16
-                routed_up_scale = routed_down_scale = None
-            elif expert_weight.dtype == torch.int8 and _dynamic_scheme(expert, "AscendW8A8DynamicFusedMoEMethod"):
-                expert_dtype = torch.int8
-                routed_up_scale = _scale(expert, "w13_weight_scale", (local_count, 2 * w_tp), allow_nz=allow_nz)
-                routed_down_scale = _scale(expert, "w2_weight_scale", (local_count, 4096), allow_nz=allow_nz)
-            else:
-                raise WeightContractError("routed expert type is not verified BF16 or W8A8_DYNAMIC")
-            # vLLM post-load: checkpoint [E,N,K] -> native [E,K,N], ND or BF16/INT8 NZ.
-            # Both layouts are passed in their native shape with contiguous strides.
-            # Never convert whole expert banks. Keep original weights for prefill.
-            w13, w2 = _expert_weight_pair(
-                expert, (local_count, 4096, 2 * w_tp), (local_count, w_tp, 4096), expert_dtype
+            expert_dtype, w13, w2, routed_up_scale, routed_down_scale = _extract_routed_expert_weights(
+                expert, local_count, w_tp, routed_moe_tp, allow_nz
             )
         shared_up, shared_up_scale = _projection_pair(shared.gate_up_proj, width * 2, 4096, allow_nz=allow_nz)
         shared_down, shared_down_scale = _projection_pair(shared.down_proj, 4096, width, allow_nz=allow_nz)
@@ -1267,21 +1275,7 @@ def map_mla_static_weights(
 
     expert, local_count = _validate_expert_placement(moe, ep_rank, ep_world, expert_interleave)
     if routed_moe_tp:
-        moe_cfg = getattr(expert, "moe_config", None)
-        for field, expected in (
-            ("tp_size", tp_size),
-            ("tp_rank", tp_rank),
-            ("ep_size", ep_world),
-            ("ep_rank", ep_rank),
-        ):
-            actual = getattr(moe_cfg, field, None)
-            if type(actual) is not int or actual != expected:
-                raise WeightContractError(f"routed_experts.moe_config.{field}={actual!r} disagrees with {expected}")
-        part_inter = getattr(moe_cfg, "intermediate_size_per_partition", w_tp)
-        if part_inter != w_tp:
-            raise WeightContractError(
-                f"routed_moe_tp intermediate_size_per_partition={part_inter} disagrees with W_tp={w_tp}"
-            )
+        _validate_routed_moe_tp_config(expert, tp_size, tp_rank, ep_world, ep_rank, w_tp)
     if moe.shared_experts is None:
         raise WeightContractError("shared expert absent")
     shared = moe.shared_experts
@@ -1295,22 +1289,9 @@ def map_mla_static_weights(
             f"routed_moe_tp requires TP-sharded shared expert width == W_tp ({w_tp}), got {width}"
         )
 
-    expert_weight = _tensor(expert, "w13_weight")
-    if expert_weight.dtype == torch.bfloat16:
-        if routed_moe_tp:
-            raise WeightContractError("routed_moe_tp requires verified W8A8_DYNAMIC INT8 experts (BF16 unsupported)")
-        if not _known_unquantized_expert(expert):
-            raise WeightContractError("unsupported BF16 expert implementation")
-        expert_dtype = torch.bfloat16
-        routed_up_scale = routed_down_scale = None
-    elif expert_weight.dtype == torch.int8 and _dynamic_scheme(expert, "AscendW8A8DynamicFusedMoEMethod"):
-        expert_dtype = torch.int8
-        routed_up_scale = _scale(expert, "w13_weight_scale", (local_count, 2 * w_tp), allow_nz=allow_nz)
-        routed_down_scale = _scale(expert, "w2_weight_scale", (local_count, 4096), allow_nz=allow_nz)
-    else:
-        raise WeightContractError("routed expert type is not verified BF16 or W8A8_DYNAMIC")
-
-    w13, w2 = _expert_weight_pair(expert, (local_count, 4096, 2 * w_tp), (local_count, w_tp, 4096), expert_dtype)
+    expert_dtype, w13, w2, routed_up_scale, routed_down_scale = _extract_routed_expert_weights(
+        expert, local_count, w_tp, routed_moe_tp, allow_nz
+    )
     shared_up, shared_up_scale = _projection_pair(shared.gate_up_proj, width * 2, 4096, allow_nz=allow_nz)
     shared_down, shared_down_scale = _projection_pair(shared.down_proj, 4096, width, allow_nz=allow_nz)
     if shared_up.dtype != expert_dtype or shared_down.dtype != expert_dtype:

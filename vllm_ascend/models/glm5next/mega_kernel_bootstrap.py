@@ -81,6 +81,7 @@ from vllm_ascend.models.glm5next.mega_kernel_torch_session import (
     load_torch_mc2_extension,
 )
 from vllm_ascend.models.glm5next.mega_kernel_weights import (
+    _all_gather_tensor_shards,
     _reuse_or_align_weights,
     free_native_ep_expert_storage,
     install_kda_tp_prefill_moe_fallback,
@@ -271,59 +272,50 @@ def _all_true(local, device, group):
     return bool(flag.item())
 
 
-def _layer_list(model, *, include_dense_kda: bool = False):
+def _collect_decoder_layers(
+    model: Any,
+    layer_kind: str,
+    *,
+    is_mtp: bool = False,
+    include_dense: bool = False,
+    require_nonempty: bool = False,
+    err_msg: str,
+) -> list[Any]:
     from vllm_ascend.models.glm5next.model import Glm5NextDecoderLayer
 
-    found = [
-        m
-        for _, m in model.named_modules()
-        if isinstance(m, Glm5NextDecoderLayer)
-        and getattr(m, "layer_kind", None) == "kda"
-        and (getattr(m, "_mlp_is_moe", False) or include_dense_kda)
-        and getattr(m, "mhc", False)
-        and not getattr(m, "is_mtp_layer", True)
-    ]
-    by_id = {m.layer_idx: m for m in found}
-    if not by_id or len(by_id) != len(found):
-        raise ValueError("missing or duplicate KDA+MoE target layers")
-    return [by_id[i] for i in sorted(by_id)]
-
-
-def _mla_layer_list(model):
-    from vllm_ascend.models.glm5next.model import Glm5NextDecoderLayer
-
-    found = [
-        m
-        for _, m in model.named_modules()
-        if isinstance(m, Glm5NextDecoderLayer)
-        and getattr(m, "layer_kind", None) == "mla"
-        and getattr(m, "_mlp_is_moe", False)
-        and getattr(m, "mhc", False)
-        and not getattr(m, "is_mtp_layer", True)
-    ]
-    by_id = {m.layer_idx: m for m in found}
-    if len(by_id) != len(found):
-        raise ValueError("duplicate MLA+MoE target layers")
-    return [by_id[i] for i in sorted(by_id)]
-
-
-def _mtp_block_list(mtp_model):
-    from vllm_ascend.models.glm5next.model import Glm5NextDecoderLayer
-
-    if mtp_model is None:
+    if model is None:
         return []
     found = [
         m
-        for _, m in mtp_model.named_modules()
+        for _, m in model.named_modules()
         if isinstance(m, Glm5NextDecoderLayer)
-        and getattr(m, "layer_kind", None) == "mla"
-        and getattr(m, "_mlp_is_moe", False)
-        and getattr(m, "is_mtp_layer", False)
+        and getattr(m, "layer_kind", None) == layer_kind
+        and (getattr(m, "_mlp_is_moe", False) or include_dense)
+        and (is_mtp or getattr(m, "mhc", False))
+        and (getattr(m, "is_mtp_layer", False) if is_mtp else not getattr(m, "is_mtp_layer", True))
     ]
     by_id = {m.layer_idx: m for m in found}
-    if len(by_id) != len(found):
-        raise ValueError("duplicate MTP mtp_block layers")
+    if (require_nonempty and not by_id) or len(by_id) != len(found):
+        raise ValueError(err_msg)
     return [by_id[i] for i in sorted(by_id)]
+
+
+def _layer_list(model, *, include_dense_kda: bool = False):
+    return _collect_decoder_layers(
+        model,
+        "kda",
+        include_dense=include_dense_kda,
+        require_nonempty=True,
+        err_msg="missing or duplicate KDA+MoE target layers",
+    )
+
+
+def _mla_layer_list(model):
+    return _collect_decoder_layers(model, "mla", err_msg="duplicate MLA+MoE target layers")
+
+
+def _mtp_block_list(mtp_model):
+    return _collect_decoder_layers(mtp_model, "mla", is_mtp=True, err_msg="duplicate MTP mtp_block layers")
 
 
 def _build_mla_session_config(
@@ -541,19 +533,6 @@ def _verify_layer_weights_startup(
     return rep_hash, tensor_sha256(fa_ga_fields)
 
 
-def _all_gather_tp_tensor_shards(tensor: torch.Tensor, tp_group: Any, tp_size: int) -> list[torch.Tensor]:
-    """All-gather equal-shaped contiguous tensor shards across tp_group (HCCL and CPU Gloo safe)."""
-    src = tensor.contiguous()
-    if src.device.type == "cpu" and src.dtype == torch.bfloat16:
-        src_bytes = src.view(torch.uint8)
-        byte_shards = [torch.empty_like(src_bytes) for _ in range(tp_size)]
-        dist.all_gather(byte_shards, src_bytes, group=tp_group)
-        return [b.view(torch.bfloat16).reshape(src.shape) for b in byte_shards]
-    shards = [torch.empty_like(src) for _ in range(tp_size)]
-    dist.all_gather(shards, src, group=tp_group)
-    return shards
-
-
 def _replicate_shared_expert_weights_across_tp(
     weights: dict[str, Any],
     *,
@@ -593,9 +572,10 @@ def _replicate_shared_expert_weights_across_tp(
         raise ValueError("shared_shard_digests length disagrees with TP size")
 
     gate_r, up_r = up.chunk(2, dim=0)
-    gate_shards = _all_gather_tp_tensor_shards(gate_r, tp_group, tp_size)
-    up_shards = _all_gather_tp_tensor_shards(up_r, tp_group, tp_size)
-    down_shards = _all_gather_tp_tensor_shards(down, tp_group, tp_size)
+    gather_fn = dist.all_gather
+    gate_shards = _all_gather_tensor_shards(gate_r, tp_group, tp_size, all_gather_fn=gather_fn)
+    up_shards = _all_gather_tensor_shards(up_r, tp_group, tp_size, all_gather_fn=gather_fn)
+    down_shards = _all_gather_tensor_shards(down, tp_group, tp_size, all_gather_fn=gather_fn)
 
     is_int8 = up.dtype == torch.int8
     if is_int8:
@@ -606,9 +586,9 @@ def _replicate_shared_expert_weights_across_tp(
         if tuple(up_scale.shape) != (2 * local_w,) or tuple(down_scale.shape) != (4096,):
             raise ValueError("unexpected INT8 shared expert scale shapes before TP all-gather")
         gate_s_r, up_s_r = up_scale.chunk(2, dim=0)
-        gate_s_shards = _all_gather_tp_tensor_shards(gate_s_r, tp_group, tp_size)
-        up_s_shards = _all_gather_tp_tensor_shards(up_s_r, tp_group, tp_size)
-        down_s_shards = _all_gather_tp_tensor_shards(down_scale, tp_group, tp_size)
+        gate_s_shards = _all_gather_tensor_shards(gate_s_r, tp_group, tp_size, all_gather_fn=gather_fn)
+        up_s_shards = _all_gather_tensor_shards(up_s_r, tp_group, tp_size, all_gather_fn=gather_fn)
+        down_s_shards = _all_gather_tensor_shards(down_scale, tp_group, tp_size, all_gather_fn=gather_fn)
         if any(not torch.equal(s, down_scale) for s in down_s_shards):
             raise ValueError("shared_experts.down_proj.weight_scale differs across TP ranks")
     else:

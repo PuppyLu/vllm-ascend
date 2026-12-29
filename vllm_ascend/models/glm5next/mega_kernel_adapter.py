@@ -1026,7 +1026,7 @@ def prepare_decode_inputs(
     )
 
 
-def _pad_zero_suffix(tensor: Any, total_tokens: int, torch: Any) -> Any:
+def _pad_zero_suffix(tensor: Any, total_tokens: int) -> Any:
     if tensor is None or int(tensor.shape[0]) == total_tokens:
         return tensor
     out = tensor.new_zeros((total_tokens, *tensor.shape[1:]))
@@ -1633,7 +1633,7 @@ class DecodeLayerAdapter:
                     coord.finalize_step()
                 maybe_save_kv_layer_to_connector(this.self_attn.prefix, [])
             if physical_tokens < total_input_tokens:
-                out = tuple(_pad_zero_suffix(part, total_input_tokens, torch) for part in out)
+                out = tuple(_pad_zero_suffix(part, total_input_tokens) for part in out)
             stats["hits"] += 1
             if not adapter._benchmark_active:
                 _advance_moe_layer_index(this, forward_context)

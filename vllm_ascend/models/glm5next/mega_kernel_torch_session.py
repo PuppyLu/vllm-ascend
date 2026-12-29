@@ -943,7 +943,6 @@ class SharedStepBufferPool:
         self._preflight_scratch: torch.Tensor | None = None
         self._step_contract_scratch: torch.Tensor | None = None
         self._step_contract_compact_scratch: torch.Tensor | None = None
-        self._dp_unified_step_scratch: torch.Tensor | None = None
         self._dp_unified_compact_scratch: torch.Tensor | None = None
         self.shared_workspace: torch.Tensor | None = None
         self.extra_workspaces: list[torch.Tensor] = []
@@ -1030,14 +1029,6 @@ class SharedStepBufferPool:
             with torch.inference_mode(False):
                 self._step_contract_compact_scratch = torch.zeros(3, dtype=torch.int64, device=self.control_device)
         return self._step_contract_compact_scratch
-
-    def get_dp_unified_step_scratch(self, numel: int) -> torch.Tensor:
-        if type(numel) is not int or numel < 1:
-            raise ValueError("numel must be a positive integer")
-        if self._dp_unified_step_scratch is None or int(self._dp_unified_step_scratch.numel()) != numel:
-            with torch.inference_mode(False):
-                self._dp_unified_step_scratch = torch.zeros(numel, dtype=torch.int32, device=self.control_device)
-        return self._dp_unified_step_scratch
 
     def get_dp_unified_compact_scratch(self, numel: int) -> torch.Tensor:
         if type(numel) is not int or numel < 1:

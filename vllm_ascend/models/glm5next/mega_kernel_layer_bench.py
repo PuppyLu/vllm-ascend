@@ -498,6 +498,380 @@ def _summary(records, world, samples):
     return result
 
 
+def _measure_paired_layer(
+    layer: Any,
+    positions: torch.Tensor,
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor | None,
+    post: torch.Tensor | None,
+    comb: torch.Tensor | None,
+    *,
+    layer_kind: str,
+    control_group: Any,
+    control_device: Any,
+    consumer_ready: Callable[[str, Any], None],
+    events_join_required_work: bool,
+    logical_step_agreed: bool,
+    expected_rows: int = 64,
+    warmup: int = 3,
+    samples: int = 50,
+    fp32_reference_allreduce: bool | None = None,
+    mla_meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    is_mla = layer_kind == "mla"
+    agree_prefix = "live MLA layer" if is_mla else "live layer"
+    assert_state_fn = _assert_mla_state if is_mla else _assert_state
+    local_error = None
+    snapshot = None
+    original_cache = None
+    decoded = None
+    active_indices = None
+    cache_snap: _MlaCacheSnapshot | None = None
+    route_owner = None
+    original_stats = None
+    forward_context = None
+    has_moe_layer_index = False
+    saved_moe_layer_index = None
+    world = dist.get_world_size(group=control_group)
+    rank = dist.get_rank(group=control_group)
+    try:
+        if events_join_required_work is not True or logical_step_agreed is not True:
+            raise ValueError("cross-stream completion and logical-step agreement must be proven")
+        if not callable(consumer_ready) or type(expected_rows) is not int or expected_rows <= 0:
+            raise ValueError("a real consumer policy and positive row count are required")
+        if type(warmup) is not int or warmup < 0 or type(samples) is not int or samples < 1:
+            raise ValueError("invalid warmup/sample count")
+        if int(hidden_states.shape[0]) != expected_rows:
+            raise ValueError("wrong valid decode rows")
+        if torch.compiler.is_compiling() or torch.npu.is_current_stream_capturing():
+            raise ValueError("eager execution only; no graph capture or replay")
+        if is_mla:
+            if (
+                not callable(getattr(layer, "_megakernel_original_forward", None))
+                or not callable(getattr(layer, "_megakernel_benchmark_forward", None))
+                or not isinstance(getattr(layer, "_megakernel_stats", None), dict)
+            ):
+                raise ValueError("the real MLA layer has no installed MegaKernel model adapter")
+        elif not callable(getattr(layer, "_megakernel_original_forward", None)) or not isinstance(
+            getattr(layer, "_megakernel_stats", None), dict
+        ):
+            raise ValueError("the real layer has no installed MegaKernel model adapter")
+        original_stats = dict(layer._megakernel_stats)
+        if not is_mla:
+            original_cache = layer.self_attn.kv_cache
+        route_owner = layer.mlp.experts.routed_experts
+        if not callable(getattr(route_owner, "_select_experts", None)):
+            raise ValueError("actual vLLM expert-selection hook unavailable")
+        if getattr(route_owner, "enable_npugraph_ex_static_kernel", False):
+            raise ValueError("static graph MoE layer-index side effects are unsupported")
+        router = getattr(route_owner, "router", None)
+        if router is not None and getattr(router, "eplb_state", None) is not None:
+            raise ValueError("EPLB load accounting would be changed by replay")
+        from vllm_ascend.ascend_config import get_ascend_config
+
+        if getattr(get_ascend_config(), "enable_force_eplb", False):
+            raise ValueError("forced expert load balancing makes replay unsafe")
+        from vllm.distributed.kv_transfer import has_kv_transfer_group
+
+        if has_kv_transfer_group():
+            raise ValueError("KV transfer connector state is not supported in replay")
+        if not is_mla and (not isinstance(original_cache, (tuple, list)) or len(original_cache) != 2):
+            raise ValueError("model KDA cache not available")
+        forward_context = get_forward_context()
+        has_moe_layer_index = hasattr(forward_context, "moe_layer_index")
+        saved_moe_layer_index = getattr(forward_context, "moe_layer_index", None)
+        all_moe_layers = getattr(forward_context, "all_moe_layers", None)
+        moe_runner = getattr(getattr(layer, "mlp", None), "experts", None)
+        moe_layer_name = getattr(moe_runner, "layer_name", None)
+        encode_name = getattr(moe_runner, "_encode_layer_name", None)
+        uses_moe_cursor = all_moe_layers is not None and (
+            not callable(encode_name) or encode_name() == "from_forward_context"
+        )
+        if uses_moe_cursor and isinstance(moe_layer_name, str):
+            if (
+                type(saved_moe_layer_index) is not int
+                or saved_moe_layer_index < 0
+                or saved_moe_layer_index >= len(all_moe_layers)
+                or all_moe_layers[saved_moe_layer_index] != moe_layer_name
+            ):
+                raise ValueError(
+                    f"ForwardContext.moe_layer_index={saved_moe_layer_index!r} does not match "
+                    f"target MoE layer {moe_layer_name!r}"
+                )
+        if is_mla:
+            resolved_meta = mla_meta
+            if resolved_meta is None:
+                from vllm_ascend.models.glm5next.mega_kernel_adapter import extract_mla_step_metadata
+
+                resolved_meta = extract_mla_step_metadata(
+                    layer,
+                    getattr(forward_context, "attn_metadata", None),
+                    positions,
+                    actual_rows=expected_rows,
+                )
+            if int(resolved_meta.get("active_rows", expected_rows)) != expected_rows:
+                raise ValueError("MLA active_rows does not match expected_rows")
+            cache_snap = _MlaCacheSnapshot(resolved_meta, expected_rows)
+        else:
+            decoded = prepare_decode_inputs(
+                layer,
+                forward_context,
+                hidden_states,
+                residual,
+                post,
+                comb,
+                execution_mode="eager",
+                scheduler_pure_decode=True,
+            )
+            active_indices = decoded.state_indices.detach().cpu().to(torch.int64)
+            snapshot = _copy_live_kda_slots(original_cache, decoded.state_indices)
+        torch.npu.synchronize()
+    except Exception as exc:
+        local_error = exc
+    _agree(local_error, control_device, control_group, f"{agree_prefix} benchmark preflight")
+    if local_error is not None:
+        raise local_error
+
+    stats = {
+        "rank": rank,
+        "original": {"event_ms": [], "consumer_ready_ms": []},
+        "fused": {"event_ms": [], "consumer_ready_ms": []},
+    }
+    tp_rank, tp_size = _resolve_tp_coords(layer, rank, world)
+    use_fp32_ref = _resolve_fp32_ref_allreduce(tp_size, fp32_reference_allreduce)
+    fp32_ref_applied = False
+    verified_fused_outputs = None
+    verified_fused_state = None
+
+    def run_once(mode, *, capture, timed):
+        nonlocal fp32_ref_applied
+        error, work, saved_route = None, None, None
+        had_instance_attr = False
+        prior_instance_attr = None
+        session = getattr(layer, "_megakernel_session", None)
+        prior_capture_routes = None
+        capture_routes_changed = False
+        routes = []
+        try:
+            if has_moe_layer_index:
+                forward_context.moe_layer_index = saved_moe_layer_index
+            if is_mla:
+                assert cache_snap is not None
+                cache_snap.restore()
+            else:
+                work = _copy_live_kda_slots(snapshot, decoded.state_indices)
+                layer.self_attn.kv_cache = work
+            if mode == "fused" and capture:
+                prior_capture_routes = enable_diagnostic_route_capture(session)
+                capture_routes_changed = True
+            if capture:
+                had_instance_attr = "_select_experts" in route_owner.__dict__
+                prior_instance_attr = route_owner.__dict__.get("_select_experts")
+                saved_route = route_owner._select_experts
+
+                def observed(this, *a, **kw):
+                    weights, ids = saved_route(*a, **kw)
+                    routes.append((weights.detach().clone(), ids.detach().clone()))
+                    return weights, ids
+
+                route_owner._select_experts = types.MethodType(observed, route_owner)
+            pos_in = _clone_device_input(positions)
+            hid_in = _clone_device_input(hidden_states)
+            res_in = _clone_device_input(residual)
+            post_in = _clone_device_input(post)
+            comb_in = _clone_device_input(comb)
+            torch.npu.synchronize()
+        except Exception as exc:
+            error = exc
+        try:
+            _agree(error, control_device, control_group, f"{agree_prefix} {mode} state preparation")
+            if error is not None:
+                raise error
+            dist.barrier(group=control_group)
+            error = None
+            try:
+                stream = torch.npu.current_stream(hidden_states.device)
+                start, end = torch.npu.Event(enable_timing=True), torch.npu.Event(enable_timing=True)
+                previous_hits = layer._megakernel_stats["hits"]
+                fn = layer._megakernel_original_forward if mode == "original" else layer._megakernel_benchmark_forward
+                if mode == "fused":
+                    layer._megakernel_benchmark_defer_status = True
+                    if is_mla and session is not None:
+                        session._pending_benchmark_status = None
+                try:
+                    with _fp32_bf16_tp_allreduce(mode == "original" and capture and use_fp32_ref) as patched:
+                        if patched:
+                            fp32_ref_applied = True
+                        begin = time.perf_counter_ns()
+                        start.record(stream)
+                        out = fn(pos_in, hid_in, res_in, post_in, comb_in)
+                    device_values = None
+                    if capture:
+                        if not isinstance(out, tuple) or len(out) != 4:
+                            raise ValueError("model layer must return four values")
+                        # Observe the output through a later device operation
+                        # before any diagnostic host read. Not a substitute for
+                        # checking the actual next layer and multi-step inference.
+                        device_values = tuple(x.detach().clone() if isinstance(x, torch.Tensor) else x for x in out)
+                    consumer_ready(mode, out)
+                    end.record(stream)
+                    torch.npu.synchronize()
+                    host_ms = (time.perf_counter_ns() - begin) / 1e6
+                    event_ms = float(start.elapsed_time(end))
+                finally:
+                    if mode == "fused":
+                        layer._megakernel_benchmark_defer_status = False
+                if mode == "fused":
+                    if is_mla:
+                        if session is not None:
+                            pending_status = getattr(session, "_pending_benchmark_status", None)
+                            session._pending_benchmark_status = None
+                            if isinstance(pending_status, torch.Tensor) and bool(torch.any(pending_status != 0).item()):
+                                pool = getattr(session, "pool", None)
+                                if pool is not None and hasattr(pool, "_mark_sessions_failed"):
+                                    pool._mark_sessions_failed()
+                                raise MegaKernelCollectiveError(
+                                    f"MLA status check failed on layer {layer.layer_idx}; abort job"
+                                )
+                    else:
+                        pool = getattr(session, "pool", None)
+                        if pool is not None and hasattr(pool, "check_pending_statuses_local"):
+                            pool.check_pending_statuses_local()
+                hits = layer._megakernel_stats["hits"] - previous_hits
+                if hits != (1 if mode == "fused" else 0):
+                    raise RuntimeError(f"{mode} model call did not take the expected path: hits={hits}")
+                if not isinstance(out, tuple) or len(out) != 4:
+                    raise ValueError("model layer must return four values")
+                values = tuple(_clone(x) for x in (device_values if device_values is not None else out))
+                if is_mla:
+                    assert cache_snap is not None
+                    state = cache_snap.capture_cpu()
+                else:
+                    conv = (
+                        work[0].transpose(-1, -2)
+                        if getattr(layer.self_attn, "_conv_state_dim_first", False)
+                        else work[0]
+                    )
+                    state = (
+                        _clone(conv.index_select(0, active_indices[:, 0].to(conv.device))),
+                        _clone(work[1].index_select(0, active_indices[:, 1].to(work[1].device))),
+                    )
+                if capture and mode == "fused":
+                    weights = getattr(session, "last_route_weights", None)
+                    ids = getattr(session, "last_route_ids", None)
+                    if not isinstance(weights, torch.Tensor) or not isinstance(ids, torch.Tensor):
+                        label = "MLA MegaKernel" if is_mla else "MC2"
+                        raise ValueError(f"{label} did not expose its actual routing outputs")
+                    routes = [(weights, ids)]
+                routed = [(_clone(w), _clone(i)) for w, i in routes]
+                original_indices = None
+                if capture and mode == "original" and len(routed) == 1:
+                    original_indices = _original_route_indices(
+                        expected_rows, routed[0][1].shape[0], rank, world, tp_rank=tp_rank, tp_size=tp_size
+                    )
+            except Exception as exc:
+                error = exc
+            _agree(error, control_device, control_group, f"{agree_prefix} {mode} execution")
+            if error is not None:
+                raise error
+            if timed:
+                stats[mode]["event_ms"].append(event_ms)
+                stats[mode]["consumer_ready_ms"].append(host_ms)
+            return values, state, routed, original_indices
+        finally:
+            if mode == "fused":
+                pool = getattr(session, "pool", None)
+                if pool is not None and hasattr(pool, "_pending"):
+                    pool._pending = []
+            if has_moe_layer_index:
+                forward_context.moe_layer_index = saved_moe_layer_index
+            if capture_routes_changed and prior_capture_routes is not None:
+                session.capture_routes = prior_capture_routes
+            if capture and saved_route is not None:
+                if had_instance_attr:
+                    route_owner._select_experts = prior_instance_attr
+                else:
+                    delattr(route_owner, "_select_experts")
+            if not is_mla:
+                layer.self_attn.kv_cache = original_cache
+
+    def pair(index, *, capture, timed):
+        nonlocal verified_fused_outputs, verified_fused_state
+        order = ("original", "fused") if index % 2 == 0 else ("fused", "original")
+        results = {mode: run_once(mode, capture=capture, timed=timed) for mode in order}
+        error = None
+        try:
+            if capture:
+                _assert_pair(results["original"][0], results["fused"][0])
+                assert_state_fn(results["original"][1], results["fused"][1])
+                _assert_routes(results["original"][2], results["fused"][2], expected_rows, results["original"][3])
+                verified_fused_outputs = results["fused"][0]
+                verified_fused_state = results["fused"][1]
+            elif fp32_ref_applied:
+                # Timed replays run unmodified production BF16 HCCL all_reduce on the
+                # original path for unbiased latency; strict rtol/atol on hidden was
+                # already verified against FP32 reference in pair(0). Verify fused
+                # determinism, strict residual/post/comb/state parity, and high hidden
+                # cosine similarity against the unpatched original output.
+                _assert_pair(verified_fused_outputs, results["fused"][0])
+                assert_state_fn(verified_fused_state, results["fused"][1])
+                _assert_pair(results["original"][0], results["fused"][0], hidden_cosine_min=0.995)
+                assert_state_fn(results["original"][1], results["fused"][1])
+            else:
+                _assert_pair(results["original"][0], results["fused"][0])
+                assert_state_fn(results["original"][1], results["fused"][1])
+        except Exception as exc:
+            error = exc
+        _agree(error, control_device, control_group, f"{agree_prefix} paired output/state/route comparison")
+        if error is not None:
+            raise error
+
+    state_note = (
+        "inputs and active MLA KV/KPool/tail slots restored before each replay"
+        if is_mla
+        else "inputs and initial live state fixed"
+    )
+    try:
+        pair(0, capture=True, timed=False)
+        for i in range(warmup + samples):
+            pair(i, capture=False, timed=i >= warmup)
+        records = [None] * world
+        dist.all_gather_object(records, stats, group=control_group)
+        summary = _summary(records, world, samples)
+        return {
+            "status": "PAIRED_LIVE_LAYER_PASS",
+            "layer": layer.layer_idx,
+            "layer_kind": layer_kind,
+            "rows": expected_rows,
+            "rank": rank,
+            "world_size": world,
+            "tp_size": tp_size,
+            "dp_size": world // tp_size if world % tp_size == 0 else 1,
+            "warmup": warmup,
+            "samples": samples,
+            "device_consumer_snapshot": True,
+            "fp32_reference_allreduce": bool(fp32_ref_applied),
+            "summary": summary,
+            "rank_records": records,
+            "measurement_note": (
+                "NPU event stream interval may contain host gaps; max of rank-local times is not cross-rank "
+                "global wall; consumer visibility is caller-attested; route IDs checked on separate untimed "
+                f"real-path pair; {state_note}; real cache not advanced by replay"
+            ),
+        }
+    finally:
+        # Benchmark replays must not masquerade as real service layer hits.
+        layer._megakernel_stats.clear()
+        layer._megakernel_stats.update(original_stats)
+        if is_mla:
+            assert cache_snap is not None
+            cache_snap.restore()
+        else:
+            layer.self_attn.kv_cache = original_cache
+        if has_moe_layer_index:
+            forward_context.moe_layer_index = saved_moe_layer_index
+
+
 def measure(
     layer: Any,
     positions: torch.Tensor,
@@ -530,292 +904,24 @@ def measure(
     the selected path exactly once after returning, with the restored live cache.
     It does not account for the layer's invocation by the scheduler itself.
     """
-    local_error = None
-    snapshot = None
-    original_cache = None
-    route_owner = None
-    original_stats = None
-    forward_context = None
-    has_moe_layer_index = False
-    saved_moe_layer_index = None
-    world = dist.get_world_size(group=control_group)
-    rank = dist.get_rank(group=control_group)
-    try:
-        if events_join_required_work is not True or logical_step_agreed is not True:
-            raise ValueError("cross-stream completion and logical-step agreement must be proven")
-        if not callable(consumer_ready) or type(expected_rows) is not int or expected_rows <= 0:
-            raise ValueError("a real consumer policy and positive row count are required")
-        if type(warmup) is not int or warmup < 0 or type(samples) is not int or samples < 1:
-            raise ValueError("invalid warmup/sample count")
-        if int(hidden_states.shape[0]) != expected_rows:
-            raise ValueError("wrong valid decode rows")
-        if torch.compiler.is_compiling() or torch.npu.is_current_stream_capturing():
-            raise ValueError("eager execution only; no graph capture or replay")
-        if not callable(getattr(layer, "_megakernel_original_forward", None)) or not isinstance(
-            getattr(layer, "_megakernel_stats", None), dict
-        ):
-            raise ValueError("the real layer has no installed MegaKernel model adapter")
-        original_stats = dict(layer._megakernel_stats)
-        original_cache = layer.self_attn.kv_cache
-        route_owner = layer.mlp.experts.routed_experts
-        if not callable(getattr(route_owner, "_select_experts", None)):
-            raise ValueError("actual vLLM expert-selection hook unavailable")
-        if getattr(route_owner, "enable_npugraph_ex_static_kernel", False):
-            raise ValueError("static graph MoE layer-index side effects are unsupported")
-        router = getattr(route_owner, "router", None)
-        if router is not None and getattr(router, "eplb_state", None) is not None:
-            raise ValueError("EPLB load accounting would be changed by replay")
-        from vllm_ascend.ascend_config import get_ascend_config
-
-        if getattr(get_ascend_config(), "enable_force_eplb", False):
-            raise ValueError("forced expert load balancing makes replay unsafe")
-        from vllm.distributed.kv_transfer import has_kv_transfer_group
-
-        if has_kv_transfer_group():
-            raise ValueError("KV transfer connector state is not supported in replay")
-        if not isinstance(original_cache, (tuple, list)) or len(original_cache) != 2:
-            raise ValueError("model KDA cache not available")
-        # Verify current metadata and obtain the exact physical active slots.
-        forward_context = get_forward_context()
-        has_moe_layer_index = hasattr(forward_context, "moe_layer_index")
-        saved_moe_layer_index = getattr(forward_context, "moe_layer_index", None)
-        all_moe_layers = getattr(forward_context, "all_moe_layers", None)
-        moe_runner = getattr(getattr(layer, "mlp", None), "experts", None)
-        moe_layer_name = getattr(moe_runner, "layer_name", None)
-        encode_name = getattr(moe_runner, "_encode_layer_name", None)
-        uses_moe_cursor = all_moe_layers is not None and (
-            not callable(encode_name) or encode_name() == "from_forward_context"
-        )
-        if uses_moe_cursor and isinstance(moe_layer_name, str):
-            if (
-                type(saved_moe_layer_index) is not int
-                or saved_moe_layer_index < 0
-                or saved_moe_layer_index >= len(all_moe_layers)
-                or all_moe_layers[saved_moe_layer_index] != moe_layer_name
-            ):
-                raise ValueError(
-                    f"ForwardContext.moe_layer_index={saved_moe_layer_index!r} does not match "
-                    f"target MoE layer {moe_layer_name!r}"
-                )
-        decoded = prepare_decode_inputs(
-            layer,
-            forward_context,
-            hidden_states,
-            residual,
-            post,
-            comb,
-            execution_mode="eager",
-            scheduler_pure_decode=True,
-        )
-        active_indices = decoded.state_indices.detach().cpu().to(torch.int64)
-        snapshot = _copy_live_kda_slots(original_cache, decoded.state_indices)
-        torch.npu.synchronize()
-    except Exception as exc:
-        local_error = exc
-    _agree(local_error, control_device, control_group, "live layer benchmark preflight")
-    if local_error is not None:
-        raise local_error
-    stats = {
-        "rank": rank,
-        "original": {"event_ms": [], "consumer_ready_ms": []},
-        "fused": {"event_ms": [], "consumer_ready_ms": []},
-    }
-    tp_rank, tp_size = _resolve_tp_coords(layer, rank, world)
-    use_fp32_ref = _resolve_fp32_ref_allreduce(tp_size, fp32_reference_allreduce)
-    fp32_ref_applied = False
-    verified_fused_outputs = None
-    verified_fused_state = None
-
-    def run_once(mode, *, capture, timed):
-        nonlocal fp32_ref_applied
-        error, work, saved_route = None, None, None
-        session = getattr(layer, "_megakernel_session", None)
-        prior_capture_routes = None
-        capture_routes_changed = False
-        routes = []
-        try:
-            if has_moe_layer_index:
-                forward_context.moe_layer_index = saved_moe_layer_index
-            work = _copy_live_kda_slots(snapshot, decoded.state_indices)
-            layer.self_attn.kv_cache = work
-            if mode == "fused" and capture:
-                prior_capture_routes = enable_diagnostic_route_capture(session)
-                capture_routes_changed = True
-            if capture:
-                had_instance_attr = "_select_experts" in route_owner.__dict__
-                prior_instance_attr = route_owner.__dict__.get("_select_experts")
-                saved_route = route_owner._select_experts
-
-                def observed(this, *a, **kw):
-                    weights, ids = saved_route(*a, **kw)
-                    routes.append((weights.detach().clone(), ids.detach().clone()))
-                    return weights, ids
-
-                route_owner._select_experts = types.MethodType(observed, route_owner)
-            pos_in = _clone_device_input(positions)
-            hid_in = _clone_device_input(hidden_states)
-            res_in = _clone_device_input(residual)
-            post_in = _clone_device_input(post)
-            comb_in = _clone_device_input(comb)
-            torch.npu.synchronize()
-        except Exception as exc:
-            error = exc
-        try:
-            _agree(error, control_device, control_group, f"live layer {mode} state preparation")
-            if error is not None:
-                raise error
-            dist.barrier(group=control_group)
-            error = None
-            try:
-                stream = torch.npu.current_stream(hidden_states.device)
-                start, end = torch.npu.Event(enable_timing=True), torch.npu.Event(enable_timing=True)
-                previous_hits = layer._megakernel_stats["hits"]
-                fn = layer._megakernel_original_forward if mode == "original" else layer._megakernel_benchmark_forward
-                if mode == "fused":
-                    layer._megakernel_benchmark_defer_status = True
-                try:
-                    with _fp32_bf16_tp_allreduce(mode == "original" and capture and use_fp32_ref) as patched:
-                        if patched:
-                            fp32_ref_applied = True
-                        begin = time.perf_counter_ns()
-                        start.record(stream)
-                        out = fn(pos_in, hid_in, res_in, post_in, comb_in)
-                    device_values = None
-                    if capture:
-                        if not isinstance(out, tuple) or len(out) != 4:
-                            raise ValueError("model layer must return four values")
-                        # Observe the output through a later device operation
-                        # before any diagnostic host read. Not a substitute for
-                        # checking the actual next layer and multi-step inference.
-                        device_values = tuple(x.detach().clone() if isinstance(x, torch.Tensor) else x for x in out)
-                    consumer_ready(mode, out)
-                    end.record(stream)
-                    torch.npu.synchronize()
-                    host_ms = (time.perf_counter_ns() - begin) / 1e6
-                    event_ms = float(start.elapsed_time(end))
-                finally:
-                    if mode == "fused":
-                        layer._megakernel_benchmark_defer_status = False
-                if mode == "fused":
-                    pool = getattr(session, "pool", None)
-                    if pool is not None and hasattr(pool, "check_pending_statuses_local"):
-                        pool.check_pending_statuses_local()
-                hits = layer._megakernel_stats["hits"] - previous_hits
-                if hits != (1 if mode == "fused" else 0):
-                    raise RuntimeError(f"{mode} model call did not take the expected path: hits={hits}")
-                if not isinstance(out, tuple) or len(out) != 4:
-                    raise ValueError("model layer must return four values")
-                values = tuple(_clone(x) for x in (device_values if device_values is not None else out))
-                conv = (
-                    work[0].transpose(-1, -2) if getattr(layer.self_attn, "_conv_state_dim_first", False) else work[0]
-                )
-                state = (
-                    _clone(conv.index_select(0, active_indices[:, 0].to(conv.device))),
-                    _clone(work[1].index_select(0, active_indices[:, 1].to(work[1].device))),
-                )
-                if capture and mode == "fused":
-                    weights = getattr(session, "last_route_weights", None)
-                    ids = getattr(session, "last_route_ids", None)
-                    if not isinstance(weights, torch.Tensor) or not isinstance(ids, torch.Tensor):
-                        raise ValueError("MC2 did not expose its actual routing outputs")
-                    routes = [(weights, ids)]
-                routed = [(_clone(w), _clone(i)) for w, i in routes]
-                original_indices = None
-                if capture and mode == "original" and len(routed) == 1:
-                    original_indices = _original_route_indices(
-                        expected_rows, routed[0][1].shape[0], rank, world, tp_rank=tp_rank, tp_size=tp_size
-                    )
-            except Exception as exc:
-                error = exc
-            _agree(error, control_device, control_group, f"live layer {mode} execution")
-            if error is not None:
-                raise error
-            if timed:
-                stats[mode]["event_ms"].append(event_ms)
-                stats[mode]["consumer_ready_ms"].append(host_ms)
-            return values, state, routed, original_indices
-        finally:
-            if mode == "fused":
-                pool = getattr(session, "pool", None)
-                if pool is not None and hasattr(pool, "_pending"):
-                    pool._pending = []
-            if has_moe_layer_index:
-                forward_context.moe_layer_index = saved_moe_layer_index
-            if capture_routes_changed and prior_capture_routes is not None:
-                session.capture_routes = prior_capture_routes
-            if capture and saved_route is not None:
-                if had_instance_attr:
-                    route_owner._select_experts = prior_instance_attr
-                else:
-                    delattr(route_owner, "_select_experts")
-            layer.self_attn.kv_cache = original_cache
-
-    def pair(index, *, capture, timed):
-        nonlocal verified_fused_outputs, verified_fused_state
-        order = ("original", "fused") if index % 2 == 0 else ("fused", "original")
-        results = {mode: run_once(mode, capture=capture, timed=timed) for mode in order}
-        error = None
-        try:
-            if capture:
-                _assert_pair(results["original"][0], results["fused"][0])
-                _assert_state(results["original"][1], results["fused"][1])
-                _assert_routes(results["original"][2], results["fused"][2], expected_rows, results["original"][3])
-                verified_fused_outputs = results["fused"][0]
-                verified_fused_state = results["fused"][1]
-            elif fp32_ref_applied:
-                # Timed replays run unmodified production BF16 HCCL all_reduce on the
-                # original path for unbiased latency; strict rtol/atol on hidden was
-                # already verified against FP32 reference in pair(0). Verify fused
-                # determinism, strict residual/post/comb/state parity, and high hidden
-                # cosine similarity against the unpatched original output.
-                _assert_pair(verified_fused_outputs, results["fused"][0])
-                _assert_state(verified_fused_state, results["fused"][1])
-                _assert_pair(results["original"][0], results["fused"][0], hidden_cosine_min=0.995)
-                _assert_state(results["original"][1], results["fused"][1])
-            else:
-                _assert_pair(results["original"][0], results["fused"][0])
-                _assert_state(results["original"][1], results["fused"][1])
-        except Exception as exc:
-            error = exc
-        _agree(error, control_device, control_group, "live layer paired output/state/route comparison")
-        if error is not None:
-            raise error
-
-    try:
-        pair(0, capture=True, timed=False)
-        for i in range(warmup + samples):
-            pair(i, capture=False, timed=i >= warmup)
-        records = [None] * world
-        dist.all_gather_object(records, stats, group=control_group)
-        summary = _summary(records, world, samples)
-        return {
-            "status": "PAIRED_LIVE_LAYER_PASS",
-            "layer": layer.layer_idx,
-            "layer_kind": "kda",
-            "rows": expected_rows,
-            "rank": rank,
-            "world_size": world,
-            "tp_size": tp_size,
-            "dp_size": world // tp_size if world % tp_size == 0 else 1,
-            "warmup": warmup,
-            "samples": samples,
-            "device_consumer_snapshot": True,
-            "fp32_reference_allreduce": bool(fp32_ref_applied),
-            "summary": summary,
-            "rank_records": records,
-            "measurement_note": (
-                "NPU event stream interval may contain host gaps; max of rank-local times is not cross-rank "
-                "global wall; consumer visibility is caller-attested; route IDs checked on separate untimed "
-                "real-path pair; inputs and initial live state fixed; real cache not advanced by replay"
-            ),
-        }
-    finally:
-        # Benchmark replays must not masquerade as real service layer hits.
-        layer._megakernel_stats.clear()
-        layer._megakernel_stats.update(original_stats)
-        layer.self_attn.kv_cache = original_cache
-        if has_moe_layer_index:
-            forward_context.moe_layer_index = saved_moe_layer_index
+    return _measure_paired_layer(
+        layer,
+        positions,
+        hidden_states,
+        residual,
+        post,
+        comb,
+        layer_kind="kda",
+        control_group=control_group,
+        control_device=control_device,
+        consumer_ready=consumer_ready,
+        events_join_required_work=events_join_required_work,
+        logical_step_agreed=logical_step_agreed,
+        expected_rows=expected_rows,
+        warmup=warmup,
+        samples=samples,
+        fp32_reference_allreduce=fp32_reference_allreduce,
+    )
 
 
 def measure_mla(
@@ -843,283 +949,22 @@ def measure_mla(
     and restores them in-place before every replay and in `finally`, keeping live KV cache
     pointers stable (zero full-cache cloning and zero MlaGeometryBinding churn).
     """
-    local_error = None
-    cache_snap: _MlaCacheSnapshot | None = None
-    route_owner = None
-    original_stats = None
-    forward_context = None
-    has_moe_layer_index = False
-    saved_moe_layer_index = None
-    world = dist.get_world_size(group=control_group)
-    rank = dist.get_rank(group=control_group)
-    try:
-        if events_join_required_work is not True or logical_step_agreed is not True:
-            raise ValueError("cross-stream completion and logical-step agreement must be proven")
-        if not callable(consumer_ready) or type(expected_rows) is not int or expected_rows <= 0:
-            raise ValueError("a real consumer policy and positive row count are required")
-        if type(warmup) is not int or warmup < 0 or type(samples) is not int or samples < 1:
-            raise ValueError("invalid warmup/sample count")
-        if int(hidden_states.shape[0]) != expected_rows:
-            raise ValueError("wrong valid decode rows")
-        if torch.compiler.is_compiling() or torch.npu.is_current_stream_capturing():
-            raise ValueError("eager execution only; no graph capture or replay")
-        if (
-            not callable(getattr(layer, "_megakernel_original_forward", None))
-            or not callable(getattr(layer, "_megakernel_benchmark_forward", None))
-            or not isinstance(getattr(layer, "_megakernel_stats", None), dict)
-        ):
-            raise ValueError("the real MLA layer has no installed MegaKernel model adapter")
-        original_stats = dict(layer._megakernel_stats)
-        route_owner = layer.mlp.experts.routed_experts
-        if not callable(getattr(route_owner, "_select_experts", None)):
-            raise ValueError("actual vLLM expert-selection hook unavailable")
-        if getattr(route_owner, "enable_npugraph_ex_static_kernel", False):
-            raise ValueError("static graph MoE layer-index side effects are unsupported")
-        router = getattr(route_owner, "router", None)
-        if router is not None and getattr(router, "eplb_state", None) is not None:
-            raise ValueError("EPLB load accounting would be changed by replay")
-        from vllm_ascend.ascend_config import get_ascend_config
-
-        if getattr(get_ascend_config(), "enable_force_eplb", False):
-            raise ValueError("forced expert load balancing makes replay unsafe")
-        from vllm.distributed.kv_transfer import has_kv_transfer_group
-
-        if has_kv_transfer_group():
-            raise ValueError("KV transfer connector state is not supported in replay")
-        forward_context = get_forward_context()
-        has_moe_layer_index = hasattr(forward_context, "moe_layer_index")
-        saved_moe_layer_index = getattr(forward_context, "moe_layer_index", None)
-        all_moe_layers = getattr(forward_context, "all_moe_layers", None)
-        moe_runner = getattr(getattr(layer, "mlp", None), "experts", None)
-        moe_layer_name = getattr(moe_runner, "layer_name", None)
-        encode_name = getattr(moe_runner, "_encode_layer_name", None)
-        uses_moe_cursor = all_moe_layers is not None and (
-            not callable(encode_name) or encode_name() == "from_forward_context"
-        )
-        if uses_moe_cursor and isinstance(moe_layer_name, str):
-            if (
-                type(saved_moe_layer_index) is not int
-                or saved_moe_layer_index < 0
-                or saved_moe_layer_index >= len(all_moe_layers)
-                or all_moe_layers[saved_moe_layer_index] != moe_layer_name
-            ):
-                raise ValueError(
-                    f"ForwardContext.moe_layer_index={saved_moe_layer_index!r} does not match "
-                    f"target MoE layer {moe_layer_name!r}"
-                )
-        resolved_meta = mla_meta
-        if resolved_meta is None:
-            from vllm_ascend.models.glm5next.mega_kernel_adapter import extract_mla_step_metadata
-
-            resolved_meta = extract_mla_step_metadata(
-                layer,
-                getattr(forward_context, "attn_metadata", None),
-                positions,
-                actual_rows=expected_rows,
-            )
-        if int(resolved_meta.get("active_rows", expected_rows)) != expected_rows:
-            raise ValueError("MLA active_rows does not match expected_rows")
-        cache_snap = _MlaCacheSnapshot(resolved_meta, expected_rows)
-        torch.npu.synchronize()
-    except Exception as exc:
-        local_error = exc
-    _agree(local_error, control_device, control_group, "live MLA layer benchmark preflight")
-    if local_error is not None:
-        raise local_error
-
-    assert cache_snap is not None
-    stats = {
-        "rank": rank,
-        "original": {"event_ms": [], "consumer_ready_ms": []},
-        "fused": {"event_ms": [], "consumer_ready_ms": []},
-    }
-    tp_rank, tp_size = _resolve_tp_coords(layer, rank, world)
-    use_fp32_ref = _resolve_fp32_ref_allreduce(tp_size, fp32_reference_allreduce)
-    fp32_ref_applied = False
-    verified_fused_outputs = None
-    verified_fused_state = None
-
-    def run_once(mode, *, capture, timed):
-        nonlocal fp32_ref_applied
-        error, saved_route = None, None
-        had_instance_attr = False
-        prior_instance_attr = None
-        session = getattr(layer, "_megakernel_session", None)
-        prior_capture_routes = None
-        capture_routes_changed = False
-        routes = []
-        try:
-            if has_moe_layer_index:
-                forward_context.moe_layer_index = saved_moe_layer_index
-            cache_snap.restore()
-            if mode == "fused" and capture:
-                prior_capture_routes = enable_diagnostic_route_capture(session)
-                capture_routes_changed = True
-            if capture:
-                had_instance_attr = "_select_experts" in route_owner.__dict__
-                prior_instance_attr = route_owner.__dict__.get("_select_experts")
-                saved_route = route_owner._select_experts
-
-                def observed(this, *a, **kw):
-                    weights, ids = saved_route(*a, **kw)
-                    routes.append((weights.detach().clone(), ids.detach().clone()))
-                    return weights, ids
-
-                route_owner._select_experts = types.MethodType(observed, route_owner)
-            pos_in = _clone_device_input(positions)
-            hid_in = _clone_device_input(hidden_states)
-            res_in = _clone_device_input(residual)
-            post_in = _clone_device_input(post)
-            comb_in = _clone_device_input(comb)
-            torch.npu.synchronize()
-        except Exception as exc:
-            error = exc
-        try:
-            _agree(error, control_device, control_group, f"live MLA layer {mode} state preparation")
-            if error is not None:
-                raise error
-            dist.barrier(group=control_group)
-            error = None
-            try:
-                stream = torch.npu.current_stream(hidden_states.device)
-                start, end = torch.npu.Event(enable_timing=True), torch.npu.Event(enable_timing=True)
-                previous_hits = layer._megakernel_stats["hits"]
-                fn = layer._megakernel_original_forward if mode == "original" else layer._megakernel_benchmark_forward
-                if mode == "fused":
-                    layer._megakernel_benchmark_defer_status = True
-                    if session is not None:
-                        session._pending_benchmark_status = None
-                try:
-                    with _fp32_bf16_tp_allreduce(mode == "original" and capture and use_fp32_ref) as patched:
-                        if patched:
-                            fp32_ref_applied = True
-                        begin = time.perf_counter_ns()
-                        start.record(stream)
-                        out = fn(pos_in, hid_in, res_in, post_in, comb_in)
-                    device_values = None
-                    if capture:
-                        if not isinstance(out, tuple) or len(out) != 4:
-                            raise ValueError("model layer must return four values")
-                        device_values = tuple(x.detach().clone() if isinstance(x, torch.Tensor) else x for x in out)
-                    consumer_ready(mode, out)
-                    end.record(stream)
-                    torch.npu.synchronize()
-                    host_ms = (time.perf_counter_ns() - begin) / 1e6
-                    event_ms = float(start.elapsed_time(end))
-                finally:
-                    if mode == "fused":
-                        layer._megakernel_benchmark_defer_status = False
-                if mode == "fused" and session is not None:
-                    pending_status = getattr(session, "_pending_benchmark_status", None)
-                    session._pending_benchmark_status = None
-                    if isinstance(pending_status, torch.Tensor) and bool(torch.any(pending_status != 0).item()):
-                        pool = getattr(session, "pool", None)
-                        if pool is not None and hasattr(pool, "_mark_sessions_failed"):
-                            pool._mark_sessions_failed()
-                        raise MegaKernelCollectiveError(
-                            f"MLA status check failed on layer {layer.layer_idx}; abort job"
-                        )
-                hits = layer._megakernel_stats["hits"] - previous_hits
-                if hits != (1 if mode == "fused" else 0):
-                    raise RuntimeError(f"{mode} model call did not take the expected path: hits={hits}")
-                if not isinstance(out, tuple) or len(out) != 4:
-                    raise ValueError("model layer must return four values")
-                values = tuple(_clone(x) for x in (device_values if device_values is not None else out))
-                state = cache_snap.capture_cpu()
-                if capture and mode == "fused":
-                    weights = getattr(session, "last_route_weights", None)
-                    ids = getattr(session, "last_route_ids", None)
-                    if not isinstance(weights, torch.Tensor) or not isinstance(ids, torch.Tensor):
-                        raise ValueError("MLA MegaKernel did not expose its actual routing outputs")
-                    routes = [(weights, ids)]
-                routed = [(_clone(w), _clone(i)) for w, i in routes]
-                original_indices = None
-                if capture and mode == "original" and len(routed) == 1:
-                    original_indices = _original_route_indices(
-                        expected_rows, routed[0][1].shape[0], rank, world, tp_rank=tp_rank, tp_size=tp_size
-                    )
-            except Exception as exc:
-                error = exc
-            _agree(error, control_device, control_group, f"live MLA layer {mode} execution")
-            if error is not None:
-                raise error
-            if timed:
-                stats[mode]["event_ms"].append(event_ms)
-                stats[mode]["consumer_ready_ms"].append(host_ms)
-            return values, state, routed, original_indices
-        finally:
-            if mode == "fused":
-                pool = getattr(session, "pool", None)
-                if pool is not None and hasattr(pool, "_pending"):
-                    pool._pending = []
-            if has_moe_layer_index:
-                forward_context.moe_layer_index = saved_moe_layer_index
-            if capture_routes_changed and prior_capture_routes is not None:
-                session.capture_routes = prior_capture_routes
-            if capture and saved_route is not None:
-                if had_instance_attr:
-                    route_owner._select_experts = prior_instance_attr
-                else:
-                    delattr(route_owner, "_select_experts")
-
-    def pair(index, *, capture, timed):
-        nonlocal verified_fused_outputs, verified_fused_state
-        order = ("original", "fused") if index % 2 == 0 else ("fused", "original")
-        results = {mode: run_once(mode, capture=capture, timed=timed) for mode in order}
-        error = None
-        try:
-            if capture:
-                _assert_pair(results["original"][0], results["fused"][0])
-                _assert_mla_state(results["original"][1], results["fused"][1])
-                _assert_routes(results["original"][2], results["fused"][2], expected_rows, results["original"][3])
-                verified_fused_outputs = results["fused"][0]
-                verified_fused_state = results["fused"][1]
-            elif fp32_ref_applied:
-                _assert_pair(verified_fused_outputs, results["fused"][0])
-                _assert_mla_state(verified_fused_state, results["fused"][1])
-                _assert_pair(results["original"][0], results["fused"][0], hidden_cosine_min=0.995)
-                _assert_mla_state(results["original"][1], results["fused"][1])
-            else:
-                _assert_pair(results["original"][0], results["fused"][0])
-                _assert_mla_state(results["original"][1], results["fused"][1])
-        except Exception as exc:
-            error = exc
-        _agree(error, control_device, control_group, "live MLA layer paired output/state/route comparison")
-        if error is not None:
-            raise error
-
-    try:
-        pair(0, capture=True, timed=False)
-        for i in range(warmup + samples):
-            pair(i, capture=False, timed=i >= warmup)
-        records = [None] * world
-        dist.all_gather_object(records, stats, group=control_group)
-        summary = _summary(records, world, samples)
-        return {
-            "status": "PAIRED_LIVE_LAYER_PASS",
-            "layer": layer.layer_idx,
-            "layer_kind": "mla",
-            "rows": expected_rows,
-            "rank": rank,
-            "world_size": world,
-            "tp_size": tp_size,
-            "dp_size": world // tp_size if world % tp_size == 0 else 1,
-            "warmup": warmup,
-            "samples": samples,
-            "device_consumer_snapshot": True,
-            "fp32_reference_allreduce": bool(fp32_ref_applied),
-            "summary": summary,
-            "rank_records": records,
-            "measurement_note": (
-                "NPU event stream interval may contain host gaps; max of rank-local times is not cross-rank "
-                "global wall; consumer visibility is caller-attested; route IDs checked on separate untimed "
-                "real-path pair; inputs and active MLA KV/KPool/tail slots restored before each replay; "
-                "real cache not advanced by replay"
-            ),
-        }
-    finally:
-        layer._megakernel_stats.clear()
-        layer._megakernel_stats.update(original_stats)
-        cache_snap.restore()
-        if has_moe_layer_index:
-            forward_context.moe_layer_index = saved_moe_layer_index
+    return _measure_paired_layer(
+        layer,
+        positions,
+        hidden_states,
+        residual,
+        post,
+        comb,
+        layer_kind="mla",
+        control_group=control_group,
+        control_device=control_device,
+        consumer_ready=consumer_ready,
+        events_join_required_work=events_join_required_work,
+        logical_step_agreed=logical_step_agreed,
+        expected_rows=expected_rows,
+        warmup=warmup,
+        samples=samples,
+        fp32_reference_allreduce=fp32_reference_allreduce,
+        mla_meta=mla_meta,
+    )

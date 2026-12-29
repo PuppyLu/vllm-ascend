@@ -25,7 +25,6 @@ _EXEC_MODE_TO_CODE = {
     "piecewise_graph": 2,
     "full_graph": 3,
 }
-_INT64_MIN = -(2**63)
 _INT64_MAX = 2**63 - 1
 _INT32_MAX = 2**31 - 1
 

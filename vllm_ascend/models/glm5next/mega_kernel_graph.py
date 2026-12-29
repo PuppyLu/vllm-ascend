@@ -522,10 +522,7 @@ class MegaKernelGraphController:
         for layer, backend in self.layer_entries:
             backend.validate_static_once(layer)
             if getattr(layer, "layer_kind", None) == "mla":
-                from vllm_ascend.models.glm5next.mega_kernel_adapter import (
-                    _extract_mla_kv_caches,
-                    _validate_mla_cache_layouts,
-                )
+                from vllm_ascend.models.glm5next.mega_kernel_adapter import _validate_mla_cache_layouts
 
                 kv_cache, idx_k_cache, idx_tail_cache = _extract_mla_kv_caches(layer)
                 _validate_mla_cache_layouts(layer, kv_cache, idx_k_cache, idx_tail_cache, allow_unbound=False)
@@ -561,7 +558,7 @@ class MegaKernelGraphController:
                     layers.update(int(x) for x in aux)
         return layers
 
-    def _resolve_layer_slot_groups(self) -> tuple[dict[int, Any], list[Any]]:
+    def _kv_cache_prefix_to_group(self) -> dict[str, int]:
         kv_cache_config = getattr(self.runner, "kv_cache_config", None)
         groups = getattr(kv_cache_config, "kv_cache_groups", None)
         prefix_to_group: dict[str, int] = {}
@@ -573,6 +570,10 @@ class MegaKernelGraphController:
                             prefix_to_group[layer_name] = group_id
             except TypeError:
                 pass
+        return prefix_to_group
+
+    def _resolve_layer_slot_groups(self) -> tuple[dict[int, Any], list[Any]]:
+        prefix_to_group = self._kv_cache_prefix_to_group()
         layer_slot_groups: dict[int, Any] = {}
         group_keys: list[Any] = []
         seen_keys: set[Any] = set()
@@ -590,17 +591,7 @@ class MegaKernelGraphController:
 
     def _resolve_mla_metadata_groups(self) -> tuple[dict[int, Any], list[Any]]:
         """Group MLA layers that share KV, Indexer KPool, and Tail KV-cache groups."""
-        kv_cache_config = getattr(self.runner, "kv_cache_config", None)
-        groups = getattr(kv_cache_config, "kv_cache_groups", None)
-        prefix_to_group: dict[str, int] = {}
-        if groups is not None:
-            try:
-                for group_id, group in enumerate(groups):
-                    for layer_name in getattr(group, "layer_names", ()) or ():
-                        if isinstance(layer_name, str) and layer_name:
-                            prefix_to_group[layer_name] = group_id
-            except TypeError:
-                pass
+        prefix_to_group = self._kv_cache_prefix_to_group()
         layer_mla_groups: dict[int, Any] = {}
         group_keys: list[Any] = []
         seen_keys: set[Any] = set()
@@ -2138,8 +2129,6 @@ class MegaKernelGraphController:
         """Verify live KDA & MLA cache pointers/layouts for a dummy DP rank joining FULL T=1 replay."""
         for layer, _ in self.layer_entries:
             if getattr(layer, "layer_kind", None) == "mla":
-                from vllm_ascend.models.glm5next.mega_kernel_adapter import _extract_mla_kv_caches
-
                 try:
                     kv_cache, idx_k_cache, idx_tail_cache = _extract_mla_kv_caches(layer)
                 except Exception:
@@ -2757,7 +2746,7 @@ class MegaKernelGraphController:
             "bad_kda=%s, bad_mla=%s, eval_err=%r, pending_err=%r, kda=%s, mla=%s)",
             rank,
             plan.padded_rows,
-            plan.last_active_rows,
+            getattr(plan, "last_active_rows", -1),
             plan.tokens_per_req,
             plan.replay_count,
             bad_kda,

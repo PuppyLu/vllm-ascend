@@ -788,7 +788,6 @@ def _init_synthetic_layer_weights(
     *,
     seed: int,
     tp_rank: int,
-    tp_size: int,
     route_pattern: str,
 ) -> None:
     """Populate realistic deterministic weights matching TP sharding before post-load processing."""
@@ -1392,7 +1391,7 @@ def _benchmark_one_layer(
                     model_instance=dummy_model,
                 ),
             ):
-                ref_h, ref_r, ref_p, ref_c = layer(positions, hidden, residual, post, comb)
+                ref_h, _ref_r, _ref_p, _ref_c = layer(positions, hidden, residual, post, comb)
             torch.npu.synchronize(device)
             ref_h_cpu = ref_h.detach().cpu()
             ref_conv_cpu = conv_state[1 : rows + 1].detach().cpu()
@@ -1508,44 +1507,32 @@ def _benchmark_one_layer(
                         compact_mhc_exit=use_compact_exit,
                     )
                     binding.bucket.set_active_rows(rows)
+
+                    mk_graph_kwargs = {
+                        "binding": binding,
+                        "hidden_states": hidden,
+                        "residual": residual,
+                        "post": post,
+                        "comb": comb,
+                        "conv_state": conv_state,
+                        "recurrent_state": rec_state,
+                        "conv_slots_i64": slots_i64,
+                        "rec_slots_i64": slots_i64,
+                        "is_first_layer": False,
+                        "reset_status": False,
+                        "skip_output_compact": rows == 1,
+                        "compact_mhc_exit": use_compact_exit,
+                    }
                     mk_graph = torch.npu.NPUGraph()
                     with torch.inference_mode():
                         with torch.npu.stream(capture_stream):
                             for _ in range(2):
-                                session.forward_layer_graph(
-                                    binding=binding,
-                                    hidden_states=hidden,
-                                    residual=residual,
-                                    post=post,
-                                    comb=comb,
-                                    conv_state=conv_state,
-                                    recurrent_state=rec_state,
-                                    conv_slots_i64=slots_i64,
-                                    rec_slots_i64=slots_i64,
-                                    is_first_layer=False,
-                                    reset_status=False,
-                                    skip_output_compact=(rows == 1),
-                                    compact_mhc_exit=use_compact_exit,
-                                )
+                                session.forward_layer_graph(**mk_graph_kwargs)
                         capture_stream.synchronize()
                         dist.barrier(group=control_group)
                         with torch.npu.graph(mk_graph, stream=capture_stream):
                             for _ in range(graph_unroll):
-                                _mk_out = session.forward_layer_graph(
-                                    binding=binding,
-                                    hidden_states=hidden,
-                                    residual=residual,
-                                    post=post,
-                                    comb=comb,
-                                    conv_state=conv_state,
-                                    recurrent_state=rec_state,
-                                    conv_slots_i64=slots_i64,
-                                    rec_slots_i64=slots_i64,
-                                    is_first_layer=False,
-                                    reset_status=False,
-                                    skip_output_compact=(rows == 1),
-                                    compact_mhc_exit=use_compact_exit,
-                                )
+                                _mk_out = session.forward_layer_graph(**mk_graph_kwargs)
                     capture_stream.synchronize()
                     # Reset KDA live states and poison status slab ONCE before timed replay
                     # (matching production status_check_interval=0) so post-replay verification
@@ -1899,7 +1886,6 @@ def main(argv: list[str] | None = None) -> int:
                 layer,
                 seed=args.seed,
                 tp_rank=rank,
-                tp_size=world_size,
                 route_pattern=args.route_pattern,
             )
 

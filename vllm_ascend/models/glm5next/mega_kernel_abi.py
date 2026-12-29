@@ -98,9 +98,6 @@ SKIP_UNUSED_DIAG_TAG = 1 << 27
 DENSE_TP_TAG = 1 << 26
 IN_PROJ_SHIFTED_FAGA_TAG = 1 << 23
 
-# Non-status outputs consumed by model execution vs. 41 unused diagnostic outputs
-# eligible for 1-tile stubbing when skip_unused_diag_outputs=True.
-KDA_CONSUMED_NON_STATUS_OUTPUT_INDICES = frozenset((15, 17, 18, 37))
 # 17 diagnostic outputs never written by the kernel under routed_moe_tp && skip_unused_diag_outputs
 # (1.28 MiB/row = 82 MiB/bank at rows=64); safe to stub with distinct 512B-aligned 1-tile tensors.
 KDA_UNWRITTEN_DIAG_OUTPUT_INDICES = (28, 30, 31, 32, 33, 34, 36, 38, 39, 40, 42, 43, 44, 45, 46, 47, 48)
@@ -346,9 +343,6 @@ FLOAT_ATTR_NAMES = tuple(name for name in ATTR_NAMES if name not in INT_ATTR_NAM
 
 STATUS_OUTPUT_INDICES = (8, 25, 29, 41, 49)
 NON_STATUS_OUTPUT_INDICES = tuple(idx for idx in range(50) if idx not in STATUS_OUTPUT_INDICES)
-KDA_UNUSED_DIAG_OUTPUT_INDICES = tuple(
-    idx for idx in NON_STATUS_OUTPUT_INDICES if idx not in KDA_CONSUMED_NON_STATUS_OUTPUT_INDICES
-)
 
 MODEL_FIELDS = (
     "hc_fn",
@@ -404,20 +398,6 @@ SHARED_FIELDS = frozenset(
         "expert_down_weight",
         "expert_down_channel_scale",
     )
-)
-
-_EXPERT_WEIGHTS = (
-    "expert_weight",
-    "expert_down_weight",
-    "batch_expert_weight",
-    "batch_expert_down_weight",
-)
-
-_EXPERT_SCALES = (
-    "expert_channel_scale",
-    "expert_down_channel_scale",
-    "batch_expert_channel_scale",
-    "batch_expert_down_channel_scale",
 )
 
 _SUPPORTED_DTYPES = frozenset((torch.bfloat16, torch.float32, torch.int32, torch.int8))
@@ -574,46 +554,6 @@ def stage28_output_specs(heads: int, rows: int) -> tuple[tuple[tuple[int, ...], 
     return tuple(specs)
 
 
-def allocate_output_buffers(
-    device: Any,
-    heads: int,
-    rows: int,
-    *,
-    init_non_status: bool = True,
-    status_buffers: dict[int, torch.Tensor] | None = None,
-    skip_unused_diag: bool = False,
-) -> list[torch.Tensor]:
-    """Allocate 512-byte aligned MC2 outputs; optionally reuse preallocated status tensors."""
-    specs = stage28_output_specs(heads, rows)
-    outputs: list[torch.Tensor] = []
-    for idx, (shape, dtype) in enumerate(specs):
-        if status_buffers is not None and idx in status_buffers:
-            val = status_buffers[idx]
-            if skip_unused_diag:
-                val.zero_()
-                val.reshape(-1)[:16].fill_(-(2**31))
-            else:
-                val.fill_(-(2**31))
-            outputs.append(val)
-            continue
-        val = aligned_empty(shape, dtype, device)
-        if idx in STATUS_OUTPUT_INDICES:
-            if skip_unused_diag:
-                val.zero_()
-                val.reshape(-1)[:16].fill_(-(2**31))
-            else:
-                val.fill_(-(2**31))
-        elif init_non_status:
-            if dtype in (torch.bfloat16, torch.float32):
-                val.fill_(float("nan"))
-            elif dtype == torch.int8:
-                val.fill_(-101)
-            else:
-                val.fill_(-(2**31))
-        outputs.append(val)
-    return outputs
-
-
 def reset_status_outputs(
     outputs: list[torch.Tensor] | tuple[torch.Tensor, ...],
     *,
@@ -638,16 +578,6 @@ def non_overlapping_positive_strides(tensor: Any) -> bool:
             return False
         span = stride * size
     return True
-
-
-def state_byte_span(tensor: torch.Tensor) -> tuple[int, int]:
-    """Return conservative [begin, end) DMA-padded byte span for a positive-stride view."""
-    if not non_overlapping_positive_strides(tensor):
-        raise ValueError("state view overlaps itself or has unsupported strides")
-    span = 1 + sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride()) if size > 0)
-    bytes_padded = ((span * tensor.element_size() + 31) // 32) * 32
-    ptr = int(tensor.data_ptr())
-    return ptr, ptr + bytes_padded
 
 
 def check_abi_tensor(
@@ -720,34 +650,6 @@ def expert_partition(rank: int, world: int, *, expert_interleave: bool = False) 
         lo = rank * width + min(rank, extra)
         return lo, lo + width + (rank < extra)
     return rank * _ROUTED_EXPERTS // world, (rank + 1) * _ROUTED_EXPERTS // world
-
-
-def expert_mode(inputs: dict[str, Any]) -> str:
-    first = inputs.get("expert_weight")
-    if not isinstance(first, torch.Tensor) or first.dtype not in (torch.int8, torch.bfloat16):
-        raise ValueError("expert weights must be INT8 or BF16")
-    for name in _EXPERT_WEIGHTS:
-        val = inputs.get(name)
-        if not isinstance(val, torch.Tensor) or val.dtype != first.dtype:
-            raise ValueError(f"expert weight dtype mismatch: {name}")
-    if first.dtype == torch.bfloat16:
-        if any(inputs.get(name) is not None for name in _EXPERT_SCALES):
-            raise ValueError("BF16 experts must not supply channel scales")
-        return "bf16"
-    for name in ("expert_channel_scale", "batch_expert_channel_scale"):
-        val = inputs.get(name)
-        if not isinstance(val, torch.Tensor) or val.dtype != torch.float32:
-            raise ValueError(f"INT8 experts require FP32 scale: {name}")
-    shared = inputs.get("expert_down_channel_scale")
-    routed = inputs.get("batch_expert_down_channel_scale")
-    if (
-        not isinstance(shared, torch.Tensor)
-        or not isinstance(routed, torch.Tensor)
-        or shared.dtype not in (torch.float32, torch.bfloat16)
-        or routed.dtype != shared.dtype
-    ):
-        raise ValueError("INT8 shared and routed down scales must have the same BF16 or FP32 dtype")
-    return "int8"
 
 
 def projection_modes(inputs: dict[str, Any]) -> tuple[str, ...]:

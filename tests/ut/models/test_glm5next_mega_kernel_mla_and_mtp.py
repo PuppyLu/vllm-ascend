@@ -2122,7 +2122,7 @@ def test_mla_c11_per_stream_workspace_isolation_and_close_all():
 
 
 def test_mla_c11_sync_status_default_catches_injected_mla_failure_dp1_and_dp2():
-    """MLA-C11: mla_require_sync_status=True (DP2) and DP1 MLA always verify status synchronously & abort on error."""
+    """MLA-C11: mla_require_sync_status=True checks sync on DP1/DP2; False skips steady-state D2H on DP1."""
     dev = torch.device("cpu")
     pool = _SESSION.SharedStepBufferPool(dev)
     cfg = _MLA_SESSION.MlaSessionConfig(
@@ -2224,10 +2224,10 @@ def test_mla_c11_sync_status_default_catches_injected_mla_failure_dp1_and_dp2():
         ctrl_dp2._commit_replay(plan, [], force_sync_status=False)
     assert mla_sess._failed is True
 
-    # 2. DP1 MLA with fast_full_graph_replay=True & verified_once=True NEVER skips status check!
+    # 2. DP1 MLA with mla_require_sync_status=True (bootstrap default) verifies status synchronously on steady state!
     mla_sess._failed = False
     pool._tx_failed = False
-    ctrl_dp1 = _GRAPH.MegaKernelGraphController(
+    ctrl_dp1_sync = _GRAPH.MegaKernelGraphController(
         runner=types.SimpleNamespace(),
         gate=types.SimpleNamespace(),
         coordinator=None,
@@ -2241,16 +2241,174 @@ def test_mla_c11_sync_status_default_catches_injected_mla_failure_dp1_and_dp2():
         manager_cls=type("_MgrSync1", (), {"capture": lambda *a: None, "run_fullgraph": lambda *a: None}),
         direct_live_ssm=True,
         fast_full_graph_replay=True,
-        mla_require_sync_status=False,
+        mla_require_sync_status=True,
     )
+    assert ctrl_dp1_sync._plan_requires_sync_mla_status(plan) is True
     mla_slab.zero_()
     mla_slab[2] = -3
     with (
         patch.object(_GRAPH.dist, "all_reduce", lambda t, op=None, group=None: None),
         pytest.raises(_COLLECTIVES.MegaKernelCollectiveError, match="FULL graph status check failed"),
     ):
-        ctrl_dp1._commit_replay(plan, [])
+        ctrl_dp1_sync._commit_replay(plan, [])
     assert mla_sess._failed is True
+
+    # 3. DP1 MLA with mla_require_sync_status=False (opt-out / controller default) skips steady-state D2H & Gloo!
+    mla_sess._failed = False
+    pool._tx_failed = False
+    plan_optout = _GRAPH.FullGraphPlan(
+        desc="d_mla_optout",
+        padded_rows=4,
+        tokens_per_req=1,
+        padded_tokens=4,
+        stream_ptr=301,
+        bucket_key=(4, 301),
+        bucket=binding.bucket,
+        layer_bindings={3: binding},
+        conv_slots_i64=torch.zeros(4, dtype=torch.int64),
+        rec_init_slots_i64=torch.zeros(4, dtype=torch.int64),
+        conv_offsets_i64=None,
+        spec_rec_slots_i64=None,
+        mla_status_slab_view=mla_slab,
+        direct_live_ssm=True,
+        verified_once=False,
+        active_preflight_verified_once=True,
+        mla_layers=[(mla_layer, types.SimpleNamespace(session=mla_sess, validate_static_once=lambda _l: None))],
+        mla_live_ptrs={3: (int(kv.data_ptr()), int(ik.data_ptr()), int(it.data_ptr()))},
+        requires_sync_mla_status=False,
+    )
+    ctrl_dp1_fast = _GRAPH.MegaKernelGraphController(
+        runner=types.SimpleNamespace(),
+        gate=types.SimpleNamespace(),
+        coordinator=None,
+        pool=pool,
+        layer_entries=[(mla_layer, types.SimpleNamespace(session=mla_sess, validate_static_once=lambda _l: None))],
+        abi=types.SimpleNamespace(max_rows_per_source=64, max_total_rows=64),
+        world=1,
+        control_device=dev,
+        control_group="ctrl",
+        dp_size=1,
+        manager_cls=type("_MgrFast1", (), {"capture": lambda *a: None, "run_fullgraph": lambda *a: None}),
+        direct_live_ssm=True,
+        fast_full_graph_replay=True,
+        mla_require_sync_status=False,
+    )
+    # Uncached _plan_requires_sync_mla_status also respects mla_require_sync_status=False on dp_size=1.
+    assert ctrl_dp1_fast._plan_requires_sync_mla_status(plan) is False
+    assert ctrl_dp1_fast._plan_requires_sync_mla_status(plan_optout) is False
+
+    # Step 1 (verified_once=False) still verifies synchronously and marks verified_once=True.
+    all_reduce_calls = []
+    mla_slab.zero_()
+    with patch.object(
+        _GRAPH.dist, "all_reduce", side_effect=lambda t, op=None, group=None: all_reduce_calls.append(int(t[0].item()))
+    ):
+        ctrl_dp1_fast._commit_replay(plan_optout, [])
+    assert plan_optout.verified_once is True
+    assert len(all_reduce_calls) == 1
+
+    # Step 2+ (verified_once=True, status_check_interval=0) skips sync D2H check and Gloo all_reduce completely!
+    mla_slab[2] = -3
+    with (
+        patch.object(
+            _GRAPH.dist,
+            "all_reduce",
+            side_effect=AssertionError("steady-state DP1 MLA opt-out must not call Gloo all_reduce"),
+        ),
+        patch.object(
+            ctrl_dp1_fast,
+            "_check_mla_status_bad",
+            side_effect=AssertionError("steady-state DP1 MLA opt-out must not run D2H _check_mla_status_bad"),
+        ),
+    ):
+        ctrl_dp1_fast._stage_replay_buffers(plan_optout, [])
+        ctrl_dp1_fast._commit_replay(plan_optout, [])
+    assert mla_sess._failed is False
+    # Status slab was not reset during steady-state _stage_replay_buffers either (still holds -3, not INT32_MIN).
+    assert int(mla_slab[2].item()) == -3
+
+    # Periodic status_check_interval still triggers sync verification on schedule when opted out.
+    ctrl_dp1_fast.status_check_interval = 3
+    with (
+        patch.object(_GRAPH.dist, "all_reduce", lambda t, op=None, group=None: None),
+        pytest.raises(_COLLECTIVES.MegaKernelCollectiveError, match="FULL graph status check failed"),
+    ):
+        ctrl_dp1_fast._commit_replay(plan_optout, [])
+    assert mla_sess._failed is True
+
+    # fast_full_graph_replay=False still verifies synchronously even when mla_require_sync_status=False.
+    mla_sess._failed = False
+    pool._tx_failed = False
+    ctrl_dp1_nofast = _GRAPH.MegaKernelGraphController(
+        runner=types.SimpleNamespace(),
+        gate=types.SimpleNamespace(),
+        coordinator=None,
+        pool=pool,
+        layer_entries=[(mla_layer, types.SimpleNamespace(session=mla_sess, validate_static_once=lambda _l: None))],
+        abi=types.SimpleNamespace(max_rows_per_source=64, max_total_rows=64),
+        world=1,
+        control_device=dev,
+        control_group="ctrl",
+        dp_size=1,
+        manager_cls=type("_MgrNoFast1", (), {"capture": lambda *a: None, "run_fullgraph": lambda *a: None}),
+        direct_live_ssm=True,
+        fast_full_graph_replay=False,
+        mla_require_sync_status=False,
+    )
+    with (
+        patch.object(_GRAPH.dist, "all_reduce", lambda t, op=None, group=None: None),
+        pytest.raises(_COLLECTIVES.MegaKernelCollectiveError, match="FULL graph status check failed"),
+    ):
+        ctrl_dp1_nofast._commit_replay(plan_optout, [])
+    assert mla_sess._failed is True
+
+    # 4. prepare_capture_plan on DP1 MLA precomputes requires_sync_mla_status strictly from mla_require_sync_status!
+    mla_sess._failed = False
+    pool._tx_failed = False
+    fake_npu = types.SimpleNamespace(current_stream=lambda _d: types.SimpleNamespace(npu_stream=301))
+
+    def _pass_or_raise(err, *a, **k):
+        if err is not None:
+            raise err
+
+    mla_runner_dp1 = types.SimpleNamespace(
+        device=dev,
+        model_state=types.SimpleNamespace(attn_metadata={}),
+        input_batch=types.SimpleNamespace(
+            block_table=types.SimpleNamespace(slot_mappings={}),
+            positions=torch.arange(4, dtype=torch.int32),
+        ),
+    )
+    for req_sync in (False, True):
+        ctrl_cap = _GRAPH.MegaKernelGraphController(
+            runner=mla_runner_dp1,
+            gate=types.SimpleNamespace(),
+            coordinator=None,
+            pool=pool,
+            layer_entries=[(mla_layer, types.SimpleNamespace(session=mla_sess, validate_static_once=lambda _l: None))],
+            abi=types.SimpleNamespace(max_rows_per_source=64, max_total_rows=1024),
+            world=16,
+            control_device=dev,
+            control_group="ctrl",
+            dp_size=1,
+            manager_cls=type("_MgrCap", (), {"capture": lambda *a: None, "run_fullgraph": lambda *a: None}),
+            direct_live_ssm=True,
+            fast_full_graph_replay=True,
+            mla_require_sync_status=req_sync,
+        )
+        with (
+            patch.object(torch, "npu", fake_npu, create=True),
+            patch.object(ctrl_cap, "is_desc_eligible", return_value=(True, 4, 1, "")),
+            patch.object(ctrl_cap, "_validate_capture_layers", lambda *a, **k: None),
+            patch.object(_GRAPH, "agree_preflight", return_value=True),
+            patch.object(_GRAPH.dist, "all_reduce", lambda *a, **k: None),
+            patch.object(_GRAPH, "agree_or_abort", side_effect=_pass_or_raise),
+            patch.object(pool, "pin_geometry", lambda _k: None),
+        ):
+            built_plan = ctrl_cap.prepare_capture_plan(f"d_dp1_cap_{req_sync}", types.SimpleNamespace(npu_stream=301))
+        assert built_plan is not None
+        assert len(built_plan.mla_layers) == 1
+        assert built_plan.requires_sync_mla_status is req_sync
 
 
 def test_mla_c12_all_22_registered_variants_and_negative_mixed_dtypes():

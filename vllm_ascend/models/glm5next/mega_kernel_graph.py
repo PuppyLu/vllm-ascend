@@ -320,7 +320,7 @@ class MegaKernelGraphController:
             return cached
         if not getattr(plan, "mla_layers", None):
             return False
-        return bool(self.mla_require_sync_status or self.dp_size == 1)
+        return bool(self.mla_require_sync_status)
 
     @property
     def has_unconfirmed_async_dma(self) -> bool:
@@ -1105,7 +1105,7 @@ class MegaKernelGraphController:
                 mla_live_layouts=mla_live_layouts,
                 layer_mla_meta_groups=layer_mla_meta_groups,
                 mla_meta_groups=mla_meta_groups,
-                requires_sync_mla_status=bool(mla_layers) and bool(self.mla_require_sync_status or self.dp_size == 1),
+                requires_sync_mla_status=bool(mla_layers) and bool(self.mla_require_sync_status),
             )
             # Warmup and capture run on padding rows (-1, -1) so dummy batches never mutate KV cache.
             plan.set_inactive_capture_rows()

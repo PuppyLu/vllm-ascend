@@ -2201,15 +2201,19 @@ def extract_mla_step_metadata(
     *,
     actual_rows: int,
     max_rows: int | None = None,
+    tokens_per_req: int = 1,
 ) -> dict[str, Any]:
     """Extract pure-decode MLA + KPool-4 Indexer step metadata from vLLM forward_context.attn_metadata.
 
-    Raises UnsupportedDecode whenever the step uses prefill, spec decode (T>1), PCP/DCP,
-    TP row sharding, skip_topk, missing metadata, or non-contiguous/unsupported cache layouts
-    so callers fall back cleanly.
+    Supports both single-token decode (tokens_per_req == 1) and uniform MTP speculative
+    verification (tokens_per_req > 1). Raises UnsupportedDecode whenever the step uses prefill,
+    PCP/DCP, TP row sharding, skip_topk, missing metadata, insufficient tail ring capacity,
+    or non-contiguous/unsupported cache layouts so callers fall back cleanly.
     """
     import torch
 
+    if isinstance(tokens_per_req, bool) or not isinstance(tokens_per_req, int) or tokens_per_req < 1:
+        raise UnsupportedDecode(f"MLA tokens_per_req must be a positive integer, got {tokens_per_req!r}")
     if not isinstance(attn_metadata, dict):
         raise UnsupportedDecode("MLA runtime attention metadata dict is unavailable")
     attn = layer.self_attn
@@ -2222,10 +2226,25 @@ def extract_mla_step_metadata(
         raise UnsupportedDecode(f"missing MLA attention metadata for prefix {mla_prefix!r}")
     if getattr(mla_meta, "num_prefills", 0) not in (0, None):
         raise UnsupportedDecode("MLA MegaKernel requires pure decode (num_prefills == 0)")
-    if getattr(mla_meta, "num_spec_decodes", 0) not in (0, None):
-        raise UnsupportedDecode("MLA MegaKernel does not support speculative multi-token decode")
-    if getattr(mla_meta, "max_query_len", 1) not in (1, None):
-        raise UnsupportedDecode("MLA MegaKernel requires single-token decode (max_query_len == 1)")
+    allowed_decode_counts = {int(actual_rows)}
+    if max_rows is not None and int(max_rows) >= int(actual_rows):
+        allowed_decode_counts.add(int(max_rows))
+    allowed_decode_token_counts = {c * tokens_per_req for c in allowed_decode_counts}
+    num_spec_decodes = getattr(mla_meta, "num_spec_decodes", 0)
+    if tokens_per_req == 1:
+        if num_spec_decodes not in (0, None):
+            raise UnsupportedDecode("MLA MegaKernel does not support speculative multi-token decode")
+    elif num_spec_decodes not in (0, None) and int(num_spec_decodes) not in allowed_decode_counts:
+        raise UnsupportedDecode(
+            f"MLA num_spec_decodes={num_spec_decodes} disagrees with actual_rows={actual_rows} / max_rows={max_rows}"
+        )
+    max_query_len = getattr(mla_meta, "max_query_len", tokens_per_req)
+    if max_query_len not in (tokens_per_req, None):
+        if tokens_per_req == 1:
+            raise UnsupportedDecode("MLA MegaKernel requires single-token decode (max_query_len == 1)")
+        raise UnsupportedDecode(
+            f"MLA max_query_len={max_query_len} disagrees with uniform tokens_per_req={tokens_per_req}"
+        )
     # Note: AscendSFAMetadataBuilder unconditionally aliases `pcp_slot_mapping` to
     # `common_attn_metadata.slot_mapping` even when PCP/DCP is disabled (`pcp_size=1`,
     # `dcp_size=1`, `uses_pcp_sharded_layout=False`), so do not treat non-None
@@ -2240,26 +2259,33 @@ def extract_mla_step_metadata(
         raise UnsupportedDecode("MLA MegaKernel does not support PCP/DCP")
     if getattr(mla_meta, "skip_topk", False) or getattr(mla_meta, "index_share_for_mtp_iteration", False):
         raise UnsupportedDecode("MLA MegaKernel does not support skip_topk or MTP index sharing")
+    expected_actual_tokens = int(actual_rows) * tokens_per_req
     num_actual = getattr(mla_meta, "num_actual_tokens", None)
-    if num_actual is not None and int(num_actual) != int(actual_rows):
+    if num_actual is not None and int(num_actual) != expected_actual_tokens:
         raise UnsupportedDecode(
-            f"MLA num_actual_tokens={num_actual} disagrees with single-token actual_rows={actual_rows}"
+            f"MLA num_actual_tokens={num_actual} disagrees with expected tokens={expected_actual_tokens} "
+            f"(actual_rows={actual_rows}, tokens_per_req={tokens_per_req})"
         )
-    allowed_decode_counts = {int(actual_rows)}
-    if max_rows is not None and int(max_rows) >= int(actual_rows):
-        allowed_decode_counts.add(int(max_rows))
     num_decodes = getattr(mla_meta, "num_decodes", None)
     num_decode_tokens = getattr(mla_meta, "num_decode_tokens", None)
     if num_decodes is not None and int(num_decodes) not in allowed_decode_counts:
         raise UnsupportedDecode(
             f"MLA num_decodes={num_decodes} disagrees with actual_rows={actual_rows} / max_rows={max_rows}"
         )
-    if num_decode_tokens is not None and int(num_decode_tokens) not in allowed_decode_counts:
+    if num_decode_tokens is not None and int(num_decode_tokens) not in allowed_decode_token_counts:
         raise UnsupportedDecode(
-            f"MLA num_decode_tokens={num_decode_tokens} disagrees with actual_rows={actual_rows} / max_rows={max_rows}"
+            f"MLA num_decode_tokens={num_decode_tokens} disagrees with actual_rows={actual_rows} / "
+            f"max_rows={max_rows} (tokens_per_req={tokens_per_req})"
         )
-    if num_decodes is not None and num_decode_tokens is not None and int(num_decodes) != int(num_decode_tokens):
-        raise UnsupportedDecode(f"MLA num_decodes={num_decodes} disagrees with num_decode_tokens={num_decode_tokens}")
+    if (
+        num_decodes is not None
+        and num_decode_tokens is not None
+        and int(num_decodes) * tokens_per_req != int(num_decode_tokens)
+    ):
+        raise UnsupportedDecode(
+            f"MLA num_decodes={num_decodes} * tokens_per_req={tokens_per_req} disagrees with "
+            f"num_decode_tokens={num_decode_tokens}"
+        )
     decode_meta = getattr(mla_meta, "decode", None) or mla_meta
     block_table = getattr(decode_meta, "block_table", None)
     if block_table is None:
@@ -2318,15 +2344,15 @@ def extract_mla_step_metadata(
         raise UnsupportedDecode("MLA MegaKernel requires positions tensor")
     if actual_rows < 1 or (max_rows is not None and actual_rows > max_rows):
         raise UnsupportedDecode("MLA active_rows out of range")
-    for name, tensor, expected_ndim in (
-        ("seq_lens", seq_lens, 1),
-        ("slot_mapping", slot_mapping, 1),
-        ("positions", eff_pos, 1),
-        ("idx_slot_mapping", idx_slots, 1),
-        ("idx_tail_slot_mapping", tail_slots, 1),
-        ("block_table", block_table, 2),
-        ("idx_block_table", idx_bt, 2),
-        ("idx_tail_block_table", tail_bt, 2),
+    for name, tensor, expected_ndim, min_rows in (
+        ("seq_lens", seq_lens, 1, actual_rows),
+        ("slot_mapping", slot_mapping, 1, expected_actual_tokens),
+        ("positions", eff_pos, 1, expected_actual_tokens),
+        ("idx_slot_mapping", idx_slots, 1, expected_actual_tokens),
+        ("idx_tail_slot_mapping", tail_slots, 1, expected_actual_tokens),
+        ("block_table", block_table, 2, actual_rows),
+        ("idx_block_table", idx_bt, 2, actual_rows),
+        ("idx_tail_block_table", tail_bt, 2, actual_rows),
     ):
         if (
             tensor.layout != torch.strided
@@ -2342,14 +2368,14 @@ def extract_mla_step_metadata(
             raise UnsupportedDecode(
                 f"MLA {name} must be {expected_ndim}D{suffix}, got ndim={tensor.ndim} shape={tuple(tensor.shape)}"
             )
-        if int(tensor.shape[0]) < actual_rows:
-            raise UnsupportedDecode(f"MLA {name} rows ({tensor.shape[0]}) smaller than actual_rows ({actual_rows})")
+        if int(tensor.shape[0]) < min_rows:
+            raise UnsupportedDecode(f"MLA {name} rows ({tensor.shape[0]}) smaller than required ({min_rows})")
 
     raw_tail_cap = getattr(tail_meta, "block_size", int(idx_tail_cache.shape[1]))
     if isinstance(raw_tail_cap, bool) or not isinstance(raw_tail_cap, int):
         raise UnsupportedDecode(f"MLA tail_ring_cap must be an integer, got {raw_tail_cap!r}")
     tail_ring_cap = int(raw_tail_cap)
-    min_ring_cap = max(4, int(getattr(indexer, "index_kpool", 4)))
+    min_ring_cap = max(4, int(getattr(indexer, "index_kpool", 4))) + (tokens_per_req - 1)
     if tail_ring_cap < min_ring_cap or tail_ring_cap > 0x7FFFFFFF:
         raise UnsupportedDecode(
             f"MLA tail_ring_cap={tail_ring_cap} out of supported int32 range [{min_ring_cap}, 2^31-1]"
@@ -2361,6 +2387,7 @@ def extract_mla_step_metadata(
         )
     return {
         "active_rows": int(actual_rows),
+        "tokens_per_req": int(tokens_per_req),
         "kv_cache": kv_cache,
         "idx_k_cache": idx_k_cache,
         "idx_tail_cache": idx_tail_cache,
@@ -2486,9 +2513,9 @@ class MegaKernelMlaBackend:
         comb: Any,
         produces_direct_next: bool = False,
         reset_status: bool = False,
+        tokens_per_req: int = 1,
     ) -> tuple[Any, Any, Any, Any]:
-        return self.session.run_binding(
-            binding,
+        run_kwargs: dict[str, Any] = dict(
             hidden_states=hidden_states,
             residual=residual,
             post=post,
@@ -2496,6 +2523,9 @@ class MegaKernelMlaBackend:
             copy_outputs_to_bank_padded=produces_direct_next,
             reset_status=reset_status,
         )
+        if tokens_per_req > 1:
+            run_kwargs["tokens_per_req"] = int(tokens_per_req)
+        return self.session.run_binding(binding, **run_kwargs)
 
 
 class MlaDecodeLayerAdapter:
@@ -2567,15 +2597,19 @@ class MlaDecodeLayerAdapter:
                 feeds_direct_next = produces_direct_next or (
                     (not is_final_layer) and ((this.layer_idx + 1) in direct_prev_layers)
                 )
-                out = adapter.backend.forward_layer_graph(
+                tokens_per_req = int(getattr(capture_plan, "tokens_per_req", 1) or 1)
+                graph_kwargs: dict[str, Any] = dict(
                     binding=binding,
                     hidden_states=hidden_states,
                     residual=residual,
                     post=post,
                     comb=comb,
                     produces_direct_next=feeds_direct_next,
-                    reset_status=(getattr(capture_plan, "mla_status_slab_view", None) is None),
+                    reset_status=(getattr(capture_plan, "mla_status_slab_view", None) is None or tokens_per_req > 1),
                 )
+                if tokens_per_req > 1:
+                    graph_kwargs["tokens_per_req"] = tokens_per_req
+                out = adapter.backend.forward_layer_graph(**graph_kwargs)
                 if is_final_layer:
                     out = _finish_final_layer(this, out, hidden_states.device, sync_stream=False)
                 _advance_moe_layer_index(this)

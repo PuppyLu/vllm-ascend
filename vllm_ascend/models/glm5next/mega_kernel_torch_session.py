@@ -937,12 +937,14 @@ class _GeometryBucket:
         max_kv_blocks: int,
         max_idx_blocks: int,
         tail_bt_cols: int,
+        tokens_per_req: int = 1,
     ) -> MlaMetadataGroupBuffers:
         """Return a bucket-scoped shared MLA metadata buffer set, reused across release+recapture."""
         eff_kv = max(1, int(max_kv_blocks))
         eff_idx = max(1, int(max_idx_blocks))
         eff_tail = max(1, int(tail_bt_cols))
-        cache_key = (group_key, eff_kv, eff_idx, eff_tail)
+        eff_tpr = max(1, int(tokens_per_req))
+        cache_key = (group_key, eff_kv, eff_idx, eff_tail, eff_tpr)
         bufs = self.mla_meta_groups.get(cache_key)
         if bufs is None:
             from vllm_ascend.models.glm5next.mega_kernel_mla_session import MlaMetadataGroupBuffers
@@ -953,6 +955,7 @@ class _GeometryBucket:
                 max_idx_blocks=eff_idx,
                 tail_bt_cols=eff_tail,
                 device=self.device,
+                tokens_per_req=eff_tpr,
             )
             self.mla_meta_groups[cache_key] = bufs
         return bufs

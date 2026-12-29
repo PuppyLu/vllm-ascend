@@ -229,6 +229,12 @@ class MlaMetadataGroupBuffers:
     last_kv_bt_cols: int = 0
     last_idx_bt_cols: int = 0
     last_tail_bt_cols: int = 0
+    tokens_per_req: int = 1
+    spec_slot_mapping_buf: torch.Tensor | None = None
+    spec_seq_lens_buf: torch.Tensor | None = None
+    spec_positions_buf: torch.Tensor | None = None
+    spec_idx_slot_mapping_buf: torch.Tensor | None = None
+    spec_idx_tail_slot_mapping_buf: torch.Tensor | None = None
 
     @classmethod
     def allocate(
@@ -239,12 +245,19 @@ class MlaMetadataGroupBuffers:
         max_idx_blocks: int,
         tail_bt_cols: int,
         device: Any,
+        tokens_per_req: int = 1,
     ) -> MlaMetadataGroupBuffers:
         eff_rows = int(rows)
         eff_kv = max(1, int(max_kv_blocks))
         eff_idx = max(1, int(max_idx_blocks))
         eff_tail = max(1, int(tail_bt_cols))
+        eff_tpr = max(1, int(tokens_per_req))
         with torch.inference_mode(False):
+            spec_slots = aligned_empty((eff_tpr, eff_rows), torch.int64, device).fill_(-1) if eff_tpr > 1 else None
+            spec_seqs = aligned_empty((eff_tpr, eff_rows), torch.int32, device).zero_() if eff_tpr > 1 else None
+            spec_pos = aligned_empty((eff_tpr, eff_rows), torch.int32, device).zero_() if eff_tpr > 1 else None
+            spec_idx_slots = aligned_empty((eff_tpr, eff_rows), torch.int64, device).fill_(-1) if eff_tpr > 1 else None
+            spec_tail_slots = aligned_empty((eff_tpr, eff_rows), torch.int64, device).fill_(-1) if eff_tpr > 1 else None
             return cls(
                 rows=eff_rows,
                 row_valid_buf=aligned_empty((eff_rows,), torch.int32, device).zero_(),
@@ -262,6 +275,12 @@ class MlaMetadataGroupBuffers:
                 last_kv_bt_cols=0,
                 last_idx_bt_cols=0,
                 last_tail_bt_cols=0,
+                tokens_per_req=eff_tpr,
+                spec_slot_mapping_buf=spec_slots,
+                spec_seq_lens_buf=spec_seqs,
+                spec_positions_buf=spec_pos,
+                spec_idx_slot_mapping_buf=spec_idx_slots,
+                spec_idx_tail_slot_mapping_buf=spec_tail_slots,
             )
 
     def set_inactive_rows(self) -> None:
@@ -271,6 +290,16 @@ class MlaMetadataGroupBuffers:
         self.idx_tail_slot_mapping_buf.fill_(-1)
         self.seq_lens_buf.zero_()
         self.positions_buf.zero_()
+        if self.spec_slot_mapping_buf is not None:
+            self.spec_slot_mapping_buf.fill_(-1)
+        if self.spec_idx_slot_mapping_buf is not None:
+            self.spec_idx_slot_mapping_buf.fill_(-1)
+        if self.spec_idx_tail_slot_mapping_buf is not None:
+            self.spec_idx_tail_slot_mapping_buf.fill_(-1)
+        if self.spec_seq_lens_buf is not None:
+            self.spec_seq_lens_buf.zero_()
+        if self.spec_positions_buf is not None:
+            self.spec_positions_buf.zero_()
         if self.last_active_rows < 0:
             self.block_table_buf.fill_(-1)
             self.idx_block_table_buf.fill_(-1)
@@ -326,6 +355,12 @@ class MlaGeometryBinding:
     last_kv_bt_cols: int = 0
     last_idx_bt_cols: int = 0
     last_tail_bt_cols: int = 0
+    spec_slot_mapping_buf: torch.Tensor | None = None
+    spec_seq_lens_buf: torch.Tensor | None = None
+    spec_positions_buf: torch.Tensor | None = None
+    spec_idx_slot_mapping_buf: torch.Tensor | None = None
+    spec_idx_tail_slot_mapping_buf: torch.Tensor | None = None
+    spec_status_bufs: dict[int, torch.Tensor] | None = None
 
 
 class MegaKernelMlaTorchSession:
@@ -449,11 +484,15 @@ class MegaKernelMlaTorchSession:
         direct_prev_bank: _OutputBank | None = None,
         total_layers_hint: int = 12,
         shared_meta_bufs: MlaMetadataGroupBuffers | None = None,
+        tokens_per_req: int = 1,
     ) -> MlaGeometryBinding:
         if self._closed or self._failed:
             raise RuntimeError("MLA MC2 session is closed or failed")
+        if isinstance(tokens_per_req, bool) or not isinstance(tokens_per_req, int) or tokens_per_req < 1:
+            raise ValueError(f"MLA tokens_per_req must be a positive integer, got {tokens_per_req!r}")
+        eff_tpr = int(tokens_per_req)
         c = self.config
-        min_ring_cap = max(4, int(c.index_kpool))
+        min_ring_cap = max(4, int(c.index_kpool)) + (eff_tpr - 1)
         stream_ptr = int(stream.npu_stream) if hasattr(stream, "npu_stream") else 0
         # If real vLLM tail_cache has page-padded stride(0) > shape[1] * 256, verify physical
         # storage span first, then expose a zero-copy contiguous [num_blocks, page_rows, 256] view.
@@ -522,6 +561,7 @@ class MegaKernelMlaTorchSession:
                 or int(shared_meta_bufs.block_table_buf.shape[1]) < eff_kv_blocks
                 or int(shared_meta_bufs.idx_block_table_buf.shape[1]) < eff_idx_blocks
                 or int(shared_meta_bufs.idx_tail_block_table_buf.shape[1]) != eff_tail_cols
+                or int(getattr(shared_meta_bufs, "tokens_per_req", 1)) != eff_tpr
             ):
                 raise ValueError("shared_meta_bufs geometry disagrees with MLA ensure_geometry request")
         kv_ptr = int(kv_cache.data_ptr()) if kv_cache is not None else 0
@@ -554,6 +594,7 @@ class MegaKernelMlaTorchSession:
             eff_idx_blocks,
             eff_tail_cols,
             shared_meta_id,
+            eff_tpr,
         )
         with self._lock:
             existing = self._bindings.get(key)
@@ -616,7 +657,11 @@ class MegaKernelMlaTorchSession:
                     max_idx_blocks=eff_idx_blocks,
                     tail_bt_cols=eff_tail_cols,
                     device=dev,
+                    tokens_per_req=eff_tpr,
                 )
+            )
+            spec_status_bufs = (
+                {eff_tpr: aligned_empty((eff_tpr, 8), torch.int32, dev).fill_(-(2**31))} if eff_tpr > 1 else None
             )
             row_valid_buf = meta_src.row_valid_buf
             block_table_buf = meta_src.block_table_buf
@@ -704,6 +749,12 @@ class MegaKernelMlaTorchSession:
                 tail_ring_cap=eff_ring_cap,
                 tail_page_rows=eff_page_rows,
                 shared_meta_bufs=shared_meta_bufs,
+                spec_slot_mapping_buf=meta_src.spec_slot_mapping_buf,
+                spec_seq_lens_buf=meta_src.spec_seq_lens_buf,
+                spec_positions_buf=meta_src.spec_positions_buf,
+                spec_idx_slot_mapping_buf=meta_src.spec_idx_slot_mapping_buf,
+                spec_idx_tail_slot_mapping_buf=meta_src.spec_idx_tail_slot_mapping_buf,
+                spec_status_bufs=spec_status_bufs,
             )
             self._bindings[key] = binding
             return binding
@@ -722,6 +773,7 @@ class MegaKernelMlaTorchSession:
         idx_tail_slot_mapping: torch.Tensor | None = None,
         idx_tail_block_table: torch.Tensor | None = None,
         tail_ring_cap: int | None = None,
+        tokens_per_req: int = 1,
     ) -> None:
         """Stage per-step dynamic metadata into static NPU pointers before FULL_GRAPH replay.
 
@@ -732,8 +784,11 @@ class MegaKernelMlaTorchSession:
         rows = binding.rows
         if isinstance(active_rows, bool) or not isinstance(active_rows, int) or not 0 <= active_rows <= rows:
             raise ValueError(f"MLA active_rows ({active_rows!r}) out of range [0, {rows}]")
+        if isinstance(tokens_per_req, bool) or not isinstance(tokens_per_req, int) or tokens_per_req < 1:
+            raise ValueError(f"MLA tokens_per_req ({tokens_per_req!r}) must be a positive integer")
         n = active_rows
-        min_ring_cap = max(4, int(self.config.index_kpool))
+        tpr = int(tokens_per_req)
+        min_ring_cap = max(4, int(self.config.index_kpool)) + (tpr - 1)
         if tail_ring_cap is not None:
             if (
                 isinstance(tail_ring_cap, bool)
@@ -748,17 +803,32 @@ class MegaKernelMlaTorchSession:
                 raise ValueError(
                     f"MLA tail_ring_cap ({tail_ring_cap}) disagrees with bound tail_ring_cap ({binding.tail_ring_cap})"
                 )
+        if tpr > 1:
+            spec_bufs = (
+                binding.spec_slot_mapping_buf,
+                binding.spec_seq_lens_buf,
+                binding.spec_positions_buf,
+                binding.spec_idx_slot_mapping_buf,
+                binding.spec_idx_tail_slot_mapping_buf,
+            )
+            if any(b is None or tuple(b.shape) != (tpr, rows) for b in spec_bufs):
+                raise ValueError(
+                    f"MLA binding lacks static ({tpr}, {rows}) speculative metadata buffers for tokens_per_req={tpr}"
+                )
         # Validate all incoming 1D/2D tensor shapes upfront before mutating any static buffer.
         if n > 0:
-            for vec_name, vec in (
-                ("slot_mapping", slot_mapping),
-                ("seq_lens", seq_lens),
-                ("positions", positions),
-                ("idx_slot_mapping", idx_slot_mapping),
-                ("idx_tail_slot_mapping", idx_tail_slot_mapping),
+            req_tokens = n * tpr
+            for vec_name, vec, min_len in (
+                ("slot_mapping", slot_mapping, req_tokens),
+                ("seq_lens", seq_lens, n),
+                ("positions", positions, req_tokens),
+                ("idx_slot_mapping", idx_slot_mapping, req_tokens),
+                ("idx_tail_slot_mapping", idx_tail_slot_mapping, req_tokens),
             ):
-                if vec is not None and (vec.ndim != 1 or int(vec.shape[0]) < n):
-                    raise ValueError(f"MLA {vec_name} must be 1D with at least {n} rows, got shape={tuple(vec.shape)}")
+                if vec is not None and (vec.ndim != 1 or int(vec.shape[0]) < min_len):
+                    raise ValueError(
+                        f"MLA {vec_name} must be 1D with at least {min_len} elements, got shape={tuple(vec.shape)}"
+                    )
             for tbl_name, dst_tbl, src_tbl, allow_2_1 in (
                 ("block_table", binding.block_table_buf, block_table, False),
                 ("idx_block_table", binding.idx_block_table_buf, idx_block_table, False),
@@ -831,12 +901,71 @@ class MegaKernelMlaTorchSession:
                 elif n < prev_n:
                     dst[n:prev_n].zero_() if pad_val == 0 else dst[n:prev_n].fill_(pad_val)
 
-            _stage_1d(binding.slot_mapping_buf, slot_mapping, torch.int64, -1)
-            _stage_1d(binding.seq_lens_buf, seq_lens, torch.int32, 0)
-            _stage_1d(binding.positions_buf, positions, torch.int32, 0)
+            def _stage_spec_1d(
+                dst: torch.Tensor | None, src: torch.Tensor | None, dtype: torch.dtype, pad_val: int
+            ) -> None:
+                if dst is None:
+                    return
+                if not is_shared or src is None:
+                    dst.zero_() if pad_val == 0 else dst.fill_(pad_val)
+                    if src is not None and n > 0:
+                        for t in range(tpr):
+                            s_t = src[t : n * tpr : tpr]
+                            dst[t, :n].copy_(s_t if s_t.dtype == dtype else s_t.to(dtype))
+                    return
+                if n > 0:
+                    for t in range(tpr):
+                        s_t = src[t : n * tpr : tpr]
+                        dst[t, :n].copy_(s_t if s_t.dtype == dtype else s_t.to(dtype))
+                if prev_n < 0:
+                    if n < rows:
+                        dst[:, n:].zero_() if pad_val == 0 else dst[:, n:].fill_(pad_val)
+                elif n < prev_n:
+                    dst[:, n:prev_n].zero_() if pad_val == 0 else dst[:, n:prev_n].fill_(pad_val)
+
+            def _stage_spec_seq_lens(dst: torch.Tensor | None, src: torch.Tensor | None) -> None:
+                if dst is None:
+                    return
+                if not is_shared or src is None:
+                    dst.zero_()
+                    if src is not None and n > 0:
+                        base = src[:n]
+                        base_i32 = base if base.dtype == torch.int32 else base.to(torch.int32)
+                        for t in range(tpr):
+                            dst_t = dst[t, :n]
+                            dst_t.copy_(base_i32)
+                            delta = (tpr - 1) - t
+                            if delta > 0:
+                                dst_t.sub_(delta)
+                    return
+                if n > 0:
+                    base = src[:n]
+                    base_i32 = base if base.dtype == torch.int32 else base.to(torch.int32)
+                    for t in range(tpr):
+                        dst_t = dst[t, :n]
+                        dst_t.copy_(base_i32)
+                        delta = (tpr - 1) - t
+                        if delta > 0:
+                            dst_t.sub_(delta)
+                if prev_n < 0:
+                    if n < rows:
+                        dst[:, n:].zero_()
+                elif n < prev_n:
+                    dst[:, n:prev_n].zero_()
+
+            if tpr == 1:
+                _stage_1d(binding.slot_mapping_buf, slot_mapping, torch.int64, -1)
+                _stage_1d(binding.seq_lens_buf, seq_lens, torch.int32, 0)
+                _stage_1d(binding.positions_buf, positions, torch.int32, 0)
+                _stage_1d(binding.idx_slot_mapping_buf, idx_slot_mapping, torch.int64, -1)
+                _stage_1d(binding.idx_tail_slot_mapping_buf, idx_tail_slot_mapping, torch.int64, -1)
+            else:
+                _stage_spec_1d(binding.spec_slot_mapping_buf, slot_mapping, torch.int64, -1)
+                _stage_spec_seq_lens(binding.spec_seq_lens_buf, seq_lens)
+                _stage_spec_1d(binding.spec_positions_buf, positions, torch.int32, 0)
+                _stage_spec_1d(binding.spec_idx_slot_mapping_buf, idx_slot_mapping, torch.int64, -1)
+                _stage_spec_1d(binding.spec_idx_tail_slot_mapping_buf, idx_tail_slot_mapping, torch.int64, -1)
             state.last_kv_bt_cols = _stage_2d_opt(binding.block_table_buf, block_table, prev_n, state.last_kv_bt_cols)
-            _stage_1d(binding.idx_slot_mapping_buf, idx_slot_mapping, torch.int64, -1)
-            _stage_1d(binding.idx_tail_slot_mapping_buf, idx_tail_slot_mapping, torch.int64, -1)
             state.last_idx_bt_cols = _stage_2d_opt(
                 binding.idx_block_table_buf, idx_block_table, prev_n, state.last_idx_bt_cols
             )
@@ -913,11 +1042,78 @@ class MegaKernelMlaTorchSession:
         comb: torch.Tensor | None = None,
         copy_outputs_to_bank_padded: bool = False,
         reset_status: bool = False,
+        tokens_per_req: int = 1,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """Launch MegakernelMhcMlaMoe on pinned static buffers (graph-capturable, 0 syncs)."""
         if self._closed or self._failed:
             raise RuntimeError("MLA MC2 session is closed or failed")
+        if isinstance(tokens_per_req, bool) or not isinstance(tokens_per_req, int) or tokens_per_req < 1:
+            raise ValueError(f"MLA tokens_per_req must be a positive integer, got {tokens_per_req!r}")
         c = self.config
+        if tokens_per_req > 1:
+            if not c.enable_mhc or binding.bank is None:
+                raise ValueError("MLA speculative unrolling requires backbone mHC binding with ping-pong output bank")
+            if binding.prepared_handle is None:
+                raise RuntimeError("MegaKernelMlaTorchSession requires repeatable prepared executor")
+            if self.capture_routes:
+                raise ValueError("diagnostic route capture requires tokens_per_req == 1")
+            if (
+                binding.spec_slot_mapping_buf is None
+                or binding.spec_seq_lens_buf is None
+                or binding.spec_positions_buf is None
+                or binding.spec_idx_slot_mapping_buf is None
+                or binding.spec_idx_tail_slot_mapping_buf is None
+                or binding.slot_mapping_buf is None
+                or binding.seq_lens_buf is None
+                or binding.positions_buf is None
+                or binding.idx_slot_mapping_buf is None
+                or binding.idx_tail_slot_mapping_buf is None
+                or binding.post_h_post_buf is None
+                or binding.post_h_res_buf is None
+            ):
+                raise ValueError("MLA speculative unrolling requires pinned spec metadata and mHC buffers")
+            if hidden_states is None or residual is None or post is None or comb is None:
+                raise ValueError("MLA speculative unrolling requires hidden_states, residual, post, and comb")
+            rows = binding.rows
+            tpr = int(tokens_per_req)
+            total_tokens = rows * tpr
+            hidden_3d = hidden_states.reshape(rows, tpr, 4096)
+            res_4d = residual.reshape(rows, tpr, 4, 4096)
+            post_4d = post.reshape(rows, tpr, 4, 1)
+            comb_4d = comb.reshape(rows, tpr, 4, 4)
+            spec_out = binding.bank.get_spec_outputs(tpr)
+            if binding.spec_status_bufs is None:
+                binding.spec_status_bufs = {}
+            spec_status = binding.spec_status_bufs.get(tpr)
+            if spec_status is None:
+                with torch.inference_mode(False):
+                    spec_status = aligned_empty((tpr, 8), torch.int32, self.pool.device).fill_(-(2**31))
+                binding.spec_status_bufs[tpr] = spec_status
+            for t in range(tpr):
+                binding.slot_mapping_buf.copy_(binding.spec_slot_mapping_buf[t])
+                binding.seq_lens_buf.copy_(binding.spec_seq_lens_buf[t])
+                binding.positions_buf.copy_(binding.spec_positions_buf[t])
+                binding.idx_slot_mapping_buf.copy_(binding.spec_idx_slot_mapping_buf[t])
+                binding.idx_tail_slot_mapping_buf.copy_(binding.spec_idx_tail_slot_mapping_buf[t])
+                _stage_input(binding.x_buf, hidden_3d[:, t])
+                _stage_input(binding.residual_buf, res_4d[:, t])
+                _stage_input(binding.post_h_post_buf, post_4d[:, t])
+                _stage_input(binding.post_h_res_buf, comb_4d[:, t])
+                binding.outputs[6].fill_(-(2**31))
+                binding.prepared_handle.run()
+                spec_status[t].copy_(binding.outputs[6])
+                spec_out.hidden[:, t].copy_(binding.outputs[0])
+                spec_out.residual[:, t].copy_(binding.outputs[1])
+                spec_out.post[:, t].copy_(binding.outputs[2])
+                spec_out.comb[:, t].copy_(binding.outputs[3])
+            self.last_route_ids = None
+            self.last_route_weights = None
+            return (
+                spec_out.hidden.view(total_tokens, 4096),
+                spec_out.residual.view(total_tokens, 4, 4096),
+                spec_out.post.view(total_tokens, 4, 1),
+                spec_out.comb.view(total_tokens, 4, 4),
+            )
         if binding.direct_prev_bank is not None and c.enable_mhc:
             # Direct link from upstream KDA/MLA _OutputBank: x_buf/residual_buf are already zero-copy
             # aliases of direct_prev_bank[37]/[15], so NEVER overwrite them from custom-op stub args!

@@ -4708,11 +4708,12 @@ def test_sprint1_key31_zero_unroll_full_graph_t234_and_fallback():
     )
 
     class _RecordingHandle:
-        def __init__(self, inputs, outputs, int_attrs, is_mla: bool):
+        def __init__(self, inputs, outputs, int_attrs, is_mla: bool, propagation_rounds: int = 1):
             self.inputs = inputs
             self.outputs = outputs
             self.int_attrs = list(int_attrs)
             self.is_mla = is_mla
+            self.propagation_rounds = int(propagation_rounds)
             self.run_count = 0
             self._ws = torch.empty((4096,), dtype=torch.uint8, device=dev)
 
@@ -4730,6 +4731,33 @@ def test_sprint1_key31_zero_unroll_full_graph_t234_and_fallback():
             else:
                 self.outputs[37].copy_(self.inputs[5])  # post_h_out -> y
                 self.outputs[15].view_as(self.inputs[0]).copy_(self.inputs[0])  # x -> ffn_residual
+                # Simulate exact KDA Key-31 in-UB T-step conv_state / recurrent_state progression!
+                t_batch = (
+                    self.propagation_rounds >> _ABI.KDA_PROP_ROUNDS_TBATCH_SHIFT
+                ) & _ABI.KDA_PROP_ROUNDS_TBATCH_MASK
+                if t_batch > 1:
+                    conv_st = self.inputs[10]  # [M, 3, D]
+                    rec_st = self.inputs[12]  # [M, H, 128, 128]
+                    st_idx = self.inputs[14]  # [M, 2]
+                    num_reqs = int(st_idx.shape[0]) // t_batch
+                    for b in range(num_reqs):
+                        m0 = b * t_batch
+                        c0 = int(st_idx[m0, 0].item())
+                        r0 = int(st_idx[m0, 1].item())
+                        if c0 < 0 or r0 < 0:
+                            continue
+                        hist = conv_st[c0].clone()  # [3, D] = [h0, h1, h2]
+                        init_rec = rec_st[r0].clone()
+                        taps = [hist[0], hist[1], hist[2]] + [
+                            torch.full_like(hist[0], float(100 + b * 10 + t)) for t in range(t_batch)
+                        ]
+                        for t in range(t_batch):
+                            ct = int(st_idx[m0 + t, 0].item())
+                            rt = int(st_idx[m0 + t, 1].item())
+                            conv_st[ct, 0].copy_(taps[t + 1])
+                            conv_st[ct, 1].copy_(taps[t + 2])
+                            conv_st[ct, 2].copy_(taps[t + 3])
+                            rec_st[rt].copy_(init_rec + float(t + 1))
                 for sidx in _ABI.STATUS_OUTPUT_INDICES:
                     self.outputs[sidx].zero_()
 
@@ -4781,7 +4809,8 @@ def test_sprint1_key31_zero_unroll_full_graph_t234_and_fallback():
         )
 
         def _prep_kda(inp, out, int_attrs, float_attrs, *comm):
-            h = _RecordingHandle(inp, out, int_attrs, is_mla=False)
+            prop_rounds = int(comm[5]) if len(comm) >= 6 else 1
+            h = _RecordingHandle(inp, out, int_attrs, is_mla=False, propagation_rounds=prop_rounds)
             handles_out.append((layer_idx, h))
             return h
 
@@ -4947,8 +4976,11 @@ def test_sprint1_key31_zero_unroll_full_graph_t234_and_fallback():
             plan = ctrl.prepare_capture_plan(desc, types.SimpleNamespace(npu_stream=801))
         assert plan is not None
         assert plan.tbatch_fusion is True
+        assert plan.kda_tbatch_fusion is True
+        assert plan.mla_tbatch_fusion is True
         assert plan.is_single_launch_plan is True
-        assert plan.direct_live_ssm is True
+        # KDA Key-31 uses rollback-safe provisional [M] state + batched commit (handles any accepted[b] in 1..T).
+        assert plan.direct_live_ssm is False
         # Zero-copy inter-layer direct_prev links unlocked for ALL consecutive layers (0->1 and 1->2)!
         assert plan.direct_prev_layers == frozenset({1, 2})
         # Unified single-launch status slabs unlocked!
@@ -4956,14 +4988,21 @@ def test_sprint1_key31_zero_unroll_full_graph_t234_and_fallback():
         assert plan.mla_status_slab_view is not None and int(plan.mla_status_slab_view.numel()) == 8
         # Compact mHC exit unlocked on exit KDA layer 2!
         assert plan.layer_bindings[2].compact_mhc_exit is True
-        # Key-31 ABI verification: KDA has 48 inputs & 10 int_attrs[-1]==T;
+        # Key-31 ABI verification:
+        # KDA matches wt-kda-key31-nb exact 45-input / 50-output / 9-int-attr ABI with tBatch in prop_rounds[20:22]!
         # MLA matches wt-mtp-ops exact 51-input / 7-output / 16-int-attr ABI with int_attrs[0] == 1 | (T << 4)!
+        base_prop = _COLLECTIVES.admission_control(1, 16, True, routed_moe_tp=True)
+        expected_prop = _ABI.pack_kda_propagation_rounds(base_prop, tokens_per_req=tpr)
+        assert expected_prop == (base_prop | (tpr << 20))
         assert len(kda_handles) == 2
         for _, kh in kda_handles:
-            assert len(kh.inputs) == 48
-            assert len(kh.int_attrs) == 10 and kh.int_attrs[-1] == tpr
-            assert kh.inputs[45] is not None and tuple(kh.inputs[45].shape) == (B, tpr)  # spec_rec_slots
-            assert kh.inputs[46] is not None and tuple(kh.inputs[46].shape) == (B,)  # conv_offsets
+            assert len(kh.inputs) == 45
+            assert len(kh.outputs) == 50
+            assert len(kh.int_attrs) == 9
+            assert kh.propagation_rounds == expected_prop
+            assert tuple(kh.inputs[10].shape) == (M, 3, 384)  # prov_conv [M, 3, 384*H]
+            assert tuple(kh.inputs[12].shape) == (M, 1, 128, 128)  # prov_rec [M, H, 128, 128]
+            assert tuple(kh.inputs[14].shape) == (M, 2)  # state_indices [M, 2]
         assert len(mla_handles) == 1
         assert len(mla_handles[0][1].inputs) == 51
         assert len(mla_handles[0][1].outputs) == 7
@@ -4981,6 +5020,23 @@ def test_sprint1_key31_zero_unroll_full_graph_t234_and_fallback():
         assert mb.x_buf.data_ptr() == plan.layer_bindings[0].bank.non_status[37].data_ptr()
         assert plan.layer_bindings[2].input_list[0].data_ptr() == mb.bank.non_status[15].data_ptr()
 
+        # Seed distinct non-zero conv_state & recurrent_state to verify rollback-safe gather & commit!
+        spec_rec_slots_t = torch.arange(1, 1 + 3 * tpr, dtype=torch.int64).view(3, tpr)
+        conv_offsets_t = torch.tensor([0, 1, tpr - 1], dtype=torch.int64)
+        rec_init_slots_t = spec_rec_slots_t.gather(1, conv_offsets_t.unsqueeze(1)).squeeze(1)
+        kda0_conv, kda0_rec = kda0.self_attn.kv_cache
+        kda2_conv, kda2_rec = kda2.self_attn.kv_cache
+        for b_idx, c_slot in enumerate((2, 5, 7)):
+            r_init_slot = int(rec_init_slots_t[b_idx].item())
+            for tap in range(2 + tpr):
+                kda0_conv[c_slot, tap].fill_(float(10 * b_idx + tap))
+                kda2_conv[c_slot, tap].fill_(float(10 * b_idx + tap))
+            kda0_rec[r_init_slot].fill_(float(50 + b_idx))
+            kda2_rec[r_init_slot].fill_(float(50 + b_idx))
+        # Guard an unused slot (slot 15) to verify padded row 3 never mutates live cache!
+        kda0_conv[15].fill_(-7.0)
+        kda0_rec[15].fill_(-9.0)
+
         # Stage replay metadata & run all 3 layers via adapters -> assert SINGLE launch (run_count == 1) per layer!
         a0 = _ADAPTER.DecodeLayerAdapter(kda0_be, lambda *a: False, lambda: "full_graph", lambda _l: False)
         a1 = MlaDecodeLayerAdapter(mla1_be, decode_evidence=lambda _l: False)
@@ -4990,21 +5046,38 @@ def test_sprint1_key31_zero_unroll_full_graph_t234_and_fallback():
         a2.install(kda2, use_custom_op=False, graph_controller=ctrl)
 
         mla_meta = _ADAPTER.extract_mla_step_metadata(mla1, md, pos, actual_rows=3, max_rows=B, tokens_per_req=tpr)
-        kda_dec = types.SimpleNamespace(
+        kda0_dec = types.SimpleNamespace(
             is_mla=False,
             actual_rows=3,
             rows=B,
+            conv_state=kda0_conv,
+            recurrent_state=kda0_rec,
+            conv_writeback=None,
             conv_slots_i64=torch.tensor([2, 5, 7], dtype=torch.int64),
-            recurrent_slots_i64=torch.tensor([1, 4, 6], dtype=torch.int64),
-            conv_offsets_i64=torch.tensor([0, 1, tpr - 1], dtype=torch.int64),
-            spec_rec_slots_i64=torch.arange(1, 1 + 3 * tpr, dtype=torch.int64).view(3, tpr),
+            recurrent_slots_i64=rec_init_slots_t,
+            conv_offsets_i64=conv_offsets_t,
+            spec_rec_slots_i64=spec_rec_slots_t,
+            conv_cap=16,
+            rec_cap=16,
+        )
+        kda2_dec = types.SimpleNamespace(
+            is_mla=False,
+            actual_rows=3,
+            rows=B,
+            conv_state=kda2_conv,
+            recurrent_state=kda2_rec,
+            conv_writeback=None,
+            conv_slots_i64=torch.tensor([2, 5, 7], dtype=torch.int64),
+            recurrent_slots_i64=rec_init_slots_t,
+            conv_offsets_i64=conv_offsets_t,
+            spec_rec_slots_i64=spec_rec_slots_t,
             conv_cap=16,
             rec_cap=16,
         )
         per_layer_dec = [
-            (kda0, kda_dec),
+            (kda0, kda0_dec),
             (mla1, types.SimpleNamespace(is_mla=True, mla_meta=mla_meta, actual_rows=3, rows=B, tokens_per_req=tpr)),
-            (kda2, kda_dec),
+            (kda2, kda2_dec),
         ]
         ctrl._stage_replay_buffers(plan, per_layer_dec)
         # Verify Key-31 flat causal seq_lens with short-prompt clamp>=1 and pad=0!
@@ -5015,11 +5088,10 @@ def test_sprint1_key31_zero_unroll_full_graph_t234_and_fallback():
         expected_flat_seqs.extend([0] * tpr)
         assert mb.seq_lens_buf.tolist() == expected_flat_seqs
         assert mb.row_valid_buf.tolist() == [1] * (3 * tpr) + [0] * tpr
-        # Verify direct_live_ssm Key-31 slot buffers staged with -1 pad on row 3!
-        sb0 = plan.slot_buffers_for(0)
-        assert sb0.state_indices_i32 is not None and sb0.state_indices_i32[3].tolist() == [-1, -1]
-        assert sb0.spec_rec_slots_i32 is not None and sb0.spec_rec_slots_i32[3].tolist() == [-1] * tpr
-        assert sb0.conv_offsets_i32 is not None and sb0.conv_offsets_i32.tolist() == [0, 1, tpr - 1, 0]
+        # Verify bucket shared state_indices [M, 2] has [0..3*T-1] active and [3*T..M-1] padded with -1!
+        si_m = plan.bucket.shared_inputs["state_indices"]
+        assert si_m[: 3 * tpr].tolist() == [[i, i] for i in range(3 * tpr)]
+        assert si_m[3 * tpr :].tolist() == [[-1, -1]] * tpr
 
         tok = ctrl._active_capture_plan.set(plan)
         try:
@@ -5036,17 +5108,25 @@ def test_sprint1_key31_zero_unroll_full_graph_t234_and_fallback():
         assert mla_handles[0][1].run_count == 1
         assert kda_handles[1][1].run_count == 1
 
-        # Step 1 commit -> passes & sets verified_once=True; Step 2+ -> ZERO Gloo all_reduce!
-        with patch.object(_GRAPH.dist, "all_reduce", lambda *a, **k: None):
+        # Commit replay -> verify status check + exact committed conv_state (2+T taps) & spec_rec_slots!
+        with (
+            patch.object(_GRAPH.dist, "all_reduce", lambda *a, **k: None),
+            patch.object(torch.distributed, "all_reduce", lambda *a, **k: None),
+        ):
             ctrl._commit_replay(plan, per_layer_dec)
         assert plan.verified_once is True
-        with patch.object(
-            _GRAPH.dist,
-            "all_reduce",
-            side_effect=AssertionError("steady-state Key-31 fast replay must not call dist.all_reduce"),
-        ):
-            ctrl._stage_replay_buffers(plan, per_layer_dec)
-            ctrl._commit_replay(plan, per_layer_dec)
+        for b_idx, (c_slot, off) in enumerate(((2, 0), (5, 1), (7, tpr - 1))):
+            # conv_state[c_slot] must be [h1, h2, tok0, tok1, ..., tok_{T-1}] where h1=10*b+off+1, h2=10*b+off+2
+            expected_taps = [float(10 * b_idx + off + 1), float(10 * b_idx + off + 2)] + [
+                float(100 + b_idx * 10 + t) for t in range(tpr)
+            ]
+            actual_taps = [float(kda0_conv[c_slot, tap, 0].item()) for tap in range(2 + tpr)]
+            assert actual_taps == expected_taps, f"tpr={tpr} b={b_idx}: {actual_taps} != {expected_taps}"
+            for t in range(tpr):
+                r_slot = int(spec_rec_slots_t[b_idx, t].item())
+                assert float(kda0_rec[r_slot, 0, 0, 0].item()) == float(50 + b_idx + t + 1)
+        assert float(kda0_conv[15, 0, 0].item()) == -7.0
+        assert float(kda0_rec[15, 0, 0, 0].item()) == -9.0
 
         # Verify Mode-B checkpoint_replay commit hook dispatches across KDA layers (no-op in Mode-A)
         assert ctrl.commit_checkpoint_replay(plan, torch.ones((B,), dtype=torch.int32), commit_fn=lambda *a: None) == 0
@@ -5162,6 +5242,37 @@ def test_sprint1_key31_zero_unroll_full_graph_t234_and_fallback():
         _ABI.pack_mla_mode_attr(1, skip_topk=True, export_topk=True)
     with pytest.raises(ValueError, match="tokens_per_req"):
         _ABI.pack_mla_mode_attr(1, tokens_per_req=5)
+
+    # Probe loader on exact wt-kda-key31-nb lightning_glm_kda_moe.py surface (repeatable executor, no supports_tbatch)
+    ops_kda_mod = types.ModuleType("wt_kda_key31_ext")
+    ops_kda_mod.supports_repeatable_executor = lambda: True  # type: ignore[attr-defined]
+    ops_kda_mod.supports_strided_live_ssm = lambda: True  # type: ignore[attr-defined]
+    ops_kda_mod.prepare_lightning_glm_kda_moe = lambda *a, **k: None  # type: ignore[attr-defined]
+    ops_kda_mod.lightning_glm_kda_moe_out = lambda *a, **k: a[1]  # type: ignore[attr-defined]
+    prev_kda_tbatch = _SESSION._MC2_EXTENSION_SUPPORTS_TBATCH
+    try:
+        fake_kda_ns = types.SimpleNamespace(lightning_glm_kda_moe_out=ops_kda_mod.lightning_glm_kda_moe_out)
+        with (
+            patch.dict(
+                sys.modules,
+                {"cann_ops_transformer_custom.ops.glm.lightning_glm_kda_moe.lightning_glm_kda_moe": ops_kda_mod},
+            ),
+            patch.object(torch.ops, "cann_ops_transformer", fake_kda_ns, create=True),
+        ):
+            _SESSION.load_torch_mc2_extension(load_module=False)
+        assert _SESSION.mc2_extension_supports_tbatch() is True
+        ops_kda_mod.supports_tbatch_fusion = lambda: False  # type: ignore[attr-defined]
+        with (
+            patch.dict(
+                sys.modules,
+                {"cann_ops_transformer_custom.ops.glm.lightning_glm_kda_moe.lightning_glm_kda_moe": ops_kda_mod},
+            ),
+            patch.object(torch.ops, "cann_ops_transformer", fake_kda_ns, create=True),
+        ):
+            _SESSION.load_torch_mc2_extension(load_module=False)
+        assert _SESSION.mc2_extension_supports_tbatch() is False
+    finally:
+        _SESSION._MC2_EXTENSION_SUPPORTS_TBATCH = prev_kda_tbatch
 
     # Probe loader on exact wt-mtp-ops lightning_glm_mla_moe.py surface (16 int_attrs, 7 float_attrs)
     ops_mla_mod = types.ModuleType("wt_mtp_ops_mla_ext")
@@ -5379,6 +5490,48 @@ def test_sprint1_key31_zero_unroll_full_graph_t234_and_fallback():
     assert hyb_kda_handles[0][1].run_count == tpr_hyb
     assert hyb_mla_handles[0][1].run_count == 1
     assert hyb_kda_handles[1][1].run_count == tpr_hyb
+    # Verify v0.36.0 1-arg create_forward_fn(desc) without positional warmup succeeds!
+    seen_capture_plans: list[Any] = []
+    wrapped_v036 = ctrl_hyb._wrap_create_forward_fn(
+        types.SimpleNamespace(),
+        lambda d: lambda: seen_capture_plans.append(ctrl_hyb.active_capture_plan()),
+    )
+    with patch.object(torch, "npu", fake_npu_hyb, create=True):
+        fn_v036 = wrapped_v036(desc_hyb)
+        fn_v036()
+    assert len(seen_capture_plans) == 1 and seen_capture_plans[0] is plan_hyb
+
+    # Verify eager T>1 defers cleanly to FULL ACLGraph in StepDecodeCoordinator.preflight_all_layers!
+    eager_coord = _ADAPTER.StepDecodeCoordinator(
+        gate=types.SimpleNamespace(),
+        pool=pool_hyb,
+        control_device=dev,
+        control_group="ctrl",
+        layer_entries=[(hkda0, hkda0_be)],
+        defer_state_commit=True,
+    )
+    eager_dec = types.SimpleNamespace(rows=2, actual_rows=2, tokens_per_req=3)
+    with (
+        patch.object(_ADAPTER, "prepare_decode_inputs", return_value=eager_dec),
+        patch.object(hkda0_be, "validate", lambda *a, **k: None, create=True),
+        patch.object(_ADAPTER, "coordinate_layer_preflight", side_effect=lambda err, *a, **k: err is None),
+    ):
+        acc_eager, _, err_eager = eager_coord.preflight_all_layers(
+            first_layer=hkda0,
+            forward_context=types.SimpleNamespace(),
+            hidden_states=torch.zeros((6, 4096), dtype=torch.bfloat16),
+            residual=None,
+            post=None,
+            comb=None,
+            execution_mode="eager",
+            scheduler_pure_decode=True,
+            step_cache={},
+            expected_physical_rows=2,
+            expected_actual_rows=2,
+            expected_tokens_per_req=3,
+        )
+    assert acc_eager is False and isinstance(err_eager, _ADAPTER.UnsupportedDecode)
+
     with patch.object(_SESSION, "agree_or_abort", side_effect=_pass_or_raise):
         hkda0_sess.close()
         hkda2_sess.close()

@@ -1239,6 +1239,8 @@ class StepDecodeCoordinator:
                         expected_tokens_per_req=expected_tokens_per_req,
                     )
                     backend.validate_static_once(layer)
+                if execution_mode == "eager" and decoded.tokens_per_req > 1:
+                    raise UnsupportedDecode("eager speculative verify (tokens_per_req > 1) defers to FULL ACLGraph")
                 if hasattr(backend.session, "ensure_geometry"):
                     binding = backend.session.ensure_geometry(decoded.rows, stream)
                     if decoded.tokens_per_req > 1 and hasattr(backend.session, "ensure_spec_buffers"):

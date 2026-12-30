@@ -416,7 +416,13 @@ class MegaKernelGraphController:
         ]
         if not kda_sessions:
             return False
-        return all(bool(getattr(session, "supports_tbatch_fusion", False)) for session in kda_sessions)
+        for session in kda_sessions:
+            if not bool(getattr(session, "supports_tbatch_fusion", False)):
+                return False
+            cfg = getattr(session, "config", None)
+            if not bool(getattr(cfg, "routed_moe_tp", False)) or not bool(getattr(cfg, "native_shared", False)):
+                return False
+        return True
 
     def _can_use_mla_tbatch_fusion(self, padded_rows: int, tokens_per_req: int) -> bool:
         """Return True iff MLA layers can run opt-in Key-31 single-launch T>1 fusion."""
@@ -572,6 +578,9 @@ class MegaKernelGraphController:
         max_full_rows = 0
         max_spec_rows = 0
         max_tokens_per_req = 1
+        max_tbatch_packed_rows = 0
+        max_unrolled_spec_rows = 0
+        max_unrolled_tpr = 1
         for mode, descs in capture_descs.items():
             if _cg_mode_name(mode) != "FULL":
                 continue
@@ -583,18 +592,27 @@ class MegaKernelGraphController:
                 if tokens_per_req > 1:
                     max_spec_rows = max(max_spec_rows, padded_rows)
                     max_tokens_per_req = max(max_tokens_per_req, tokens_per_req)
-        if max_full_rows > 0:
+                    if self._can_use_kda_tbatch_fusion(padded_rows, tokens_per_req):
+                        max_tbatch_packed_rows = max(max_tbatch_packed_rows, padded_rows * tokens_per_req)
+                    else:
+                        max_unrolled_spec_rows = max(max_unrolled_spec_rows, padded_rows)
+                        max_unrolled_tpr = max(max_unrolled_tpr, tokens_per_req)
+        max_prov_rows = max(max_full_rows, max_tbatch_packed_rows)
+        if max_prov_rows > 0:
             skip_prov_reserve = (
-                max_tokens_per_req == 1 and self.direct_live_ssm and self._check_local_direct_live_ssm()[0]
+                max_tokens_per_req == 1
+                and max_tbatch_packed_rows == 0
+                and self.direct_live_ssm
+                and self._check_local_direct_live_ssm()[0]
             )
             if not skip_prov_reserve:
                 for _, backend in self.layer_entries:
                     if hasattr(backend.session, "reserve_state_pools"):
-                        backend.session.reserve_state_pools(max_full_rows)
-        if max_tokens_per_req > 1 and max_spec_rows > 0:
+                        backend.session.reserve_state_pools(max_prov_rows)
+        if max_unrolled_tpr > 1 and max_unrolled_spec_rows > 0:
             for _, backend in self.layer_entries:
                 if hasattr(backend.session, "reserve_spec_rec_pool"):
-                    backend.session.reserve_spec_rec_pool(max_spec_rows, max_tokens_per_req)
+                    backend.session.reserve_spec_rec_pool(max_unrolled_spec_rows, max_unrolled_tpr)
 
     def _validate_capture_layers(self, padded_rows: int, tokens_per_req: int) -> None:
         del padded_rows
@@ -867,10 +885,10 @@ class MegaKernelGraphController:
         local_direct = False
         local_direct_strided = False
         direct_reject_reason: str | None = None
-        if self.direct_live_ssm and (tokens_per_req == 1 or local_kda_tbatch):
+        if self.direct_live_ssm and tokens_per_req == 1:
             local_direct, local_direct_strided, direct_reject_reason = self._check_local_direct_live_ssm(
                 tokens_per_req=tokens_per_req,
-                tbatch_fusion=local_kda_tbatch,
+                tbatch_fusion=False,
             )
         local_in_graph_commit = False
         in_graph_reject_reason: str | None = None
@@ -941,7 +959,7 @@ class MegaKernelGraphController:
         use_tbatch = (
             (use_kda_tbatch if has_kda else True) and (use_mla_tbatch if has_mla else True) and (has_kda or has_mla)
         )
-        use_direct = bool(ssm_flags[0].item()) and (tokens_per_req == 1 or use_kda_tbatch)
+        use_direct = bool(ssm_flags[0].item()) and (tokens_per_req == 1)
         use_in_graph_commit = (not use_direct) and (tokens_per_req == 1) and bool(ssm_flags[1].item())
         if not use_direct and direct_reject_reason is not None:
             if use_in_graph_commit:
@@ -1204,7 +1222,11 @@ class MegaKernelGraphController:
                         )
                     else:
                         binding = backend.session.ensure_geometry(padded_rows, stream, **ensure_kwargs)
-                        binding.bucket.get_conv_gather_indices(int(conv_state.shape[1]))
+                        binding.bucket.get_conv_gather_indices(
+                            int(conv_state.shape[1]), rows=(padded_rows if use_kda_tbatch else None)
+                        )
+                        if use_kda_tbatch:
+                            binding.bucket.get_conv_init_scratch(padded_rows, backend.session.heads_per_shard)
                     if getattr(binding, "compact_mhc_exit", False):
                         compact_mhc_exit_count += 1
                     kda_bucket = binding.bucket
@@ -1388,12 +1410,18 @@ class MegaKernelGraphController:
                 base_cls.capture = orig_base_capture
 
     def _wrap_create_forward_fn(
-        self, manager: Any, create_forward_fn: Callable[[Any, bool], Callable[..., Any]]
-    ) -> Callable[[Any, bool], Callable[..., Any]]:
+        self, manager: Any, create_forward_fn: Callable[..., Callable[..., Any]]
+    ) -> Callable[..., Callable[..., Any]]:
         controller = self
 
-        def wrapped_factory(desc: Any, warmup: bool) -> Callable[..., Any]:
-            forward_fn = create_forward_fn(desc, warmup)
+        def wrapped_factory(desc: Any, *factory_args: Any, **factory_kwargs: Any) -> Callable[..., Any]:
+            forward_fn = create_forward_fn(desc, *factory_args, **factory_kwargs)
+            if factory_args:
+                warmup = bool(factory_args[0])
+            elif "warmup" in factory_kwargs:
+                warmup = bool(factory_kwargs["warmup"])
+            else:
+                warmup = desc not in controller._plans
             plan: FullGraphPlan | None = None
             if _cg_mode_name(getattr(desc, "cg_mode", None)) == "FULL":
                 if warmup:
@@ -1406,9 +1434,11 @@ class MegaKernelGraphController:
 
             def wrapped_forward_fn(*fn_args: Any, **fn_kwargs: Any) -> Any:
                 active_plan = plan if _cg_mode_name(getattr(desc, "cg_mode", None)) == "FULL" else None
-                if active_plan is not None and not warmup:
+                if active_plan is not None:
                     is_cap_fn = getattr(getattr(torch, "npu", None), "is_current_stream_capturing", None)
                     if callable(is_cap_fn) and is_cap_fn():
+                        if warmup:
+                            active_plan.set_inactive_capture_rows()
                         cur_stream = _current_stream(controller.pool.device)
                         cur_ptr = int(cur_stream.npu_stream)
                         if cur_ptr != active_plan.stream_ptr:
@@ -3182,24 +3212,49 @@ class MegaKernelGraphController:
             binding = plan.layer_bindings[layer.layer_idx]
             slot_bufs = plan.slot_buffers_for(layer.layer_idx)
             if plan.tokens_per_req > 1:
-                assert binding.spec_buffers is not None and slot_bufs.spec_rec_slots_i64 is not None
-                spec_buf = binding.spec_buffers[plan.tokens_per_req]
-                entries.append(
-                    _PendingCommit(
-                        session=backend.session,
-                        prov_conv=spec_buf.prov_conv_spec,
-                        prov_rec=binding.prov_rec,
-                        dst_conv=decoded.conv_state,
-                        dst_rec=decoded.recurrent_state,
-                        conv_slots=slot_bufs.conv_slots_i64,
-                        rec_slots=slot_bufs.rec_init_slots_i64,
-                        conv_writeback=decoded.conv_writeback,
-                        status_buffers=spec_buf.all_status_buffers,
-                        active_rows=actual_rows,
-                        spec_rec_snapshots=(*spec_buf.prov_rec_snaps, binding.prov_rec),
-                        spec_rec_slots=slot_bufs.spec_rec_slots_i64,
+                assert slot_bufs.spec_rec_slots_i64 is not None
+                if getattr(binding, "tbatch_fusion", False):
+                    assert binding.prov_conv_spec is not None
+                    rows_b = plan.padded_rows
+                    tpr = plan.tokens_per_req
+                    rec_5d = binding.prov_rec.view(rows_b, tpr, backend.session.heads_per_shard, 128, 128)
+                    entries.append(
+                        _PendingCommit(
+                            session=backend.session,
+                            prov_conv=binding.prov_conv_spec,
+                            prov_rec=binding.prov_rec,
+                            dst_conv=decoded.conv_state,
+                            dst_rec=decoded.recurrent_state,
+                            conv_slots=slot_bufs.conv_slots_i64,
+                            rec_slots=slot_bufs.rec_init_slots_i64,
+                            conv_writeback=decoded.conv_writeback,
+                            status_buffers=tuple(binding.status_buffers.values()),
+                            active_rows=actual_rows,
+                            status_slab_slice=getattr(binding, "status_slab_slice", None),
+                            status_slab_owner=getattr(binding, "status_slab_owner", None),
+                            spec_rec_snapshots=tuple(rec_5d[:, t] for t in range(tpr)),
+                            spec_rec_slots=slot_bufs.spec_rec_slots_i64,
+                        )
                     )
-                )
+                else:
+                    assert binding.spec_buffers is not None
+                    spec_buf = binding.spec_buffers[plan.tokens_per_req]
+                    entries.append(
+                        _PendingCommit(
+                            session=backend.session,
+                            prov_conv=spec_buf.prov_conv_spec,
+                            prov_rec=binding.prov_rec,
+                            dst_conv=decoded.conv_state,
+                            dst_rec=decoded.recurrent_state,
+                            conv_slots=slot_bufs.conv_slots_i64,
+                            rec_slots=slot_bufs.rec_init_slots_i64,
+                            conv_writeback=decoded.conv_writeback,
+                            status_buffers=spec_buf.all_status_buffers,
+                            active_rows=actual_rows,
+                            spec_rec_snapshots=(*spec_buf.prov_rec_snaps, binding.prov_rec),
+                            spec_rec_slots=slot_bufs.spec_rec_slots_i64,
+                        )
+                    )
             else:
                 entries.append(
                     _PendingCommit(

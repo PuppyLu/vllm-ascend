@@ -528,6 +528,30 @@ MTP_TBATCH_TILING_KEY = 31
 MTP_TBATCH_SUPPORTED_T = (2, 3, 4)
 MTP_TBATCH_MAX_PACKED_ROWS = 256
 
+# Exact host propagation_rounds (attr idx 23) bit-packed ABI in lightning_glm_kda_moe_tiling.cpp
+# and mega_routed_tp_tiling.h: bits [20..22] carry tBatch (0 or 1 -> Key-30 T=1; 2..4 -> Key-31 T).
+# Zero OpDef ABI changes: preserves 45 inputs / 50 outputs / 9 int_attrs / 9 float_attrs.
+KDA_PROP_ROUNDS_TBATCH_SHIFT = 20
+KDA_PROP_ROUNDS_TBATCH_MASK = 0x7
+
+
+def pack_kda_propagation_rounds(base_propagation_rounds: int, *, tokens_per_req: int = 1) -> int:
+    """Pack Key-31 tBatch (2..4) into propagation_rounds bits [20..22] (T=1 returns base unchanged)."""
+    if (
+        isinstance(base_propagation_rounds, bool)
+        or not isinstance(base_propagation_rounds, int)
+        or base_propagation_rounds <= 0
+    ):
+        raise ValueError(f"KDA base_propagation_rounds must be a positive int, got {base_propagation_rounds!r}")
+    if isinstance(tokens_per_req, bool) or not isinstance(tokens_per_req, int) or not 1 <= tokens_per_req <= 4:
+        raise ValueError(f"KDA tokens_per_req must be in 1..4, got {tokens_per_req!r}")
+    if tokens_per_req <= 1:
+        return base_propagation_rounds
+    tbatch_bits = (tokens_per_req & KDA_PROP_ROUNDS_TBATCH_MASK) << KDA_PROP_ROUNDS_TBATCH_SHIFT
+    cleared = base_propagation_rounds & ~(KDA_PROP_ROUNDS_TBATCH_MASK << KDA_PROP_ROUNDS_TBATCH_SHIFT)
+    return cleared | tbatch_bits
+
+
 KDA_TBATCH_OPTIONAL_INPUT_NAMES = (
     "spec_rec_slots",
     "conv_offsets",

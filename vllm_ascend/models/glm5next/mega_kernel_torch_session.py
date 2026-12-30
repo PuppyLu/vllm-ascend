@@ -28,7 +28,6 @@ from vllm_ascend.models.glm5next.mega_kernel_abi import (
 from vllm_ascend.models.glm5next.mega_kernel_abi import (
     FLOAT_ATTR_NAMES,
     INT_ATTR_NAMES,
-    KDA_TBATCH_INPUT_NAMES,
     KDA_UNWRITTEN_DIAG_OUTPUT_INDICES,
     MC2_INPUT_NAMES,
     MTP_TBATCH_MAX_PACKED_ROWS,
@@ -42,6 +41,7 @@ from vllm_ascend.models.glm5next.mega_kernel_abi import (
     can_use_mtp_tbatch_fusion,
     integer_attribute,
     non_overlapping_positive_strides,
+    pack_kda_propagation_rounds,
     reset_status_outputs,
     stage28_output_specs,
 )
@@ -466,7 +466,10 @@ def _gather_compact_slots(dst: torch.Tensor, src: torch.Tensor, slots_i64: torch
             triton_ops[0](src_view, slots_i64, dst)
             return
     safe_slots = slots_i64.clamp(min=0)
-    torch.index_select(src_view, 0, safe_slots, out=dst)
+    if dst.is_contiguous():
+        torch.index_select(src_view, 0, safe_slots, out=dst)
+    else:
+        dst.copy_(src_view.index_select(0, safe_slots))
     dst.masked_fill_((slots_i64 < 0).view((-1,) + (1,) * (dst.ndim - 1)), 0)
 
 
@@ -851,7 +854,8 @@ class _GeometryBucket:
         self.output_banks: dict[tuple[int, int], _OutputBank] = {}
         self._stream_banks = stream_banks
         self.mla_meta_groups: dict[tuple[Any, int, int, int], MlaMetadataGroupBuffers] = {}
-        self._conv_gather_indices: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._conv_gather_indices: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+        self._conv_init_scratch: dict[tuple[int, int], torch.Tensor] = {}
         self.shared_workspace: torch.Tensor | None = None
         self.extra_workspaces: list[torch.Tensor] = []
         self._status_slab: torch.Tensor | None = None
@@ -975,16 +979,28 @@ class _GeometryBucket:
             state_indices[active_rows:].fill_(-1)
         self._state_indices_active_rows = active_rows
 
-    def get_conv_gather_indices(self, state_len: int) -> tuple[torch.Tensor, torch.Tensor]:
-        pair = self._conv_gather_indices.get(state_len)
+    def get_conv_gather_indices(self, state_len: int, rows: int | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        eff_rows = self.rows if rows is None else int(rows)
+        key = (int(state_len), eff_rows)
+        pair = self._conv_gather_indices.get(key)
         if pair is None:
-            arange_rows_stride = torch.arange(self.rows, dtype=torch.int64, device=self.device).unsqueeze(1) * int(
+            arange_rows_stride = torch.arange(eff_rows, dtype=torch.int64, device=self.device).unsqueeze(1) * int(
                 state_len
             )
             arange_3 = torch.arange(3, dtype=torch.int64, device=self.device).unsqueeze(0)
             pair = (arange_rows_stride, arange_3)
-            self._conv_gather_indices[state_len] = pair
+            self._conv_gather_indices[key] = pair
         return pair
+
+    def get_conv_init_scratch(self, batch_reqs: int, heads: int) -> torch.Tensor:
+        """Shared contiguous [B, 3, 384*H] BF16 scratch for Key-31 pre-kernel conv window gather."""
+        key = (int(batch_reqs), int(heads))
+        buf = self._conv_init_scratch.get(key)
+        if buf is None:
+            with torch.inference_mode(False):
+                buf = aligned_empty((int(batch_reqs), 3, int(heads) * 384), torch.bfloat16, self.device)
+            self._conv_init_scratch[key] = buf
+        return buf
 
     def get_bank(self, heads: int, bank_index: int) -> _OutputBank:
         """Capture largest first (e.g. 64 down to 1) for maximum reuse on a serial stream."""
@@ -1576,6 +1592,8 @@ class _LayerGeometryBinding:
     spec_rec_slots: torch.Tensor | None = None
     conv_offsets: torch.Tensor | None = None
     kda_replay_pool: torch.Tensor | None = None
+    prov_conv_spec: torch.Tensor | None = None
+    groups_override: tuple[str, str, str, str, int, int] | None = None
     int_attrs_override: list[int] | None = None
 
     def close(self) -> None:
@@ -1905,13 +1923,21 @@ class MegaKernelTorchSession:
             prov_rec = live_recurrent_state
             bound_state_indices = state_indices
         else:
-            if self._prov_conv_pool is not None and self._prov_rec_pool is not None and rows <= self._prov_pool_rows:
-                prov_conv = self._prov_conv_pool[:rows]
-                prov_rec = self._prov_rec_pool[:rows]
+            if (
+                self._prov_conv_pool is not None
+                and self._prov_rec_pool is not None
+                and packed_rows <= self._prov_pool_rows
+            ):
+                prov_conv = self._prov_conv_pool[:packed_rows]
+                prov_rec = self._prov_rec_pool[:packed_rows]
             else:
-                prov_conv = aligned_empty((rows, 3, self.heads_per_shard * 384), torch.bfloat16, self.device)
-                prov_rec = aligned_empty((rows, self.heads_per_shard, 128, 128), torch.float32, self.device)
+                prov_conv = aligned_empty((packed_rows, 3, self.heads_per_shard * 384), torch.bfloat16, self.device)
+                prov_rec = aligned_empty((packed_rows, self.heads_per_shard, 128, 128), torch.float32, self.device)
             bound_state_indices = bucket.shared_inputs["state_indices"]
+        prov_conv_spec: torch.Tensor | None = None
+        if eff_tbatch and not use_direct:
+            prov_conv_spec = aligned_empty((rows, 2 + eff_tpr, self.heads_per_shard * 384), torch.bfloat16, self.device)
+            bucket.get_conv_init_scratch(rows, self.heads_per_shard)
         cache_key = self._binding_cache_key(
             rows,
             stream_ptr,
@@ -1930,7 +1956,9 @@ class MegaKernelTorchSession:
             max(1, len(self.pool._sessions))
         )
         outputs = bank.build_outputs_list(status_buffers, compact_mhc_exit=use_compact_exit)
-        input_names = KDA_TBATCH_INPUT_NAMES if eff_tbatch else MC2_INPUT_NAMES
+        # KDA Key-31 preserves the exact 45-input / 50-output / 9-int-attr OpDef ABI by
+        # packing tBatch (2..4) into propagation_rounds bits [20..22].
+        input_names = MC2_INPUT_NAMES
         inputs: dict[str, Any] = {name: None for name in input_names}
         inputs.update(self._static_weights)
         if direct_prev_bank is not None:
@@ -1953,17 +1981,18 @@ class MegaKernelTorchSession:
             conv_state=prov_conv,
             recurrent_state=prov_rec,
         )
-        if eff_tbatch:
-            inputs["spec_rec_slots"] = spec_rec_slots
-            inputs["conv_offsets"] = conv_offsets
-            inputs["kda_replay_pool"] = kda_replay_pool
-        groups = self._resolve_comm_groups()
+        base_groups = self._resolve_comm_groups()
+        eff_groups = (
+            (*base_groups[:5], pack_kda_propagation_rounds(base_groups[5], tokens_per_req=eff_tpr))
+            if eff_tbatch
+            else base_groups
+        )
         input_list = [inputs[name] for name in input_names]
-        bound_int_attrs = [*self._int_attrs, eff_tpr] if eff_tbatch else self._int_attrs
+        bound_int_attrs = self._int_attrs
         if self.config.repeatable_executor and self._prepare_fn is not None:
             handle = _prepare_with_stream_workspace(
                 self._prepare_fn,
-                (input_list, outputs, bound_int_attrs, self._float_attrs, *groups),
+                (input_list, outputs, bound_int_attrs, self._float_attrs, *eff_groups),
                 pool=self.pool,
                 bucket=bucket,
                 device=self.device,
@@ -1976,12 +2005,11 @@ class MegaKernelTorchSession:
                 inputs,
                 outputs,
                 self._attrs,
-                groups,
+                eff_groups,
                 stream,
                 self._op,
                 sync_on_run=self.config.sync_per_layer,
                 input_names=input_names,
-                extra_int_attrs=[eff_tpr] if eff_tbatch else None,
             )
         binding = _LayerGeometryBinding(
             key=cache_key,
@@ -2004,7 +2032,9 @@ class MegaKernelTorchSession:
             spec_rec_slots=spec_rec_slots,
             conv_offsets=conv_offsets,
             kda_replay_pool=kda_replay_pool,
-            int_attrs_override=bound_int_attrs if eff_tbatch else None,
+            prov_conv_spec=prov_conv_spec,
+            groups_override=eff_groups if eff_tbatch else None,
+            int_attrs_override=None,
         )
         self._bindings[cache_key] = binding
         return binding
@@ -2176,6 +2206,7 @@ class MegaKernelTorchSession:
         override_outputs: list[torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, ...]:
         eff_int_attrs = binding.int_attrs_override if binding.int_attrs_override is not None else self._int_attrs
+        eff_groups = binding.groups_override if binding.groups_override is not None else self._resolve_comm_groups()
         if override_inputs is not None or override_outputs is not None:
             eff_inputs = override_inputs if override_inputs is not None else binding.input_list
             eff_outputs = override_outputs if override_outputs is not None else binding.outputs
@@ -2186,7 +2217,7 @@ class MegaKernelTorchSession:
                     eff_outputs,
                     eff_int_attrs,
                     self._float_attrs,
-                    *self._resolve_comm_groups(),
+                    *eff_groups,
                 )
                 if len(result) != len(eff_outputs):
                     raise RuntimeError("MC2 Torch operator returned an invalid output set")
@@ -2210,7 +2241,7 @@ class MegaKernelTorchSession:
                     binding.outputs,
                     eff_int_attrs,
                     self._float_attrs,
-                    *self._resolve_comm_groups(),
+                    *eff_groups,
                 )
                 if len(result) != len(binding.outputs):
                     raise RuntimeError("MC2 Torch operator returned an invalid output set")
@@ -2336,7 +2367,29 @@ class MegaKernelTorchSession:
             in_graph_conv_view: torch.Tensor | None = None
             in_graph_scatter_op: Any = None
             if not binding.direct_live_ssm:
-                if in_graph_ssm_commit:
+                if binding.tbatch_fusion:
+                    batch_reqs = int(binding.batch_reqs or (rows // max(1, binding.tokens_per_req)))
+                    tpr_tb = int(binding.tokens_per_req)
+                    conv_init_dst = binding.prov_conv.view(batch_reqs, tpr_tb, 3, -1)[:, 0]
+                    if conv_offsets_i64 is not None:
+                        arange_rows_stride, arange_3 = binding.bucket.get_conv_gather_indices(
+                            int(conv_state.shape[1]), rows=batch_reqs
+                        )
+                        conv_scratch = binding.bucket.get_conv_init_scratch(batch_reqs, self.heads_per_shard)
+                        _gather_spec_conv_slots(
+                            conv_scratch,
+                            conv_state,
+                            conv_slots_i64,
+                            conv_offsets_i64,
+                            arange_rows_stride,
+                            arange_3,
+                        )
+                        conv_init_dst.copy_(conv_scratch)
+                    else:
+                        _gather_compact_slots(conv_init_dst, conv_state, conv_slots_i64, is_conv=True)
+                    rec_init_dst = binding.prov_rec.view(batch_reqs, tpr_tb, self.heads_per_shard, 128, 128)[:, 0]
+                    _gather_compact_slots(rec_init_dst, recurrent_state, rec_slots_i64, is_conv=False)
+                elif in_graph_ssm_commit:
                     if conv_offsets_i64 is not None:
                         raise ValueError("in_graph_ssm_commit does not support conv_offsets_i64")
                     in_graph_conv_view, gather_op, in_graph_scatter_op = _validate_in_graph_ssm_views(
@@ -2372,6 +2425,12 @@ class MegaKernelTorchSession:
                 override_inputs=override_inputs,
                 override_outputs=override_outputs,
             )
+            if binding.tbatch_fusion and not binding.direct_live_ssm and binding.prov_conv_spec is not None:
+                batch_reqs = int(binding.batch_reqs or (rows // max(1, binding.tokens_per_req)))
+                tpr_tb = int(binding.tokens_per_req)
+                conv_4d = binding.prov_conv.view(batch_reqs, tpr_tb, 3, -1)
+                binding.prov_conv_spec[:, :3, :].copy_(conv_4d[:, 0, :, :])
+                binding.prov_conv_spec[:, 3:, :].copy_(conv_4d[:, 1:, 2, :])
             if in_graph_ssm_commit and not binding.direct_live_ssm:
                 assert in_graph_conv_view is not None and in_graph_scatter_op is not None
                 in_graph_scatter_op(in_graph_conv_view, conv_slots_i64, binding.prov_conv)
@@ -2778,19 +2837,26 @@ def load_torch_mc2_extension(*, load_module: bool = True):
             module._builder.load()
         op = torch.ops.cann_ops_transformer.mega_kernel_mc2_out
         prepare_fn = getattr(module, "prepare_mega_kernel_mc2", None)
-    if load_module and module is not None:
-        strided_fn = getattr(module, "supports_strided_live_ssm", None)
-        _MC2_EXTENSION_SUPPORTS_STRIDED_LIVE_SSM = bool(callable(strided_fn) and strided_fn())
+    if load_module and prepare_fn is not None:
+        supports_fn = getattr(module, "supports_repeatable_executor", None)
+        if callable(supports_fn) and not supports_fn():
+            prepare_fn = None
+    if module is not None:
+        if load_module:
+            strided_fn = getattr(module, "supports_strided_live_ssm", None)
+            _MC2_EXTENSION_SUPPORTS_STRIDED_LIVE_SSM = bool(callable(strided_fn) and strided_fn())
         tbatch_fn = (
             getattr(module, "supports_tbatch_fusion", None)
             or getattr(module, "supports_mtp_tbatch_fusion", None)
             or getattr(module, "supports_key31", None)
         )
-        _MC2_EXTENSION_SUPPORTS_TBATCH = bool(callable(tbatch_fn) and tbatch_fn())
-    if load_module and prepare_fn is not None:
-        supports_fn = getattr(module, "supports_repeatable_executor", None)
-        if callable(supports_fn) and not supports_fn():
-            prepare_fn = None
+        if callable(tbatch_fn):
+            _MC2_EXTENSION_SUPPORTS_TBATCH = bool(tbatch_fn())
+        else:
+            # LightningGlmKdaMoe Key-31 packs tBatch into propagation_rounds bits [20..22] inside
+            # the standard 45-input / 50-output / 9-int-attr ABI, so any repeatable KDA extension
+            # supports opt-in Key-31 unless it explicitly declares supports_tbatch_fusion() == False.
+            _MC2_EXTENSION_SUPPORTS_TBATCH = bool(prepare_fn is not None)
     return op, prepare_fn
 
 

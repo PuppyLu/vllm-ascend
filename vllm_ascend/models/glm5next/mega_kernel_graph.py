@@ -20,7 +20,7 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
-from vllm_ascend.models.glm5next.mega_kernel_abi import aligned_empty
+from vllm_ascend.models.glm5next.mega_kernel_abi import aligned_empty, decode_status_diag_words
 from vllm_ascend.models.glm5next.mega_kernel_adapter import (
     UnsupportedDecode,
     _extract_mla_kv_caches,
@@ -158,9 +158,12 @@ class FullGraphPlan:
         for slot_bufs in self.slot_groups.values():
             if slot_bufs.state_indices_i32 is not None:
                 slot_bufs.state_indices_i32.fill_(-1)
-            if self.in_graph_ssm_commit:
-                slot_bufs.conv_slots_i64.fill_(-1)
-                slot_bufs.rec_init_slots_i64.fill_(-1)
+            slot_bufs.conv_slots_i64.fill_(-1)
+            slot_bufs.rec_init_slots_i64.fill_(-1)
+            if slot_bufs.spec_rec_slots_i64 is not None:
+                slot_bufs.spec_rec_slots_i64.fill_(-1)
+            if slot_bufs.conv_offsets_i64 is not None:
+                slot_bufs.conv_offsets_i64.zero_()
         reset_shared_ids: set[int] = set()
         for mla_layer, _ in self.mla_layers:
             binding = self.layer_bindings.get(mla_layer.layer_idx)
@@ -884,13 +887,13 @@ class MegaKernelGraphController:
                     else:
                         state_idx_buf = aligned_empty((padded_rows, 2), torch.int32, dev).fill_(-1)
                 slot_groups[gkey] = SlotGroupBuffers(
-                    conv_slots_i64=torch.zeros(padded_rows, dtype=torch.int64, device=dev),
-                    rec_init_slots_i64=torch.zeros(padded_rows, dtype=torch.int64, device=dev),
+                    conv_slots_i64=torch.full((padded_rows,), -1, dtype=torch.int64, device=dev),
+                    rec_init_slots_i64=torch.full((padded_rows,), -1, dtype=torch.int64, device=dev),
                     conv_offsets_i64=(
                         torch.zeros(padded_rows, dtype=torch.int64, device=dev) if tokens_per_req > 1 else None
                     ),
                     spec_rec_slots_i64=(
-                        torch.zeros((padded_rows, tokens_per_req), dtype=torch.int64, device=dev)
+                        torch.full((padded_rows, tokens_per_req), -1, dtype=torch.int64, device=dev)
                         if tokens_per_req > 1
                         else None
                     ),
@@ -1074,22 +1077,56 @@ class MegaKernelGraphController:
                 rep_live_layouts[layer.layer_idx] = self._kda_live_cache_layout(layer, cs, rs)
             self.pool.pin_geometry(bucket_key)
             first_bufs = slot_groups[group_keys[0]]
-            status_slab_view = (
-                _contiguous_status_slab_view(
-                    [getattr(layer_bindings[layer.layer_idx], "status_slab_slice", None) for layer, _ in kda_entries],
-                    [getattr(layer_bindings[layer.layer_idx], "status_slab_owner", None) for layer, _ in kda_entries],
+            if tokens_per_req == 1:
+                status_slab_view = (
+                    _contiguous_status_slab_view(
+                        [
+                            getattr(layer_bindings[layer.layer_idx], "status_slab_slice", None)
+                            for layer, _ in kda_entries
+                        ],
+                        [
+                            getattr(layer_bindings[layer.layer_idx], "status_slab_owner", None)
+                            for layer, _ in kda_entries
+                        ],
+                    )
+                    if kda_entries
+                    else None
                 )
-                if (tokens_per_req == 1 and kda_entries)
-                else None
-            )
-            mla_status_slab_view = (
-                _contiguous_status_slab_view(
-                    [getattr(layer_bindings[layer.layer_idx], "status_slab_slice", None) for layer, _ in mla_layers],
-                    [getattr(layer_bindings[layer.layer_idx], "status_slab_owner", None) for layer, _ in mla_layers],
+                mla_status_slab_view = (
+                    _contiguous_status_slab_view(
+                        [
+                            getattr(layer_bindings[layer.layer_idx], "status_slab_slice", None)
+                            for layer, _ in mla_layers
+                        ],
+                        [
+                            getattr(layer_bindings[layer.layer_idx], "status_slab_owner", None)
+                            for layer, _ in mla_layers
+                        ],
+                    )
+                    if mla_layers
+                    else None
                 )
-                if (tokens_per_req == 1 and mla_layers)
-                else None
-            )
+            else:
+                kda_spec_slices = []
+                kda_spec_owners = []
+                for layer, _ in kda_entries:
+                    spec_map = getattr(layer_bindings[layer.layer_idx], "spec_buffers", None)
+                    sb = spec_map.get(tokens_per_req) if isinstance(spec_map, dict) else None
+                    kda_spec_slices.append(getattr(sb, "status_slab_slice", None))
+                    kda_spec_owners.append(getattr(sb, "status_slab_owner", None))
+                status_slab_view = (
+                    _contiguous_status_slab_view(kda_spec_slices, kda_spec_owners) if kda_entries else None
+                )
+                mla_spec_slices = []
+                mla_spec_owners = []
+                for layer, _ in mla_layers:
+                    slc_map = getattr(layer_bindings[layer.layer_idx], "spec_status_slab_slices", None)
+                    own_map = getattr(layer_bindings[layer.layer_idx], "spec_status_slab_owners", None)
+                    mla_spec_slices.append(slc_map.get(tokens_per_req) if isinstance(slc_map, dict) else None)
+                    mla_spec_owners.append(own_map.get(tokens_per_req) if isinstance(own_map, dict) else None)
+                mla_status_slab_view = (
+                    _contiguous_status_slab_view(mla_spec_slices, mla_spec_owners) if mla_layers else None
+                )
             if status_slab_view is not None:
                 reset_kda_status_slab(
                     status_slab_view,
@@ -2473,12 +2510,12 @@ class MegaKernelGraphController:
                 or need_sync_mla
                 or (self.status_check_interval > 0 and (plan.replay_count + 1) % self.status_check_interval == 0)
             )
-        if need_status_check and plan.tokens_per_req == 1:
+        if need_status_check:
             if not skip_stream_sync:
                 self._sync_status_stream_before_reset()
             if plan.mla_status_slab_view is not None:
                 plan.mla_status_slab_view.fill_(-(2**31))
-            else:
+            elif plan.tokens_per_req == 1:
                 for mla_layer, _ in plan.mla_layers:
                     plan.layer_bindings[mla_layer.layer_idx].outputs[6].fill_(-(2**31))
             if _is_self_contained_ssm(plan):
@@ -2493,7 +2530,7 @@ class MegaKernelGraphController:
                         if self.dp_compact_status and async_status:
                             slab = slab[::_KDA_STATUS_BLOCK_WORDS]
                         slab.fill_(-(2**31))
-                else:
+                elif plan.tokens_per_req == 1:
                     for kda_layer, _ in self.layer_entries:
                         if getattr(kda_layer, "layer_kind", None) == "mla":
                             continue
@@ -2591,7 +2628,7 @@ class MegaKernelGraphController:
             plan.last_active_rows = actual_rows
             return
         plan.bucket.set_active_rows(actual_rows)
-        if plan.tokens_per_req == 1 and plan.status_slab_view is not None:
+        if plan.status_slab_view is not None:
             reset_kda_status_slab(
                 plan.status_slab_view,
                 plan.padded_rows,
@@ -2607,8 +2644,8 @@ class MegaKernelGraphController:
             slot_bufs.conv_slots_i64[:actual_rows].copy_(decoded.conv_slots_i64[:actual_rows])
             slot_bufs.rec_init_slots_i64[:actual_rows].copy_(decoded.recurrent_slots_i64[:actual_rows])
             if actual_rows < plan.padded_rows:
-                slot_bufs.conv_slots_i64[actual_rows:].zero_()
-                slot_bufs.rec_init_slots_i64[actual_rows:].zero_()
+                slot_bufs.conv_slots_i64[actual_rows:].fill_(-1)
+                slot_bufs.rec_init_slots_i64[actual_rows:].fill_(-1)
             if plan.tokens_per_req > 1:
                 assert slot_bufs.conv_offsets_i64 is not None and slot_bufs.spec_rec_slots_i64 is not None
                 assert decoded.conv_offsets_i64 is not None and decoded.spec_rec_slots_i64 is not None
@@ -2616,7 +2653,8 @@ class MegaKernelGraphController:
                 slot_bufs.spec_rec_slots_i64[:actual_rows].copy_(decoded.spec_rec_slots_i64[:actual_rows])
                 if actual_rows < plan.padded_rows:
                     slot_bufs.conv_offsets_i64[actual_rows:].zero_()
-                    slot_bufs.spec_rec_slots_i64[actual_rows:].zero_()
+                    slot_bufs.spec_rec_slots_i64[actual_rows:].fill_(-1)
+        plan.last_active_rows = actual_rows
 
     def _log_full_graph_status_failure(
         self,
@@ -2640,18 +2678,31 @@ class MegaKernelGraphController:
         mla_details: list[str] = []
         try:
             if bad_kda:
+                plan_tpr = int(getattr(plan, "tokens_per_req", 1) or 1)
                 for layer in kda_entries:
                     binding = plan.layer_bindings.get(layer.layer_idx)
                     if binding is None:
                         continue
-                    for status_idx, status_tensor in binding.status_buffers.items():
+                    spec_map = getattr(binding, "spec_buffers", None)
+                    spec_buf = spec_map.get(plan_tpr) if (plan_tpr > 1 and isinstance(spec_map, dict)) else None
+                    if spec_buf is not None:
+                        status_items = [
+                            (f"t{step_t}.{idx}", buf)
+                            for step_t, snap in enumerate(spec_buf.status_snaps)
+                            for idx, buf in enumerate(snap)
+                        ]
+                    else:
+                        status_items = list(binding.status_buffers.items())
+                    for status_idx, status_tensor in status_items:
                         nz = torch.nonzero(status_tensor, as_tuple=False)
                         if nz.numel() == 0:
                             continue
                         flat_vals = status_tensor[tuple(nz[:4].T)].detach().cpu().tolist()
                         coords = nz[:4].detach().cpu().tolist()
+                        diag = decode_status_diag_words(status_tensor.reshape(-1)[:4])
                         kda_details.append(
-                            f"L{layer.layer_idx}.out[{status_idx}](n={int(nz.shape[0])},vals={flat_vals},idx={coords})"
+                            f"L{layer.layer_idx}.out[{status_idx}]"
+                            f"(n={int(nz.shape[0])},{diag},vals={flat_vals},idx={coords})"
                         )
                         if len(kda_details) >= 8:
                             break
@@ -2669,8 +2720,15 @@ class MegaKernelGraphController:
                     nz = torch.nonzero(st, as_tuple=False)
                     if nz.numel() == 0:
                         continue
-                    flat_vals = st[tuple(nz[:4].T)].detach().cpu().tolist()
-                    mla_details.append(f"MLA_L{layer.layer_idx}(n={int(nz.shape[0])},vals={flat_vals})")
+                    if has_spec and st.ndim == 2:
+                        step_diags = []
+                        for step_t in range(int(st.shape[0])):
+                            if bool(torch.any(st[step_t]).item()):
+                                step_diags.append(f"t={step_t}:{decode_status_diag_words(st[step_t])}")
+                        mla_details.append(f"MLA_L{layer.layer_idx}(n={int(nz.shape[0])},{';'.join(step_diags[:4])})")
+                    else:
+                        diag = decode_status_diag_words(st)
+                        mla_details.append(f"MLA_L{layer.layer_idx}(n={int(nz.shape[0])},{diag})")
                     if len(mla_details) >= 8:
                         break
         except Exception as diag_exc:
@@ -2679,10 +2737,10 @@ class MegaKernelGraphController:
             "MC2 FULL graph status failure on rank=%d (padded_rows=%d, active_rows=%d, tpr=%d, replay=%d, "
             "bad_kda=%s, bad_mla=%s, eval_err=%r, pending_err=%r, kda=%s, mla=%s)",
             rank,
-            plan.padded_rows,
-            getattr(plan, "last_active_rows", -1),
-            plan.tokens_per_req,
-            plan.replay_count,
+            int(getattr(plan, "padded_rows", -1)),
+            int(getattr(plan, "last_active_rows", -1)),
+            int(getattr(plan, "tokens_per_req", 1) or 1),
+            int(getattr(plan, "replay_count", -1)),
             bad_kda,
             bad_mla,
             eval_err,
@@ -2702,9 +2760,9 @@ class MegaKernelGraphController:
 
     @staticmethod
     def _check_mla_status_bad(plan: FullGraphPlan) -> bool:
-        plan_tpr = int(getattr(plan, "tokens_per_req", 1) or 1)
-        if plan_tpr == 1 and plan.mla_status_slab_view is not None:
+        if plan.mla_status_slab_view is not None:
             return bool(torch.any(plan.mla_status_slab_view).item())
+        plan_tpr = int(getattr(plan, "tokens_per_req", 1) or 1)
         checks = []
         for layer, _ in plan.mla_layers:
             binding = plan.layer_bindings[layer.layer_idx]
@@ -2777,7 +2835,7 @@ class MegaKernelGraphController:
                 bad_mla = False
                 try:
                     if kda_entries:
-                        if plan.tokens_per_req == 1 and plan.status_slab_view is not None:
+                        if plan.status_slab_view is not None:
                             bad_kda = bool(torch.any(plan.status_slab_view).item())
                         else:
                             kda_checks = [
@@ -2896,6 +2954,15 @@ class MegaKernelGraphController:
                 flag[0] = mla_bad
                 dist.all_reduce(flag, op=torch.distributed.ReduceOp.MAX, group=self.control_group)
                 if bool(flag.item()):
+                    self._log_full_graph_status_failure(
+                        plan,
+                        [],
+                        local_bad=mla_bad,
+                        bad_kda=False,
+                        bad_mla=bool(mla_bad),
+                        eval_err=mla_eval_err,
+                        pending_err=None,
+                    )
                     self.pool._mark_sessions_failed()
                     raise MegaKernelCollectiveError(
                         "MLA FULL graph status check failed on at least one rank; abort job"
@@ -2904,7 +2971,7 @@ class MegaKernelGraphController:
             entries,
             self.control_device,
             self.control_group,
-            status_slab_view=plan.status_slab_view if plan.tokens_per_req == 1 else None,
+            status_slab_view=plan.status_slab_view,
         )
         if not getattr(plan, "verified_once", False):
             plan.verified_once = True

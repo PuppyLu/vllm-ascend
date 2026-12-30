@@ -1031,3 +1031,40 @@ def mla_output_specs(rows: int, *, enable_mhc: bool) -> tuple[tuple[tuple[int, .
         ((rows, 8), torch.float32),  # route_weights
         ((8,), torch.int32),  # status_out
     )
+
+
+# Diagnostic failure-bit positions written into statusOut[1] on error (BUG-3 contract):
+#   word[0] = status code (e.g., MLA 13 / KDA 1)
+#   word[1] = (started<<0) | (ok<<1) | (sawInvalid<<2) | (rsPubFailed<<3) | (agPubFailed<<4)
+#   word[2] = low32(groupCode)
+#   word[3] = hdr.invalid
+STATUS_DIAG_BIT_STARTED = 1 << 0
+STATUS_DIAG_BIT_OK = 1 << 1
+STATUS_DIAG_BIT_SAW_INVALID = 1 << 2
+STATUS_DIAG_BIT_RS_PUB_FAILED = 1 << 3
+STATUS_DIAG_BIT_AG_PUB_FAILED = 1 << 4
+
+
+def decode_status_diag_words(words: Any) -> str:
+    """Format 4-word statusOut[0..3] failure diagnostics with decoded bitmask flags."""
+    if isinstance(words, torch.Tensor):
+        flat = words.detach().reshape(-1)[:4].cpu().tolist()
+    else:
+        flat = [int(v) for v in list(words)[:4]]
+    if not flat:
+        return "empty"
+    code = int(flat[0])
+    if len(flat) < 4:
+        return f"code={code},words={flat}"
+    w1, w2, w3 = int(flat[1]), int(flat[2]), int(flat[3])
+    if w1 == code and w2 == code and w3 == code:
+        return f"code={code}(legacy_fill)"
+    u1, u2, u3 = w1 & 0xFFFFFFFF, w2 & 0xFFFFFFFF, w3 & 0xFFFFFFFF
+    flags = (
+        f"started={int(bool(u1 & STATUS_DIAG_BIT_STARTED))},"
+        f"ok={int(bool(u1 & STATUS_DIAG_BIT_OK))},"
+        f"sawInvalid={int(bool(u1 & STATUS_DIAG_BIT_SAW_INVALID))},"
+        f"rsPubFailed={int(bool(u1 & STATUS_DIAG_BIT_RS_PUB_FAILED))},"
+        f"agPubFailed={int(bool(u1 & STATUS_DIAG_BIT_AG_PUB_FAILED))}"
+    )
+    return f"code={code},diag=[0x{u1:x},0x{u2:x},0x{u3:x}]({flags},groupCode=0x{u2:x},hdrInvalid={w3})"

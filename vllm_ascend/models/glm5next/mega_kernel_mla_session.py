@@ -361,6 +361,8 @@ class MlaGeometryBinding:
     spec_idx_slot_mapping_buf: torch.Tensor | None = None
     spec_idx_tail_slot_mapping_buf: torch.Tensor | None = None
     spec_status_bufs: dict[int, torch.Tensor] | None = None
+    spec_status_slab_slices: dict[int, torch.Tensor] | None = None
+    spec_status_slab_owners: dict[int, torch.Tensor | None] | None = None
 
 
 class MegaKernelMlaTorchSession:
@@ -660,9 +662,21 @@ class MegaKernelMlaTorchSession:
                     tokens_per_req=eff_tpr,
                 )
             )
-            spec_status_bufs = (
-                {eff_tpr: aligned_empty((eff_tpr, 8), torch.int32, dev).fill_(-(2**31))} if eff_tpr > 1 else None
-            )
+            spec_status_bufs: dict[int, torch.Tensor] | None = None
+            spec_status_slab_slices: dict[int, torch.Tensor] | None = None
+            spec_status_slab_owners: dict[int, torch.Tensor | None] | None = None
+            if eff_tpr > 1:
+                if hasattr(bucket, "alloc_mla_spec_status_slot"):
+                    spec_slc, spec_owner = bucket.alloc_mla_spec_status_slot(
+                        eff_tpr, total_mla_layers_hint=total_layers_hint
+                    )
+                    spec_slc.fill_(-(2**31))
+                    spec_status_bufs = {eff_tpr: spec_slc.view(eff_tpr, 8)}
+                    spec_status_slab_slices = {eff_tpr: spec_slc}
+                    spec_status_slab_owners = {eff_tpr: spec_owner}
+                else:
+                    spec_st = aligned_empty((eff_tpr, 8), torch.int32, dev).fill_(-(2**31))
+                    spec_status_bufs = {eff_tpr: spec_st}
             row_valid_buf = meta_src.row_valid_buf
             block_table_buf = meta_src.block_table_buf
             slot_mapping_buf = meta_src.slot_mapping_buf
@@ -755,6 +769,8 @@ class MegaKernelMlaTorchSession:
                 spec_idx_slot_mapping_buf=meta_src.spec_idx_slot_mapping_buf,
                 spec_idx_tail_slot_mapping_buf=meta_src.spec_idx_tail_slot_mapping_buf,
                 spec_status_bufs=spec_status_bufs,
+                spec_status_slab_slices=spec_status_slab_slices,
+                spec_status_slab_owners=spec_status_slab_owners,
             )
             self._bindings[key] = binding
             return binding
@@ -937,6 +953,7 @@ class MegaKernelMlaTorchSession:
                             delta = (tpr - 1) - t
                             if delta > 0:
                                 dst_t.sub_(delta)
+                            dst_t.clamp_(min=1)
                     return
                 if n > 0:
                     base = src[:n]
@@ -947,6 +964,7 @@ class MegaKernelMlaTorchSession:
                         delta = (tpr - 1) - t
                         if delta > 0:
                             dst_t.sub_(delta)
+                        dst_t.clamp_(min=1)
                 if prev_n < 0:
                     if n < rows:
                         dst[:, n:].zero_()

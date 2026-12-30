@@ -1792,7 +1792,7 @@ def test_full_graph_batched_preflight_single_d2h_and_slab_reset() -> None:
             plan_t1 = h.controller._plans[desc_t1]
             plan_t2 = h.controller._plans[desc_t2]
             assert plan_t1.status_slab_view is not None
-            assert plan_t2.status_slab_view is None
+            assert plan_t2.status_slab_view is not None
             assert any(tpr == 1 and rst is False for _, tpr, rst in seen_reset_flags)
             assert any(tpr == 2 and rst is True for _, tpr, rst in seen_reset_flags)
 
@@ -2738,7 +2738,7 @@ def test_in_graph_ssm_commit_rejects_when_triton_unavailable_or_dim_first() -> N
                 assert plan_no_triton is not None
                 assert plan_no_triton.direct_live_ssm is False
                 assert plan_no_triton.in_graph_ssm_commit is False
-                assert plan_no_triton.slot_buffers_for(0).conv_slots_i64.tolist() == [0, 0, 0, 0]
+                assert plan_no_triton.slot_buffers_for(0).conv_slots_i64.tolist() == [-1, -1, -1, -1]
 
             # 2. conv_state dim-first -> in_graph_ssm_commit=False even with Triton ops present
             h.layer0.self_attn._conv_state_dim_first = True

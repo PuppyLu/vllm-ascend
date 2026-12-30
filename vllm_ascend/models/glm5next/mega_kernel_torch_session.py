@@ -433,10 +433,12 @@ def _gather_compact_slots(dst: torch.Tensor, src: torch.Tensor, slots_i64: torch
         return
     if is_conv:
         if _physical_dim_first_conv(src):
-            selected = src.transpose(-1, -2).index_select(0, slots_i64)
+            safe_slots = slots_i64.clamp(min=0)
+            selected = src.transpose(-1, -2).index_select(0, safe_slots)
             if src.shape[1] > 3:
                 selected = selected[:, :, :3]
             dst.copy_(selected.transpose(-1, -2))
+            dst.masked_fill_((slots_i64 < 0).view((-1,) + (1,) * (dst.ndim - 1)), 0)
             return
         src_view = src if src.shape[1] == 3 else src[:, :3, :]
     else:
@@ -454,7 +456,9 @@ def _gather_compact_slots(dst: torch.Tensor, src: torch.Tensor, slots_i64: torch
         if triton_ops is not None:
             triton_ops[0](src_view, slots_i64, dst)
             return
-    torch.index_select(src_view, 0, slots_i64, out=dst)
+    safe_slots = slots_i64.clamp(min=0)
+    torch.index_select(src_view, 0, safe_slots, out=dst)
+    dst.masked_fill_((slots_i64 < 0).view((-1,) + (1,) * (dst.ndim - 1)), 0)
 
 
 def _gather_spec_conv_slots(
@@ -474,13 +478,15 @@ def _gather_spec_conv_slots(
     rows = int(slots_i64.shape[0])
     state_len = int(src.shape[1])
     dim = int(src.shape[2])
+    safe_slots = slots_i64.clamp(min=0)
     if _physical_dim_first_conv(src):
-        selected = src.transpose(-1, -2).index_select(0, slots_i64).transpose(-1, -2).contiguous()
+        selected = src.transpose(-1, -2).index_select(0, safe_slots).transpose(-1, -2).contiguous()
     else:
-        selected = src.index_select(0, slots_i64).contiguous()
-    idx3 = offsets_i64.unsqueeze(1) + arange_3
+        selected = src.index_select(0, safe_slots).contiguous()
+    idx3 = offsets_i64.clamp(min=0).unsqueeze(1) + arange_3
     flat_idx = (arange_rows_stride + idx3).reshape(-1)
     torch.index_select(selected.reshape(rows * state_len, dim), 0, flat_idx, out=dst.reshape(rows * 3, dim))
+    dst.masked_fill_((slots_i64 < 0).view(rows, 1, 1), 0)
 
 
 def _commit_compact_slots(
@@ -829,6 +835,62 @@ class _GeometryBucket:
         self._mla_status_slab: torch.Tensor | None = None
         self._mla_status_slab_cap: int = 0
         self._mla_status_slab_used: int = 0
+        self._mla_spec_status_slabs: dict[int, tuple[torch.Tensor, int, int]] = {}
+        self._kda_spec_status_slabs: dict[int, tuple[torch.Tensor, int, int]] = {}
+
+    def alloc_mla_spec_status_slot(
+        self, tokens_per_req: int, total_mla_layers_hint: int = 12
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Allocate a contiguous (tokens_per_req * 8)-int32 status slice for unrolled T>1 MLA layers."""
+        eff_tpr = max(1, int(tokens_per_req))
+        slot_elems = eff_tpr * 8
+        entry = self._mla_spec_status_slabs.get(eff_tpr)
+        if entry is None:
+            cap = max(1, int(total_mla_layers_hint))
+            with torch.inference_mode(False):
+                slab = aligned_empty((cap * slot_elems,), torch.int32, self.device)
+            entry = (slab, cap, 0)
+            self._mla_spec_status_slabs[eff_tpr] = entry
+        slab, cap, used = entry
+        if used < cap:
+            self._mla_spec_status_slabs[eff_tpr] = (slab, cap, used + 1)
+            start = used * slot_elems
+            return slab[start : start + slot_elems], slab
+        with torch.inference_mode(False):
+            slc = aligned_empty((slot_elems,), torch.int32, self.device)
+        return slc, None
+
+    def alloc_kda_spec_status_slot(
+        self, tokens_per_req: int, total_layers_hint: int = 1
+    ) -> tuple[tuple[tuple[torch.Tensor, ...], ...], torch.Tensor, torch.Tensor | None]:
+        """Allocate contiguous per-step KDA status snapshots from a unified T>1 bucket slab."""
+        eff_tpr = max(1, int(tokens_per_req))
+        step_stride = _STATUS_SLAB_ELEMS_PER_ROW * self.rows
+        layer_stride = eff_tpr * step_stride
+        entry = self._kda_spec_status_slabs.get(eff_tpr)
+        if entry is None:
+            cap = max(1, int(total_layers_hint))
+            with torch.inference_mode(False):
+                slab = aligned_empty((cap * layer_stride,), torch.int32, self.device)
+                slab.zero_()
+            entry = (slab, cap, 0)
+            self._kda_spec_status_slabs[eff_tpr] = entry
+        slab, cap, used = entry
+        if used < cap:
+            self._kda_spec_status_slabs[eff_tpr] = (slab, cap, used + 1)
+            start = used * layer_stride
+            layer_slab = slab[start : start + layer_stride]
+            owner: torch.Tensor | None = slab
+        else:
+            with torch.inference_mode(False):
+                layer_slab = aligned_empty((layer_stride,), torch.int32, self.device)
+                layer_slab.zero_()
+            owner = None
+        snaps = tuple(
+            tuple(_slice_status_layer_buffers(layer_slab[t * step_stride : (t + 1) * step_stride], self.rows).values())
+            for t in range(eff_tpr)
+        )
+        return snaps, layer_slab, owner
 
     def alloc_mla_status_slot(self, total_mla_layers_hint: int = 12) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Allocate an 8-int32 status_out slice for one MLA layer from a compact MLA-only slab.
@@ -1453,6 +1515,8 @@ class _LayerSpecBuffers:
     prov_conv_spec: torch.Tensor
     prov_rec_snaps: tuple[torch.Tensor, ...]
     status_snaps: tuple[tuple[torch.Tensor, ...], ...]
+    status_slab_slice: torch.Tensor | None = None
+    status_slab_owner: torch.Tensor | None = None
 
     @property
     def all_status_buffers(self) -> tuple[torch.Tensor, ...]:
@@ -1949,8 +2013,8 @@ class MegaKernelTorchSession:
                 aligned_empty((rows, self.heads_per_shard, 128, 128), torch.float32, self.device)
                 for _ in range(tokens_per_req - 1)
             )
-        status_snaps = tuple(
-            tuple(torch.empty_like(buf) for buf in binding.status_buffers.values()) for _ in range(tokens_per_req)
+        status_snaps, status_slab_slice, status_slab_owner = binding.bucket.alloc_kda_spec_status_slot(
+            tokens_per_req, max(1, len(self.pool._sessions))
         )
         binding.bank.get_spec_outputs(tokens_per_req)
         binding.bucket.get_conv_gather_indices(2 + tokens_per_req)
@@ -1959,6 +2023,8 @@ class MegaKernelTorchSession:
             prov_conv_spec=prov_conv_spec,
             prov_rec_snaps=prov_rec_snaps,
             status_snaps=status_snaps,
+            status_slab_slice=status_slab_slice,
+            status_slab_owner=status_slab_owner,
         )
         binding.spec_buffers[tokens_per_req] = spec_buf
         return spec_buf

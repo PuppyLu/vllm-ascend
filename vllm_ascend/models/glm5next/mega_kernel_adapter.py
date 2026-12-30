@@ -16,6 +16,7 @@ from vllm_ascend.models.glm5next.mega_kernel_abi import (
     MC2_INPUT_NAMES,
     aligned_empty,
     check_eps_close,
+    decode_status_diag_words,
 )
 from vllm_ascend.models.glm5next.mega_kernel_abi import (
     non_overlapping_positive_strides as _non_overlapping_positive_strides,
@@ -2818,6 +2819,12 @@ class MlaDecodeLayerAdapter:
             else:
                 any_bad = bool(local_bad)
             if any_bad:
+                if local_bad:
+                    logger.error(
+                        "MegaKernel MLA layer %s status failure: %s",
+                        this.layer_idx,
+                        decode_status_diag_words(binding.outputs[6]),
+                    )
                 pool = getattr(adapter.backend.session, "pool", None)
                 if pool is not None and hasattr(pool, "_mark_sessions_failed"):
                     pool._mark_sessions_failed()

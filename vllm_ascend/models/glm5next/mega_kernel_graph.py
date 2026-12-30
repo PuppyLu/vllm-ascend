@@ -153,6 +153,9 @@ class FullGraphPlan:
     mla_meta_groups: dict[Any, MlaMetadataGroupBuffers] = field(default_factory=dict)
     requires_sync_mla_status: bool | None = None
     tbatch_fusion: bool = False
+    kda_tbatch_fusion: bool = False
+    mla_tbatch_fusion: bool = False
+    extra_bucket_keys: tuple[tuple[int, int], ...] = ()
     kda_state_commit_mode: str = "direct_spec_slots"
     fast_kda_layers: list[tuple[Any, Any, bool]] | None = field(default=None, init=False)
 
@@ -399,6 +402,36 @@ class MegaKernelGraphController:
             and (plan.tokens_per_req == 1 or bool(getattr(plan, "tbatch_fusion", False)))
             and (self.world <= 1 or not plan.mla_layers)
         )
+
+    def _can_use_kda_tbatch_fusion(self, padded_rows: int, tokens_per_req: int) -> bool:
+        """Return True iff KDA layers can run opt-in Key-31 single-launch T>1 fusion."""
+        if not self.enable_mtp_tbatch_fusion:
+            return False
+        if not can_use_mtp_tbatch_fusion(padded_rows, tokens_per_req):
+            return False
+        kda_sessions = [
+            getattr(backend, "session", None)
+            for layer, backend in self.layer_entries
+            if getattr(layer, "layer_kind", None) != "mla"
+        ]
+        if not kda_sessions:
+            return False
+        return all(bool(getattr(session, "supports_tbatch_fusion", False)) for session in kda_sessions)
+
+    def _can_use_mla_tbatch_fusion(self, padded_rows: int, tokens_per_req: int) -> bool:
+        """Return True iff MLA layers can run opt-in Key-31 single-launch T>1 fusion."""
+        if not self.enable_mtp_tbatch_fusion:
+            return False
+        if not can_use_mtp_tbatch_fusion(padded_rows, tokens_per_req):
+            return False
+        mla_sessions = [
+            getattr(backend, "session", None)
+            for layer, backend in self.layer_entries
+            if getattr(layer, "layer_kind", None) == "mla"
+        ]
+        if not mla_sessions:
+            return False
+        return all(bool(getattr(session, "supports_tbatch_fusion", False)) for session in mla_sessions)
 
     def _can_use_tbatch_fusion(self, padded_rows: int, tokens_per_req: int) -> bool:
         """Return True iff opt-in Key-31 single-launch T>1 fusion is active and supported by all sessions."""
@@ -767,10 +800,14 @@ class MegaKernelGraphController:
         tokens_per_req: int,
         *,
         tbatch_fusion: bool = False,
+        prev_tbatch: bool | None = None,
+        next_tbatch: bool | None = None,
     ) -> bool:
         """Return True iff ``next_layer`` will statically bind ``prev_layer``'s output bank."""
+        eff_prev_tb = tbatch_fusion if prev_tbatch is None else bool(prev_tbatch)
+        eff_next_tb = tbatch_fusion if next_tbatch is None else bool(next_tbatch)
         return (
-            (tokens_per_req == 1 or tbatch_fusion)
+            (tokens_per_req == 1 or (eff_prev_tb and eff_next_tb))
             and next_layer.layer_idx > 0
             and next_layer.layer_idx == prev_layer.layer_idx + 1
             and prev_layer.layer_idx != getattr(prev_layer, "num_hidden_layers", -1) - 1
@@ -823,17 +860,18 @@ class MegaKernelGraphController:
         ):
             raise MegaKernelCollectiveError("FULL graph capture geometry disagrees across ranks; abort job")
 
-        local_tbatch = self._can_use_tbatch_fusion(padded_rows, tokens_per_req)
+        has_kda = any(getattr(layer, "layer_kind", None) != "mla" for layer, _ in self.layer_entries)
+        has_mla = any(getattr(layer, "layer_kind", None) == "mla" for layer, _ in self.layer_entries)
+        local_kda_tbatch = self._can_use_kda_tbatch_fusion(padded_rows, tokens_per_req) if has_kda else False
+        local_mla_tbatch = self._can_use_mla_tbatch_fusion(padded_rows, tokens_per_req) if has_mla else False
         local_direct = False
         local_direct_strided = False
         direct_reject_reason: str | None = None
-        if self.direct_live_ssm and (tokens_per_req == 1 or local_tbatch):
+        if self.direct_live_ssm and (tokens_per_req == 1 or local_kda_tbatch):
             local_direct, local_direct_strided, direct_reject_reason = self._check_local_direct_live_ssm(
                 tokens_per_req=tokens_per_req,
-                tbatch_fusion=local_tbatch,
+                tbatch_fusion=local_kda_tbatch,
             )
-
-        has_kda = any(getattr(layer, "layer_kind", None) != "mla" for layer, _ in self.layer_entries)
         local_in_graph_commit = False
         in_graph_reject_reason: str | None = None
         if has_kda and tokens_per_req == 1 and (self.direct_live_ssm or self.fast_full_graph_replay):
@@ -888,13 +926,22 @@ class MegaKernelGraphController:
                         break
 
         ssm_flags = torch.tensor(
-            [1 if local_direct else 0, 1 if local_in_graph_commit else 0, 1 if local_tbatch else 0],
+            [
+                1 if local_direct else 0,
+                1 if local_in_graph_commit else 0,
+                1 if local_kda_tbatch else 0,
+                1 if local_mla_tbatch else 0,
+            ],
             dtype=torch.int32,
             device=self.control_device,
         )
         dist.all_reduce(ssm_flags, op=dist.ReduceOp.MIN, group=self.control_group)
-        use_tbatch = bool(ssm_flags[2].item())
-        use_direct = bool(ssm_flags[0].item()) and (tokens_per_req == 1 or use_tbatch)
+        use_kda_tbatch = bool(ssm_flags[2].item())
+        use_mla_tbatch = bool(ssm_flags[3].item())
+        use_tbatch = (
+            (use_kda_tbatch if has_kda else True) and (use_mla_tbatch if has_mla else True) and (has_kda or has_mla)
+        )
+        use_direct = bool(ssm_flags[0].item()) and (tokens_per_req == 1 or use_kda_tbatch)
         use_in_graph_commit = (not use_direct) and (tokens_per_req == 1) and bool(ssm_flags[1].item())
         if not use_direct and direct_reject_reason is not None:
             if use_in_graph_commit:
@@ -912,8 +959,14 @@ class MegaKernelGraphController:
         plan: FullGraphPlan | None = None
         try:
             stream_ptr = int(stream.npu_stream)
-            packed_rows = padded_rows * tokens_per_req if use_tbatch else padded_rows
-            bucket_key = (packed_rows, stream_ptr)
+            kda_packed_rows = padded_rows * tokens_per_req if use_kda_tbatch else padded_rows
+            mla_packed_rows = padded_rows * tokens_per_req if use_mla_tbatch else padded_rows
+            kda_bucket_key = (kda_packed_rows, stream_ptr)
+            mla_bucket_key = (mla_packed_rows, stream_ptr)
+            bucket_key = kda_bucket_key if has_kda else mla_bucket_key
+            extra_bucket_keys: tuple[tuple[int, int], ...] = (
+                (mla_bucket_key,) if (has_kda and has_mla and mla_bucket_key != kda_bucket_key) else ()
+            )
             dev = self.pool.device
             layer_slot_groups, group_keys = self._resolve_layer_slot_groups()
             slot_groups: dict[Any, SlotGroupBuffers] = {}
@@ -939,11 +992,11 @@ class MegaKernelGraphController:
                     else:
                         state_idx_buf = aligned_empty((padded_rows, 2), torch.int32, dev).fill_(-1)
                 conv_off_i32 = (
-                    aligned_empty((padded_rows,), torch.int32, dev).zero_() if (use_tbatch and use_direct) else None
+                    aligned_empty((padded_rows,), torch.int32, dev).zero_() if (use_kda_tbatch and use_direct) else None
                 )
                 spec_rec_i32 = (
                     aligned_empty((padded_rows, tokens_per_req), torch.int32, dev).fill_(-1)
-                    if (use_tbatch and use_direct)
+                    if (use_kda_tbatch and use_direct)
                     else None
                 )
                 slot_groups[gkey] = SlotGroupBuffers(
@@ -1003,7 +1056,7 @@ class MegaKernelGraphController:
                         break
                 if can_share_mla_meta:
                     meta_bucket = (
-                        self.pool.get_or_create_bucket(packed_rows, stream_ptr)
+                        self.pool.get_or_create_bucket(mla_packed_rows, stream_ptr)
                         if hasattr(self.pool, "get_or_create_bucket")
                         else None
                     )
@@ -1016,11 +1069,11 @@ class MegaKernelGraphController:
                             )
                             if tokens_per_req > 1:
                                 group_kwargs["tokens_per_req"] = tokens_per_req
-                            if use_tbatch:
+                            if use_mla_tbatch:
                                 group_kwargs["tbatch_fusion"] = True
                                 group_kwargs["batch_reqs"] = padded_rows
                             bufs = meta_bucket.get_or_create_mla_meta_group(
-                                (tokens_per_req, use_tbatch, mgkey), **group_kwargs
+                                (tokens_per_req, use_mla_tbatch, mgkey), **group_kwargs
                             )
                             bufs.set_inactive_rows()
                             mla_meta_groups[mgkey] = bufs
@@ -1032,11 +1085,12 @@ class MegaKernelGraphController:
                                 tail_bt_cols=2,
                                 device=dev,
                                 tokens_per_req=tokens_per_req,
-                                tbatch_fusion=use_tbatch,
+                                tbatch_fusion=use_mla_tbatch,
                             )
 
             layer_bindings: dict[int, Any] = {}
-            bucket = None
+            kda_bucket = None
+            mla_bucket = None
             aux_layers = self._aux_hidden_state_layers()
             direct_prev_layers: set[int] = set()
             direct_next_layers: set[int] = set()
@@ -1046,6 +1100,12 @@ class MegaKernelGraphController:
             mla_live_layouts: dict[int, tuple[Any, ...]] = {}
             for idx_i, (layer, backend) in enumerate(self.layer_entries):
                 is_mla = getattr(layer, "layer_kind", None) == "mla"
+                layer_uses_tbatch = use_mla_tbatch if is_mla else use_kda_tbatch
+                prev_uses_tbatch = (
+                    (use_mla_tbatch if getattr(prev_entry[0], "layer_kind", None) == "mla" else use_kda_tbatch)
+                    if prev_entry is not None
+                    else False
+                )
                 direct_prev_bank = None
                 if (
                     prev_entry is not None
@@ -1055,7 +1115,8 @@ class MegaKernelGraphController:
                         layer,
                         backend,
                         tokens_per_req,
-                        tbatch_fusion=use_tbatch,
+                        prev_tbatch=prev_uses_tbatch,
+                        next_tbatch=layer_uses_tbatch,
                     )
                     and getattr(prev_entry[2], "bank", None) is not None
                 ):
@@ -1070,7 +1131,7 @@ class MegaKernelGraphController:
                         ensure_kwargs["shared_meta_bufs"] = mla_meta_groups[mgkey]
                     if tokens_per_req > 1:
                         ensure_kwargs["tokens_per_req"] = tokens_per_req
-                    if use_tbatch:
+                    if use_mla_tbatch:
                         ensure_kwargs["tbatch_fusion"] = True
                     binding = backend.session.ensure_geometry(
                         padded_rows,
@@ -1092,21 +1153,29 @@ class MegaKernelGraphController:
                     mla_live_layouts[layer.layer_idx] = self._mla_live_cache_layout(
                         kv_cache, idx_k_cache, idx_tail_cache
                     )
+                    mla_bucket = binding.bucket
                 else:
+                    next_layer_obj = self.layer_entries[idx_i + 1][0] if idx_i + 1 < len(self.layer_entries) else None
+                    next_uses_tbatch = (
+                        (use_mla_tbatch if getattr(next_layer_obj, "layer_kind", None) == "mla" else use_kda_tbatch)
+                        if next_layer_obj is not None
+                        else False
+                    )
                     next_links_direct = idx_i + 1 < len(self.layer_entries) and self._will_link_direct_prev(
                         layer,
                         backend,
                         self.layer_entries[idx_i + 1][0],
                         self.layer_entries[idx_i + 1][1],
                         tokens_per_req,
-                        tbatch_fusion=use_tbatch,
+                        prev_tbatch=use_kda_tbatch,
+                        next_tbatch=next_uses_tbatch,
                     )
                     is_final_layer = layer.layer_idx == getattr(layer, "num_hidden_layers", -1) - 1
                     use_compact_mhc_exit = (
                         self.compact_mhc_exit_static
                         and self.zero_copy_kda_exit
-                        and (tokens_per_req == 1 or use_tbatch)
-                        and packed_rows > 1
+                        and (tokens_per_req == 1 or use_kda_tbatch)
+                        and kda_packed_rows > 1
                         and not is_final_layer
                         and not next_links_direct
                         and bool(getattr(getattr(backend.session, "config", None), "native_shared", False))
@@ -1118,7 +1187,7 @@ class MegaKernelGraphController:
                     if getattr(layer.self_attn, "_conv_state_dim_first", False):
                         conv_state = conv_state.transpose(-1, -2)
                     recurrent_state = layer.self_attn.kv_cache[1]
-                    if use_tbatch:
+                    if use_kda_tbatch:
                         ensure_kwargs["tokens_per_req"] = tokens_per_req
                         ensure_kwargs["tbatch_fusion"] = True
                         if use_direct:
@@ -1138,15 +1207,16 @@ class MegaKernelGraphController:
                         binding.bucket.get_conv_gather_indices(int(conv_state.shape[1]))
                     if getattr(binding, "compact_mhc_exit", False):
                         compact_mhc_exit_count += 1
+                    kda_bucket = binding.bucket
                 if direct_prev_bank is not None and prev_entry is not None:
                     direct_prev_layers.add(layer.layer_idx)
                     if layer.layer_idx not in aux_layers:
                         direct_next_layers.add(prev_entry[0].layer_idx)
-                bucket = binding.bucket
-                if tokens_per_req > 1 and not use_tbatch and not is_mla:
+                if tokens_per_req > 1 and not use_kda_tbatch and not is_mla:
                     backend.session.ensure_spec_buffers(binding, tokens_per_req)
                 layer_bindings[layer.layer_idx] = binding
                 prev_entry = (layer, backend, binding)
+            bucket = kda_bucket if kda_bucket is not None else mla_bucket
             assert bucket is not None
             kda_entries = [(lyr, b) for lyr, b in self.layer_entries if getattr(lyr, "layer_kind", None) != "mla"]
             # Always record capture-time live KDA cache pointers for every bound
@@ -1160,8 +1230,10 @@ class MegaKernelGraphController:
                 rep_live_ptrs[layer.layer_idx] = (int(cs.data_ptr()), int(rs.data_ptr()))
                 rep_live_layouts[layer.layer_idx] = self._kda_live_cache_layout(layer, cs, rs)
             self.pool.pin_geometry(bucket_key)
+            for ek in extra_bucket_keys:
+                self.pool.pin_geometry(ek)
             first_bufs = slot_groups[group_keys[0]]
-            if tokens_per_req == 1 or use_tbatch:
+            if tokens_per_req == 1 or use_kda_tbatch:
                 status_slab_view = (
                     _contiguous_status_slab_view(
                         [
@@ -1176,6 +1248,18 @@ class MegaKernelGraphController:
                     if kda_entries
                     else None
                 )
+            else:
+                kda_spec_slices = []
+                kda_spec_owners = []
+                for layer, _ in kda_entries:
+                    spec_map = getattr(layer_bindings[layer.layer_idx], "spec_buffers", None)
+                    sb = spec_map.get(tokens_per_req) if isinstance(spec_map, dict) else None
+                    kda_spec_slices.append(getattr(sb, "status_slab_slice", None))
+                    kda_spec_owners.append(getattr(sb, "status_slab_owner", None))
+                status_slab_view = (
+                    _contiguous_status_slab_view(kda_spec_slices, kda_spec_owners) if kda_entries else None
+                )
+            if tokens_per_req == 1 or use_mla_tbatch:
                 mla_status_slab_view = (
                     _contiguous_status_slab_view(
                         [
@@ -1191,16 +1275,6 @@ class MegaKernelGraphController:
                     else None
                 )
             else:
-                kda_spec_slices = []
-                kda_spec_owners = []
-                for layer, _ in kda_entries:
-                    spec_map = getattr(layer_bindings[layer.layer_idx], "spec_buffers", None)
-                    sb = spec_map.get(tokens_per_req) if isinstance(spec_map, dict) else None
-                    kda_spec_slices.append(getattr(sb, "status_slab_slice", None))
-                    kda_spec_owners.append(getattr(sb, "status_slab_owner", None))
-                status_slab_view = (
-                    _contiguous_status_slab_view(kda_spec_slices, kda_spec_owners) if kda_entries else None
-                )
                 mla_spec_slices = []
                 mla_spec_owners = []
                 for layer, _ in mla_layers:
@@ -1214,7 +1288,7 @@ class MegaKernelGraphController:
             if status_slab_view is not None:
                 reset_kda_status_slab(
                     status_slab_view,
-                    packed_rows,
+                    kda_packed_rows,
                     skip_unused_diag=self._kda_skip_unused_diag,
                     zero_full=True,
                 )
@@ -1251,18 +1325,24 @@ class MegaKernelGraphController:
                 mla_meta_groups=mla_meta_groups,
                 requires_sync_mla_status=bool(mla_layers) and bool(self.mla_require_sync_status),
                 tbatch_fusion=use_tbatch,
+                kda_tbatch_fusion=use_kda_tbatch,
+                mla_tbatch_fusion=use_mla_tbatch,
+                extra_bucket_keys=extra_bucket_keys,
                 kda_state_commit_mode=self.kda_state_commit_mode,
             )
             # Warmup and capture run on padding rows (-1, -1) so dummy batches never mutate KV cache.
             plan.set_inactive_capture_rows()
             logger.info(
-                "MegaKernel prepared FULL graph plan rows=%s tpr=%s tbatch_fusion=%s packed_rows=%s "
-                "direct_live_ssm=%s (strided=%s) in_graph_ssm_commit=%s fast_replay=%s "
-                "direct_links=%s compact_mhc_exits=%s",
+                "MegaKernel prepared FULL graph plan rows=%s tpr=%s tbatch_fusion=%s (kda=%s, mla=%s) "
+                "kda_rows=%s mla_rows=%s direct_live_ssm=%s (strided=%s) in_graph_ssm_commit=%s "
+                "fast_replay=%s direct_links=%s compact_mhc_exits=%s",
                 padded_rows,
                 tokens_per_req,
                 use_tbatch,
-                packed_rows,
+                use_kda_tbatch,
+                use_mla_tbatch,
+                kda_packed_rows,
+                mla_packed_rows,
                 use_direct,
                 use_direct and local_direct_strided,
                 use_in_graph_commit,
@@ -1422,7 +1502,10 @@ class MegaKernelGraphController:
             actual_rows = int(self.gate.current_step_actual_rows())
             physical_rows = int(self.gate.current_step_rows())
             tokens_per_req = int(self.gate.current_step_tokens_per_req())
-            is_tbatch = bool(getattr(plan, "tbatch_fusion", False)) and plan.tokens_per_req > 1
+            is_tbatch = (
+                bool(getattr(plan, "kda_tbatch_fusion", getattr(plan, "tbatch_fusion", False)))
+                and plan.tokens_per_req > 1
+            )
             if (
                 physical_rows != plan.padded_rows
                 or tokens_per_req != plan.tokens_per_req
@@ -2661,14 +2744,17 @@ class MegaKernelGraphController:
                 or need_sync_mla
                 or (self.status_check_interval > 0 and (plan.replay_count + 1) % self.status_check_interval == 0)
             )
-        is_single_launch = plan.tokens_per_req == 1 or bool(getattr(plan, "tbatch_fusion", False))
-        kda_slab_rows = plan.padded_tokens if bool(getattr(plan, "tbatch_fusion", False)) else plan.padded_rows
+        kda_tb = bool(getattr(plan, "kda_tbatch_fusion", getattr(plan, "tbatch_fusion", False)))
+        mla_tb = bool(getattr(plan, "mla_tbatch_fusion", getattr(plan, "tbatch_fusion", False)))
+        is_kda_single = plan.tokens_per_req == 1 or kda_tb
+        is_mla_single = plan.tokens_per_req == 1 or mla_tb
+        kda_slab_rows = plan.padded_tokens if kda_tb else plan.padded_rows
         if need_status_check:
             if not skip_stream_sync:
                 self._sync_status_stream_before_reset()
             if plan.mla_status_slab_view is not None:
                 plan.mla_status_slab_view.fill_(-(2**31))
-            elif is_single_launch:
+            elif is_mla_single:
                 for mla_layer, _ in plan.mla_layers:
                     plan.layer_bindings[mla_layer.layer_idx].outputs[6].fill_(-(2**31))
             if _is_self_contained_ssm(plan):
@@ -2683,7 +2769,7 @@ class MegaKernelGraphController:
                         if self.dp_compact_status and async_status:
                             slab = slab[::_KDA_STATUS_BLOCK_WORDS]
                         slab.fill_(-(2**31))
-                elif is_single_launch:
+                elif is_kda_single:
                     for kda_layer, _ in self.layer_entries:
                         if getattr(kda_layer, "layer_kind", None) == "mla":
                             continue
@@ -2772,7 +2858,7 @@ class MegaKernelGraphController:
                         dst.copy_(src)
                     if actual_rows < prev_active:
                         slot_bufs.state_indices_i32[actual_rows:prev_active].fill_(-1)
-                    if bool(getattr(plan, "tbatch_fusion", False)) and plan.tokens_per_req > 1:
+                    if kda_tb and plan.tokens_per_req > 1:
                         if (
                             slot_bufs.conv_offsets_i32 is not None
                             and getattr(decoded, "conv_offsets_i64", None) is not None
@@ -2795,9 +2881,7 @@ class MegaKernelGraphController:
                         slot_bufs.rec_init_slots_i64[actual_rows:prev_active].fill_(-1)
             plan.last_active_rows = actual_rows
             return
-        plan.bucket.set_active_rows(
-            actual_rows * plan.tokens_per_req if bool(getattr(plan, "tbatch_fusion", False)) else actual_rows
-        )
+        plan.bucket.set_active_rows(actual_rows * plan.tokens_per_req if kda_tb else actual_rows)
         if plan.status_slab_view is not None:
             reset_kda_status_slab(
                 plan.status_slab_view,
@@ -2975,7 +3059,10 @@ class MegaKernelGraphController:
         """Apply optional Mode-B post-accept checkpoint_replay commit across KDA layers (no-op in Mode-A)."""
         if getattr(plan, "kda_state_commit_mode", "direct_spec_slots") != "checkpoint_replay":
             return 0
-        if not bool(getattr(plan, "tbatch_fusion", False)) or plan.tokens_per_req <= 1:
+        if (
+            not bool(getattr(plan, "kda_tbatch_fusion", getattr(plan, "tbatch_fusion", False)))
+            or plan.tokens_per_req <= 1
+        ):
             return 0
         if commit_fn is None:
             return 0
@@ -3485,12 +3572,13 @@ class MegaKernelGraphController:
                             removed = controller._plans.pop(desc, None)
                             controller._captured_mk_descs.discard(desc)
                             controller._verified_fast_descs.pop(desc, None)
-                            if (
-                                removed is not None
-                                and hasattr(controller.pool, "unpin_geometry")
-                                and not any(p.bucket_key == removed.bucket_key for p in controller._plans.values())
-                            ):
-                                controller.pool.unpin_geometry(removed.bucket_key)
+                            if removed is not None and hasattr(controller.pool, "unpin_geometry"):
+                                active_bkeys = {p.bucket_key for p in controller._plans.values()}
+                                for p in controller._plans.values():
+                                    active_bkeys.update(getattr(p, "extra_bucket_keys", ()))
+                                for rem_key in (removed.bucket_key, *getattr(removed, "extra_bucket_keys", ())):
+                                    if rem_key not in active_bkeys:
+                                        controller.pool.unpin_geometry(rem_key)
                 raise
             finally:
                 controller._capture_lock.release()

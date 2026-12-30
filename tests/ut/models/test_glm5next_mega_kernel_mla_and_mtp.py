@@ -4956,7 +4956,8 @@ def test_sprint1_key31_zero_unroll_full_graph_t234_and_fallback():
         assert plan.mla_status_slab_view is not None and int(plan.mla_status_slab_view.numel()) == 8
         # Compact mHC exit unlocked on exit KDA layer 2!
         assert plan.layer_bindings[2].compact_mhc_exit is True
-        # Key-31 ABI verification: KDA has 48 inputs & 10 int_attrs[-1]==T; MLA has 17 int_attrs[-1]==T
+        # Key-31 ABI verification: KDA has 48 inputs & 10 int_attrs[-1]==T;
+        # MLA matches wt-mtp-ops exact 51-input / 7-output / 16-int-attr ABI with int_attrs[0] == 1 | (T << 4)!
         assert len(kda_handles) == 2
         for _, kh in kda_handles:
             assert len(kh.inputs) == 48
@@ -4964,7 +4965,11 @@ def test_sprint1_key31_zero_unroll_full_graph_t234_and_fallback():
             assert kh.inputs[45] is not None and tuple(kh.inputs[45].shape) == (B, tpr)  # spec_rec_slots
             assert kh.inputs[46] is not None and tuple(kh.inputs[46].shape) == (B,)  # conv_offsets
         assert len(mla_handles) == 1
-        assert len(mla_handles[0][1].int_attrs) == 17 and mla_handles[0][1].int_attrs[-1] == tpr
+        assert len(mla_handles[0][1].inputs) == 51
+        assert len(mla_handles[0][1].outputs) == 7
+        assert len(mla_handles[0][1].int_attrs) == 16
+        assert mla_handles[0][1].int_attrs[0] == _ABI.pack_mla_mode_attr(1, tokens_per_req=tpr)
+        assert mla_handles[0][1].int_attrs[0] == (1 | (tpr << 4))
         # MLA metadata buffers: flat [M] token arrays + request-indexed [B, ...] block_table!
         mb = plan.layer_bindings[1]
         assert tuple(mb.row_valid_buf.shape) == (M,)
@@ -5140,9 +5145,244 @@ def test_sprint1_key31_zero_unroll_full_graph_t234_and_fallback():
             plan_fb = ctrl_fb.prepare_capture_plan(desc_fb, types.SimpleNamespace(npu_stream=802))
         assert plan_fb is not None, case_name
         assert plan_fb.tbatch_fusion is False, case_name
+        assert plan_fb.mla_tbatch_fusion is False, case_name
         assert plan_fb.layer_bindings[1].spec_seq_lens_buf is not None, case_name
         assert len(fb_mla_handles[-1].int_attrs) == 16, case_name
+        assert fb_mla_handles[-1].int_attrs[0] == 1, case_name
         mla_fb_sess.close()
+
+    # --- Part C: Hybrid Key-31 (MLA Key-31 single-launch + KDA Key-30 unrolled) + real wt-mtp-ops loader probe ---
+    assert _ABI.pack_mla_mode_attr(1) == 1
+    assert _ABI.pack_mla_mode_attr(1, tokens_per_req=2) == 0x21
+    assert _ABI.pack_mla_mode_attr(1, tokens_per_req=3) == 0x31
+    assert _ABI.pack_mla_mode_attr(1, tokens_per_req=4) == 0x41
+    assert _ABI.pack_mla_mode_attr(1, tokens_per_req=4, skip_topk=True) == 0x141
+    assert _ABI.pack_mla_mode_attr(1, tokens_per_req=4, export_topk=True) == 0x241
+    with pytest.raises(ValueError, match="cannot both be True"):
+        _ABI.pack_mla_mode_attr(1, skip_topk=True, export_topk=True)
+    with pytest.raises(ValueError, match="tokens_per_req"):
+        _ABI.pack_mla_mode_attr(1, tokens_per_req=5)
+
+    # Probe loader on exact wt-mtp-ops lightning_glm_mla_moe.py surface (16 int_attrs, 7 float_attrs)
+    ops_mla_mod = types.ModuleType("wt_mtp_ops_mla_ext")
+    ops_mla_mod.max_int_attrs = 16  # type: ignore[attr-defined]
+    ops_mla_mod.max_float_attrs = 7  # type: ignore[attr-defined]
+    ops_mla_mod.supports_tp_world_size = lambda: True  # type: ignore[attr-defined]
+    ops_mla_mod.supports_idx_k_norm_eps = lambda: True  # type: ignore[attr-defined]
+    ops_mla_mod.supports_repeatable_executor = lambda: True  # type: ignore[attr-defined]
+    ops_mla_mod.prepare_lightning_glm_mla_moe = lambda *a, **k: None  # type: ignore[attr-defined]
+    ops_mla_mod.lightning_glm_mla_moe_out = lambda *a, **k: a[1]  # type: ignore[attr-defined]
+    prev_flags = (
+        _MLA_SESSION._MLA_EXTENSION_SUPPORTS_TP_WORLD_SIZE,
+        _MLA_SESSION._MLA_EXTENSION_CAPABILITY_DECLARED,
+        _MLA_SESSION._MLA_EXTENSION_SUPPORTS_IDX_K_NORM_EPS,
+        _MLA_SESSION._MLA_EXTENSION_SUPPORTS_TBATCH,
+        _MLA_SESSION._MLA_EXTENSION_SUPPORTS_SKIP_TOPK,
+        _MLA_SESSION._MLA_EXTENSION_SUPPORTS_EXTERNAL_TOPK_IO,
+    )
+    try:
+        fake_ops_ns = types.SimpleNamespace(lightning_glm_mla_moe_out=ops_mla_mod.lightning_glm_mla_moe_out)
+        with (
+            patch.dict(
+                sys.modules,
+                {"cann_ops_transformer_custom.ops.glm.lightning_glm_mla_moe.lightning_glm_mla_moe": ops_mla_mod},
+            ),
+            patch.object(torch.ops, "cann_ops_transformer", fake_ops_ns, create=True),
+        ):
+            _MLA_SESSION.load_torch_mla_extension(load_module=False)
+        assert _MLA_SESSION.mla_extension_supports_tp_world_size() is True
+        assert _MLA_SESSION.mla_extension_supports_idx_k_norm_eps() is True
+        assert _MLA_SESSION.mla_extension_supports_tbatch() is True
+        assert _MLA_SESSION.mla_extension_supports_skip_topk() is False
+        assert _MLA_SESSION.mla_extension_supports_external_topk_io() is False
+    finally:
+        (
+            _MLA_SESSION._MLA_EXTENSION_SUPPORTS_TP_WORLD_SIZE,
+            _MLA_SESSION._MLA_EXTENSION_CAPABILITY_DECLARED,
+            _MLA_SESSION._MLA_EXTENSION_SUPPORTS_IDX_K_NORM_EPS,
+            _MLA_SESSION._MLA_EXTENSION_SUPPORTS_TBATCH,
+            _MLA_SESSION._MLA_EXTENSION_SUPPORTS_SKIP_TOPK,
+            _MLA_SESSION._MLA_EXTENSION_SUPPORTS_EXTERNAL_TOPK_IO,
+        ) = prev_flags
+
+    # Hybrid 3-layer KDA0 -> MLA1 -> KDA2 FULL graph: KDA unrolled Key-30 (B=4) + MLA Key-31 single-launch (M=12)!
+    pool_hyb = SharedStepBufferPool(dev, max_cached_geometries=8, control_device=dev)
+    B_hyb, tpr_hyb = 4, 3
+    M_hyb = B_hyb * tpr_hyb
+    ring_cap_hyb = 4 + (tpr_hyb - 1)
+    hyb_kda_handles: list[tuple[int, _RecordingHandle]] = []
+    hyb_mla_handles: list[tuple[int, _RecordingHandle]] = []
+
+    hkda0 = _make_fake_kda_layer(layer_idx=0, ep_rank=0, ep_world=16, tp_rank=0, tp_size=16)
+    hkda0.self_attn.pcp_size = 1
+    hkda0.self_attn.projection_tp = None
+    hkda0.self_attn.kv_cache = (
+        torch.zeros((16, 2 + tpr_hyb, 384), dtype=torch.bfloat16),
+        torch.zeros((16, 1, 128, 128), dtype=torch.float32),
+    )
+    hmla1 = _make_readiness_mla_layer(layer_idx=1, ep_rank=0, ep_world=16, tp_rank=0, tp_size=16)
+    hmla1.num_hidden_layers = 45
+    hmla1.self_attn.mla_attn.mla_attn.kv_cache = [torch.zeros((16, 128, 512), dtype=torch.bfloat16)]
+    hmla1.self_attn.indexer.k_cache.kv_cache = [torch.zeros((16, 128, 128), dtype=torch.bfloat16)]
+    hmla1.self_attn.indexer.tail_cache.kv_cache = [torch.zeros((8, ring_cap_hyb, 256), dtype=torch.float32)]
+    hkda2 = _make_fake_kda_layer(layer_idx=2, ep_rank=0, ep_world=16, tp_rank=0, tp_size=16)
+    hkda2.self_attn.pcp_size = 1
+    hkda2.self_attn.projection_tp = None
+    hkda2.self_attn.kv_cache = (
+        torch.zeros((16, 2 + tpr_hyb, 384), dtype=torch.bfloat16),
+        torch.zeros((16, 1, 128, 128), dtype=torch.float32),
+    )
+
+    hkda0_sess = _make_kda_session(pool_hyb, 0, 0, hyb_kda_handles, supports_tbatch=False)
+    hkda2_sess = _make_kda_session(pool_hyb, 2, 2, hyb_kda_handles, supports_tbatch=False)
+    hmla1_sess = MegaKernelMlaTorchSession(
+        MlaSessionConfig(
+            tp_group_name="tp",
+            ep_group_name="ep",
+            tp_algorithm="a",
+            ep_algorithm="b",
+            ep_rank=0,
+            ep_world=1,
+            tp_world=16,
+            routed_moe_tp=True,
+            compute_device=dev,
+            mla_mode=1,
+            enable_mhc=True,
+            kda_heads_for_bank=1,
+            enable_mtp_tbatch_fusion=True,
+        ),
+        layer_idx=1,
+        layer_ordinal=1,
+        static_weights={},
+        buffer_pool=pool_hyb,
+        op=None,
+        prepare_fn=lambda inp, out, ia, fa, *c, _h=hyb_mla_handles: (
+            _h.append((1, _RecordingHandle(inp, out, ia, is_mla=True))) or _h[-1][1]
+        ),
+        supports_tbatch_fusion=True,
+    )
+
+    class _HybKdaBe:
+        def __init__(self, sess):
+            self.session = sess
+
+        def validate_static_once(self, _l):
+            return None
+
+        def __call__(self, *a, **kw):
+            raise AssertionError("graph capture must not invoke eager backend")
+
+    hkda0_be = _HybKdaBe(hkda0_sess)
+    hmla1_be = MegaKernelMlaBackend(hmla1_sess, {})
+    hmla1_be.validate_static_once = lambda _l: None
+    hkda2_be = _HybKdaBe(hkda2_sess)
+
+    md_hyb, pos_hyb = _make_mla_mtp_attn_metadata(
+        hmla1, actual_rows=3, padded_rows=B_hyb, tokens_per_req=tpr_hyb, seq_lens=[2, 10, 20], tail_bs=ring_cap_hyb
+    )
+    runner_hyb = types.SimpleNamespace(
+        device=dev,
+        vllm_config=types.SimpleNamespace(
+            speculative_config=types.SimpleNamespace(enable_adaptive_verification=False),
+            cache_config=types.SimpleNamespace(use_replayssm=False, block_size=128),
+            model_config=types.SimpleNamespace(max_model_len=4096),
+        ),
+        kv_cache_config=None,
+        model=None,
+        model_state=types.SimpleNamespace(attn_metadata=md_hyb),
+        input_buffers=types.SimpleNamespace(positions=pos_hyb),
+    )
+    ctrl_hyb = _GRAPH.MegaKernelGraphController(
+        runner=runner_hyb,
+        gate=types.SimpleNamespace(),
+        coordinator=None,
+        pool=pool_hyb,
+        layer_entries=[(hkda0, hkda0_be), (hmla1, hmla1_be), (hkda2, hkda2_be)],
+        abi=abi,
+        world=16,
+        control_device=dev,
+        control_group="ctrl",
+        dp_size=1,
+        manager_cls=type("_MgrHyb", (), {"capture": lambda *a: None, "run_fullgraph": lambda *a: None}),
+        direct_live_ssm=True,
+        fast_full_graph_replay=True,
+        mla_require_sync_status=False,
+        enable_mtp_tbatch_fusion=True,
+    )
+    desc_hyb = _make_desc(B_hyb, tpr_hyb)
+    fake_npu_hyb = types.SimpleNamespace(current_stream=lambda _d: types.SimpleNamespace(npu_stream=809))
+    with (
+        patch.object(torch, "npu", fake_npu_hyb, create=True),
+        patch.object(_GRAPH, "agree_preflight", return_value=True),
+        patch.object(_GRAPH.dist, "all_reduce", lambda *a, **k: None),
+        patch.object(_GRAPH, "agree_or_abort", side_effect=_pass_or_raise),
+    ):
+        plan_hyb = ctrl_hyb.prepare_capture_plan(desc_hyb, types.SimpleNamespace(npu_stream=809))
+    assert plan_hyb is not None
+    assert plan_hyb.kda_tbatch_fusion is False
+    assert plan_hyb.mla_tbatch_fusion is True
+    assert plan_hyb.tbatch_fusion is False
+    assert plan_hyb.bucket_key == (B_hyb, 809)
+    assert plan_hyb.extra_bucket_keys == ((M_hyb, 809),)
+    assert pool_hyb._buckets[(B_hyb, 809)].pinned is True
+    assert pool_hyb._buckets[(M_hyb, 809)].pinned is True
+    assert plan_hyb.direct_prev_layers == frozenset()
+    assert plan_hyb.mla_status_slab_view is not None and int(plan_hyb.mla_status_slab_view.numel()) == 8
+    # KDA stays strictly 45-input / 9-int-attr Key-30; MLA uses 51-input / 7-output / 16-int-attr Key-31 (0x31)!
+    for _, kh in hyb_kda_handles:
+        assert len(kh.inputs) == 45 and len(kh.int_attrs) == 9
+    assert len(hyb_mla_handles) == 1
+    assert len(hyb_mla_handles[0][1].inputs) == 51
+    assert len(hyb_mla_handles[0][1].outputs) == 7
+    assert len(hyb_mla_handles[0][1].int_attrs) == 16
+    assert hyb_mla_handles[0][1].int_attrs[0] == 0x31
+
+    ha0 = _ADAPTER.DecodeLayerAdapter(hkda0_be, lambda *a: False, lambda: "full_graph", lambda _l: False)
+    ha1 = MlaDecodeLayerAdapter(hmla1_be, decode_evidence=lambda _l: False)
+    ha2 = _ADAPTER.DecodeLayerAdapter(hkda2_be, lambda *a: False, lambda: "full_graph", lambda _l: False)
+    ha0.install(hkda0, use_custom_op=False, graph_controller=ctrl_hyb)
+    ha1.install(hmla1, use_custom_op=False, graph_controller=ctrl_hyb)
+    ha2.install(hkda2, use_custom_op=False, graph_controller=ctrl_hyb)
+
+    hmla_meta = _ADAPTER.extract_mla_step_metadata(
+        hmla1, md_hyb, pos_hyb, actual_rows=3, max_rows=B_hyb, tokens_per_req=tpr_hyb
+    )
+    hkda_dec = types.SimpleNamespace(
+        is_mla=False,
+        actual_rows=3,
+        rows=B_hyb,
+        conv_slots_i64=torch.tensor([2, 5, 7], dtype=torch.int64),
+        recurrent_slots_i64=torch.tensor([1, 4, 6], dtype=torch.int64),
+        conv_offsets_i64=torch.tensor([0, 1, 2], dtype=torch.int64),
+        spec_rec_slots_i64=torch.arange(1, 1 + 3 * tpr_hyb, dtype=torch.int64).view(3, tpr_hyb),
+    )
+    hyb_per_layer = [
+        (hkda0, hkda_dec),
+        (
+            hmla1,
+            types.SimpleNamespace(is_mla=True, mla_meta=hmla_meta, actual_rows=3, rows=B_hyb, tokens_per_req=tpr_hyb),
+        ),
+        (hkda2, hkda_dec),
+    ]
+    ctrl_hyb._stage_replay_buffers(plan_hyb, hyb_per_layer)
+    tok_h = ctrl_hyb._active_capture_plan.set(plan_hyb)
+    try:
+        with patch.object(torch, "npu", fake_npu_hyb, create=True):
+            hh0, hr0, hp0, hc0 = hkda0.forward(pos_hyb, torch.ones((M_hyb, 4096), dtype=torch.bfloat16))
+            hh1, hr1, hp1, hc1 = hmla1.forward(pos_hyb, hh0, hr0, hp0, hc0)
+            hh2, hr2, hp2, hc2 = hkda2.forward(pos_hyb, hh1, hr1, hp1, hc1)
+    finally:
+        ctrl_hyb._active_capture_plan.reset(tok_h)
+    assert tuple(hh2.shape) == (M_hyb, 4096) and tuple(hr2.shape) == (M_hyb, 4, 4096)
+    assert tuple(hp2.shape) == (M_hyb, 4, 1) and tuple(hc2.shape) == (M_hyb, 4, 4)
+    # KDA runs T=3 unrolled Key-30; MLA runs EXACTLY ONCE on Key-31!
+    assert hyb_kda_handles[0][1].run_count == tpr_hyb
+    assert hyb_mla_handles[0][1].run_count == 1
+    assert hyb_kda_handles[1][1].run_count == tpr_hyb
+    with patch.object(_SESSION, "agree_or_abort", side_effect=_pass_or_raise):
+        hkda0_sess.close()
+        hkda2_sess.close()
+        hmla1_sess.close()
 
 
 def test_sprint1_key31_layer45_mtp_skip_topk_and_export_topk():
@@ -5205,7 +5445,8 @@ def test_sprint1_key31_layer45_mtp_skip_topk_and_export_topk():
         op=None,
         prepare_fn=lambda inp, out, ia, fa, *c: _MtpHandle(inp, out, ia),
         supports_tbatch_fusion=True,
-        supports_skip_topk=True,
+        supports_skip_topk=False,
+        supports_external_topk_io=False,
     )
     mtp_be = MegaKernelMlaBackend(mtp_sess, {})
     mtp_be.validate_static_once = lambda _l: None
@@ -5232,45 +5473,70 @@ def test_sprint1_key31_layer45_mtp_skip_topk_and_export_topk():
         mtp_be,
         decode_evidence=lambda _l: True,
         metadata_provider=lambda lyr, p: _ADAPTER.extract_mla_step_metadata(
-            lyr, md, p, actual_rows=4, max_rows=4, allow_skip_topk=bool(mtp_sess.supports_skip_topk)
+            lyr,
+            md,
+            p,
+            actual_rows=4,
+            max_rows=4,
+            allow_skip_topk=bool(mtp_sess.supports_skip_topk and mtp_sess.supports_external_topk_io),
         ),
     )
     adapter.install(mtp_layer, use_custom_op=False)
 
-    # Step 0 (draft step 0, skip_topk=False -> EXPORT_TOPK handle with 8 outputs!)
+    # 1. Exact wt-mtp-ops 51-in / 7-out / 16-int-attr mode (supports_external_topk_io=False):
+    # Step 0 runs Layer 45 Key-31 cleanly (enable_mhc=0, mla_mode=1, NEVER sets 0x100/0x200 on uninitialized workspace!)
     md[mla_key].skip_topk = False
     mtp_layer.self_attn.mla_attn.skip_topk = False
     mtp_layer._megakernel_skip_topk = False
     mtp_layer._megakernel_mtp_spec_step_index = 0
     mtp_layer._megakernel_topk_indices_buffer = topk_buf
+    y_ops, r_ops, p_ops, c_ops = mtp_layer.forward(pos, torch.ones((4, 4096), dtype=torch.bfloat16), residual=None)
+    assert tuple(y_ops.shape) == (4, 4096) and tuple(r_ops.shape) == (4, 4096) and p_ops is None and c_ops is None
+    assert len(prepared_records) == 1
+    inp_ops, out_ops, ia_ops = prepared_records[0]
+    assert len(inp_ops) == 51 and len(out_ops) == 7 and len(ia_ops) == 16
+    assert ia_ops[0] == 1 and ia_ops[1] == 0  # mla_mode=1, enable_mhc=0 -> Key-31 on wt-mtp-ops!
+    # Step 1 with skip_topk=True safely falls back when external topk IO is absent!
+    md[mla_key].skip_topk = True
+    mtp_layer.self_attn.mla_attn.skip_topk = True
+    mtp_layer._megakernel_skip_topk = True
+    mtp_layer._megakernel_mtp_spec_step_index = 1
+    _ = mtp_layer.forward(pos, torch.ones((4, 4096), dtype=torch.bfloat16), residual=None)
+    assert fallback_calls[0] == 1
+
+    # 2. Future external topk IO extension mode (supports_skip_topk=True, supports_external_topk_io=True):
+    # Step 0 sets 0x200 (bit 9) and Step 1 sets 0x100 (bit 8) in int_attrs[0] (16 int_attrs, no tBatch collision)
+    mtp_sess.supports_skip_topk = True
+    mtp_sess.supports_external_topk_io = True
+    md[mla_key].skip_topk = False
+    mtp_layer.self_attn.mla_attn.skip_topk = False
+    mtp_layer._megakernel_skip_topk = False
+    mtp_layer._megakernel_mtp_spec_step_index = 0
     y0, r0, p0, c0 = mtp_layer.forward(pos, torch.ones((4, 4096), dtype=torch.bfloat16), residual=None)
     assert tuple(y0.shape) == (4, 4096) and tuple(r0.shape) == (4, 4096) and p0 is None and c0 is None
-    assert len(prepared_records) == 1
-    inp0, out0, ia0 = prepared_records[0]
-    assert (ia0[0] & _ABI.MLA_MOE_FLAG_EXPORT_TOPK) != 0
-    assert (ia0[0] & _ABI.MLA_MOE_FLAG_SKIP_TOPK) == 0
+    assert len(prepared_records) == 2
+    inp0, out0, ia0 = prepared_records[1]
+    assert len(ia0) == 16
+    assert ia0[0] == (1 | _ABI.MLA_MODE_ATTR_EXPORT_TOPK_BIT) == 0x201
+    assert (ia0[0] & _ABI.MLA_MODE_ATTR_SKIP_TOPK_BIT) == 0
     assert len(inp0) == 52 and inp0[51] is None
     assert len(out0) == 8 and out0[7].data_ptr() == topk_buf.data_ptr()
 
-    # Step 1 (draft step 1, skip_topk=True -> SKIP_TOPK handle with 52 inputs and 7 outputs!)
     md[mla_key].skip_topk = True
     mtp_layer.self_attn.mla_attn.skip_topk = True
     mtp_layer._megakernel_skip_topk = True
     mtp_layer._megakernel_mtp_spec_step_index = 1
     y1, r1, p1, c1 = mtp_layer.forward(pos, torch.ones((4, 4096), dtype=torch.bfloat16), residual=None)
     assert tuple(y1.shape) == (4, 4096) and tuple(r1.shape) == (4, 4096) and p1 is None and c1 is None
-    assert len(prepared_records) == 2
-    inp1, out1, ia1 = prepared_records[1]
-    assert (ia1[0] & _ABI.MLA_MOE_FLAG_SKIP_TOPK) != 0
-    assert (ia1[0] & _ABI.MLA_MOE_FLAG_EXPORT_TOPK) == 0
+    assert len(prepared_records) == 3
+    inp1, out1, ia1 = prepared_records[2]
+    assert len(ia1) == 16
+    assert ia1[0] == (1 | _ABI.MLA_MODE_ATTR_SKIP_TOPK_BIT) == 0x101
+    assert (ia1[0] & _ABI.MLA_MODE_ATTR_EXPORT_TOPK_BIT) == 0
     assert len(inp1) == 52 and inp1[51] is not None and inp1[51].data_ptr() == topk_buf.data_ptr()
     assert len(out1) == 7
-    assert fallback_calls[0] == 0
-
-    # If extension lacks skip_topk support, step 1 seamlessly falls back to native mtp_block!
-    mtp_sess.supports_skip_topk = False
-    _ = mtp_layer.forward(pos, torch.ones((4, 4096), dtype=torch.bfloat16), residual=None)
     assert fallback_calls[0] == 1
+
     # Verify mtp.py source forwards spec_step_idx and mirrors skip_topk/topk_indices_buffer onto mtp_block
     mtp_src = (Path(__file__).resolve().parents[3] / "vllm_ascend" / "models" / "glm5next" / "mtp.py").read_text()
     assert "_megakernel_mtp_spec_step_index" in mtp_src

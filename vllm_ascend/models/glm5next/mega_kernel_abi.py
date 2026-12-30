@@ -537,8 +537,47 @@ KDA_TBATCH_INPUT_NAMES = MC2_INPUT_NAMES + KDA_TBATCH_OPTIONAL_INPUT_NAMES
 KDA_TBATCH_INT_ATTR_NAMES = INT_ATTR_NAMES + ("tokens_per_req",)
 
 MLA_TOPK_INDICES_WIDTH = 2051
+# Internal device moeModeFlags bits (populated by host tiling from int_attrs[0]).
 MLA_MOE_FLAG_SKIP_TOPK = 1 << 6
 MLA_MOE_FLAG_EXPORT_TOPK = 1 << 7
+
+# Exact host int_attrs[0] (mla_mode) bit-packed ABI in lightning_glm_mla_moe_tiling.cpp:
+#   bits [3:0] : base mla_mode (0 = MOE_TAIL, 1 = FULL_MLA)
+#   bits [7:4] : rawTBatch (0 or 1 -> tBatch=1; 2..4 -> tBatch=T, triggering TILING_KEY=31)
+#   bit  8     : 0x100 = skipTopkFlag (-> MEGAKERNEL_MLA_MOE_FLAG_SKIP_TOPK)
+#   bit  9     : 0x200 = exportTopkFlag (-> MEGAKERNEL_MLA_MOE_FLAG_EXPORT_TOPK)
+MLA_MODE_BASE_MASK = 0xF
+MLA_MODE_TBATCH_SHIFT = 4
+MLA_MODE_TBATCH_MASK = 0xF
+MLA_MODE_ATTR_SKIP_TOPK_BIT = 0x100
+MLA_MODE_ATTR_EXPORT_TOPK_BIT = 0x200
+MLA_MODE_ATTR_VALID_MASK = 0x3FF
+
+
+def pack_mla_mode_attr(
+    mla_mode: int,
+    *,
+    tokens_per_req: int = 1,
+    skip_topk: bool = False,
+    export_topk: bool = False,
+) -> int:
+    """Pack base mla_mode, Key-31 tBatch, and skip/export_topk flags into int_attrs[0]."""
+    if isinstance(mla_mode, bool) or not isinstance(mla_mode, int) or mla_mode not in (0, 1):
+        raise ValueError(f"MLA mla_mode must be 0 or 1, got {mla_mode!r}")
+    if isinstance(tokens_per_req, bool) or not isinstance(tokens_per_req, int) or not 1 <= tokens_per_req <= 4:
+        raise ValueError(f"MLA tokens_per_req must be in 1..4, got {tokens_per_req!r}")
+    if skip_topk and export_topk:
+        raise ValueError("MLA skip_topk and export_topk cannot both be True")
+    packed = mla_mode & MLA_MODE_BASE_MASK
+    if tokens_per_req > 1:
+        packed |= (tokens_per_req & MLA_MODE_TBATCH_MASK) << MLA_MODE_TBATCH_SHIFT
+    if skip_topk:
+        packed |= MLA_MODE_ATTR_SKIP_TOPK_BIT
+    if export_topk:
+        packed |= MLA_MODE_ATTR_EXPORT_TOPK_BIT
+    if (packed & ~MLA_MODE_ATTR_VALID_MASK) != 0:
+        raise ValueError(f"packed MLA mode attribute out of 0x3FF mask: {packed:#x}")
+    return packed
 
 
 def can_use_mtp_tbatch_fusion(

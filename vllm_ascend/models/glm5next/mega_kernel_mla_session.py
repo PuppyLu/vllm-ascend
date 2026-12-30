@@ -17,8 +17,6 @@ from vllm_ascend.models.glm5next.mega_kernel_abi import (
     MLA_FLOAT_ATTR_NAMES,
     MLA_INPUT_NAMES,
     MLA_INT_ATTR_NAMES,
-    MLA_MOE_FLAG_EXPORT_TOPK,
-    MLA_MOE_FLAG_SKIP_TOPK,
     MLA_PROTOCOL,
     MLA_TBATCH_INPUT_NAMES,
     MLA_TOPK_INDICES_WIDTH,
@@ -27,6 +25,7 @@ from vllm_ascend.models.glm5next.mega_kernel_abi import (
     aligned_empty,
     can_use_mtp_tbatch_fusion,
     mla_output_specs,
+    pack_mla_mode_attr,
     routed_tp_intermediate_width,
 )
 from vllm_ascend.models.glm5next.mega_kernel_torch_session import (
@@ -42,6 +41,7 @@ _MLA_EXTENSION_CAPABILITY_DECLARED: bool = False
 _MLA_EXTENSION_SUPPORTS_IDX_K_NORM_EPS: bool = True
 _MLA_EXTENSION_SUPPORTS_TBATCH: bool = False
 _MLA_EXTENSION_SUPPORTS_SKIP_TOPK: bool = False
+_MLA_EXTENSION_SUPPORTS_EXTERNAL_TOPK_IO: bool = False
 
 
 def _probe_mla_op_supports_tp_world_size(op: Any) -> tuple[bool, bool, bool]:
@@ -84,6 +84,7 @@ def load_torch_mla_extension(*, load_module: bool = True):
     global _MLA_EXTENSION_SUPPORTS_TP_WORLD_SIZE, _MLA_EXTENSION_CAPABILITY_DECLARED
     global _MLA_EXTENSION_SUPPORTS_IDX_K_NORM_EPS
     global _MLA_EXTENSION_SUPPORTS_TBATCH, _MLA_EXTENSION_SUPPORTS_SKIP_TOPK
+    global _MLA_EXTENSION_SUPPORTS_EXTERNAL_TOPK_IO
     module = None
     loaded_mod_name = ""
     last_exc: ImportError | None = None
@@ -141,6 +142,7 @@ def load_torch_mla_extension(*, load_module: bool = True):
         or _ext_attr("supports_key31", callable)
     )
     supports_skip_topk_fn = _ext_attr("supports_skip_topk", callable)
+    supports_ext_topk_io_fn = _ext_attr("supports_external_topk_io", callable)
     if supports_tp_fn is not None:
         _MLA_EXTENSION_SUPPORTS_TP_WORLD_SIZE = bool(supports_tp_fn())
         _MLA_EXTENSION_CAPABILITY_DECLARED = True
@@ -161,14 +163,19 @@ def load_torch_mla_extension(*, load_module: bool = True):
         _, _, _MLA_EXTENSION_SUPPORTS_IDX_K_NORM_EPS = _probe_mla_op_supports_tp_world_size(probe_op)
     if supports_tbatch_fn is not None:
         _MLA_EXTENSION_SUPPORTS_TBATCH = bool(supports_tbatch_fn())
-    elif max_int_attrs is not None:
-        _MLA_EXTENSION_SUPPORTS_TBATCH = max_int_attrs >= len(MLA_INT_ATTR_NAMES) + 1
     else:
-        _MLA_EXTENSION_SUPPORTS_TBATCH = False
+        # LightningGlmMlaMoe Key-31 packs tBatch into int_attrs[0] bits [7:4] inside the standard
+        # 51-input / 7-output / 16-int-attr ABI, so any 16-int extension supports opt-in Key-31
+        # unless it explicitly declares supports_tbatch_fusion() == False.
+        _MLA_EXTENSION_SUPPORTS_TBATCH = bool(_MLA_EXTENSION_SUPPORTS_TP_WORLD_SIZE)
     if supports_skip_topk_fn is not None:
         _MLA_EXTENSION_SUPPORTS_SKIP_TOPK = bool(supports_skip_topk_fn())
     else:
-        _MLA_EXTENSION_SUPPORTS_SKIP_TOPK = bool(_MLA_EXTENSION_SUPPORTS_TBATCH)
+        _MLA_EXTENSION_SUPPORTS_SKIP_TOPK = False
+    if supports_ext_topk_io_fn is not None:
+        _MLA_EXTENSION_SUPPORTS_EXTERNAL_TOPK_IO = bool(supports_ext_topk_io_fn())
+    else:
+        _MLA_EXTENSION_SUPPORTS_EXTERNAL_TOPK_IO = False
     if load_module and prepare_fn is not None:
         supports_fn = getattr(module, "supports_repeatable_executor", None)
         if callable(supports_fn) and not supports_fn():
@@ -199,6 +206,11 @@ def mla_extension_supports_tbatch() -> bool:
 def mla_extension_supports_skip_topk() -> bool:
     """Return True if the loaded MLA Torch extension supports Layer 45 skip_topk/export_topk flags."""
     return bool(_MLA_EXTENSION_SUPPORTS_SKIP_TOPK)
+
+
+def mla_extension_supports_external_topk_io() -> bool:
+    """Return True if the loaded MLA Torch extension accepts external 52nd input / 8th output topk tensors."""
+    return bool(_MLA_EXTENSION_SUPPORTS_EXTERNAL_TOPK_IO)
 
 
 @dataclass(frozen=True)
@@ -459,6 +471,7 @@ class MegaKernelMlaTorchSession:
         prepare_fn: Any,
         supports_tbatch_fusion: bool | None = None,
         supports_skip_topk: bool | None = None,
+        supports_external_topk_io: bool | None = None,
     ) -> None:
         self.config = config
         if int(config.mla_mode) != 1:
@@ -486,6 +499,11 @@ class MegaKernelMlaTorchSession:
         )
         self.supports_skip_topk: bool = (
             bool(supports_skip_topk) if supports_skip_topk is not None else bool(_MLA_EXTENSION_SUPPORTS_SKIP_TOPK)
+        )
+        self.supports_external_topk_io: bool = (
+            bool(supports_external_topk_io)
+            if supports_external_topk_io is not None
+            else bool(_MLA_EXTENSION_SUPPORTS_EXTERNAL_TOPK_IO)
         )
         self._bindings: dict[tuple[Any, ...], MlaGeometryBinding] = {}
         self._closed = False
@@ -517,11 +535,12 @@ class MegaKernelMlaTorchSession:
     ) -> list[int]:
         c = self.config
         eff_tp = int(c.tp_world) if c.tp_world > 0 else int(c.ep_world)
-        eff_mla_mode = int(c.mla_mode)
-        if skip_topk:
-            eff_mla_mode |= MLA_MOE_FLAG_SKIP_TOPK
-        if export_topk:
-            eff_mla_mode |= MLA_MOE_FLAG_EXPORT_TOPK
+        eff_mla_mode = pack_mla_mode_attr(
+            int(c.mla_mode),
+            tokens_per_req=int(tokens_per_req) if tbatch_fusion else 1,
+            skip_topk=bool(skip_topk),
+            export_topk=bool(export_topk),
+        )
         values = {
             "mla_mode": eff_mla_mode,
             "enable_mhc": 1 if c.enable_mhc else 0,
@@ -540,10 +559,7 @@ class MegaKernelMlaTorchSession:
             "ep_world_size": int(c.ep_world),
             "tp_world_size": int(c.tp_world),
         }
-        attrs = [values[name] for name in MLA_INT_ATTR_NAMES]
-        if tbatch_fusion and int(tokens_per_req) > 1:
-            attrs.append(int(tokens_per_req))
-        return attrs
+        return [values[name] for name in MLA_INT_ATTR_NAMES]
 
     def _float_attrs(self) -> list[float]:
         c = self.config
@@ -607,24 +623,26 @@ class MegaKernelMlaTorchSession:
                     f"got B={rows}, T={eff_tpr}"
                 )
         packed_rows = int(rows) * eff_tpr if eff_tbatch else int(rows)
+        use_external_topk_io = bool(self.supports_external_topk_io) and (eff_skip_topk or eff_export_topk)
         topk_slice: torch.Tensor | None = None
         if eff_skip_topk or eff_export_topk:
             if not self.supports_skip_topk:
                 raise ValueError("MLA extension does not support skip_topk / export_topk")
-            if topk_indices_buf is None:
-                raise ValueError("MLA skip_topk / export_topk requires topk_indices_buf")
-            if (
-                not isinstance(topk_indices_buf, torch.Tensor)
-                or topk_indices_buf.dtype != torch.int32
-                or topk_indices_buf.ndim != 2
-                or int(topk_indices_buf.shape[0]) < packed_rows
-                or int(topk_indices_buf.shape[1]) < MLA_TOPK_INDICES_WIDTH
-            ):
-                raise ValueError(
-                    f"MLA topk_indices_buf must be int32 [>={packed_rows}, >={MLA_TOPK_INDICES_WIDTH}], got "
-                    f"{getattr(topk_indices_buf, 'dtype', None)} {getattr(topk_indices_buf, 'shape', None)}"
-                )
-            topk_slice = topk_indices_buf[:packed_rows]
+            if use_external_topk_io and topk_indices_buf is None:
+                raise ValueError("MLA external skip_topk / export_topk requires topk_indices_buf")
+            if topk_indices_buf is not None:
+                if (
+                    not isinstance(topk_indices_buf, torch.Tensor)
+                    or topk_indices_buf.dtype != torch.int32
+                    or topk_indices_buf.ndim != 2
+                    or int(topk_indices_buf.shape[0]) < packed_rows
+                    or int(topk_indices_buf.shape[1]) < MLA_TOPK_INDICES_WIDTH
+                ):
+                    raise ValueError(
+                        f"MLA topk_indices_buf must be int32 [>={packed_rows}, >={MLA_TOPK_INDICES_WIDTH}], got "
+                        f"{getattr(topk_indices_buf, 'dtype', None)} {getattr(topk_indices_buf, 'shape', None)}"
+                    )
+                topk_slice = topk_indices_buf[:packed_rows]
         c = self.config
         min_ring_cap = max(4, int(c.index_kpool)) + (eff_tpr - 1)
         stream_ptr = int(stream.npu_stream) if hasattr(stream, "npu_stream") else 0
@@ -769,7 +787,7 @@ class MegaKernelMlaTorchSession:
             route_ids_out = aligned_empty(specs[4][0], specs[4][1], dev)
             route_w_out = aligned_empty(specs[5][0], specs[5][1], dev)
             outputs = [y_out, res_out, post_out, comb_out, route_ids_out, route_w_out, status_out]
-            if eff_export_topk and topk_slice is not None:
+            if use_external_topk_io and eff_export_topk and topk_slice is not None:
                 outputs.append(topk_slice)
 
             # Static input buffers (zero-copy from direct_prev_bank for KDA -> MLA!)
@@ -845,7 +863,7 @@ class MegaKernelMlaTorchSession:
                 "idx_tail_slot_mapping": idx_tail_slot_mapping_buf,
                 "idx_tail_block_table": idx_tail_block_table_buf,
             }
-            if eff_skip_topk or eff_export_topk:
+            if use_external_topk_io:
                 dynamic_inputs["topk_indices_in"] = topk_slice if eff_skip_topk else None
                 input_names = MLA_TBATCH_INPUT_NAMES
             else:

@@ -1979,8 +1979,8 @@ def bootstrap(runner: Any, config_path: str):
     effective_mtp_tbatch_fusion = bool(enable_mtp_tbatch_fusion)
     if effective_mtp_tbatch_fusion:
         kda_ok = mc2_extension_supports_tbatch()
-        mla_ok = (not (enable_mla or enable_mtp)) or mla_extension_supports_tbatch()
-        if not (kda_ok and mla_ok):
+        mla_ok = bool(enable_mla or enable_mtp) and mla_extension_supports_tbatch()
+        if not (kda_ok or mla_ok):
             if rank == 0:
                 logger.warning(
                     "enable_mtp_tbatch_fusion=True requested, but loaded extensions lack Key-31 support "
@@ -1990,6 +1990,23 @@ def bootstrap(runner: Any, config_path: str):
                     mla_extension_supports_skip_topk(),
                 )
             effective_mtp_tbatch_fusion = False
+        elif rank == 0:
+            if kda_ok and (mla_ok or not (enable_mla or enable_mtp)):
+                logger.info(
+                    "MegaKernel enable_mtp_tbatch_fusion=True active for full KDA+MLA Key-31 "
+                    "(kda_tbatch=%s, mla_tbatch=%s, mla_skip_topk=%s).",
+                    kda_ok,
+                    mla_ok,
+                    mla_extension_supports_skip_topk(),
+                )
+            else:
+                logger.info(
+                    "MegaKernel enable_mtp_tbatch_fusion=True active in hybrid mode "
+                    "(mla_tbatch=%s on Key-31, kda_tbatch=%s stays on Key-30 unrolled, mla_skip_topk=%s).",
+                    mla_ok,
+                    kda_ok,
+                    mla_extension_supports_skip_topk(),
+                )
 
     controller = None
     if use_full_graph:

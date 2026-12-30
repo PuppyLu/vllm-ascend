@@ -70,6 +70,8 @@ from vllm_ascend.models.glm5next.mega_kernel_mla_session import (
     load_torch_mla_extension,
     mla_extension_capability_declared,
     mla_extension_supports_idx_k_norm_eps,
+    mla_extension_supports_skip_topk,
+    mla_extension_supports_tbatch,
     mla_extension_supports_tp_world_size,
 )
 from vllm_ascend.models.glm5next.mega_kernel_scheduler import V2SchedulerEvidence
@@ -78,6 +80,7 @@ from vllm_ascend.models.glm5next.mega_kernel_torch_session import (
     SharedStepBufferPool,
     create_torch_session,
     load_torch_mc2_extension,
+    mc2_extension_supports_tbatch,
 )
 from vllm_ascend.models.glm5next.mega_kernel_weights import (
     _all_gather_tensor_shards,
@@ -211,7 +214,10 @@ def validate_mla_hccl_window_budgets(
                 raise ValueError(
                     f"MLA TP HCCL expansion window ({tp_exp_bytes} B) < minimum {min_tp_exp} B for tp_size={tp_size}"
                 )
-        need_tp_slot = ((max_admitted_rows * _MLA_HIDDEN_BF16_BYTES + 511) // 512) * 512
+        row_tp_bytes = (
+            (_MLA_HIDDEN_BF16_BYTES // tp_size) if (routed_moe_tp and tp_size >= 8) else _MLA_HIDDEN_BF16_BYTES
+        )
+        need_tp_slot = ((max_admitted_rows * row_tp_bytes + 511) // 512) * 512
         actual_tp_slot = _hccl_peer_slot_bytes(eff_tp_win, tp_size)
         if actual_tp_slot < need_tp_slot:
             min_tp_mib = math.ceil(_hccl_num_banks(tp_size) * tp_size * need_tp_slot / (1024 * 1024))
@@ -460,9 +466,10 @@ def _bootstrap_mla_or_mtp_layer(
 ) -> tuple[Any, MegaKernelMlaBackend]:
     """Cold-admit and verify one MLA backbone layer or MTP block across all ranks."""
     kind = "MTP" if is_mtp else "MLA"
-    eff_ep_rank = rank if is_mtp else ep_rank
-    eff_ep_world = world if is_mtp else ep_world
-    eff_routed_tp = False if is_mtp else routed_moe_tp
+    enable_mtp_tbatch = bool(cfg.get("enable_mtp_tbatch_fusion", False))
+    eff_routed_tp = routed_moe_tp if (not is_mtp or enable_mtp_tbatch) else False
+    eff_ep_rank = ep_rank if eff_routed_tp else (rank if is_mtp else ep_rank)
+    eff_ep_world = ep_world if eff_routed_tp else (world if is_mtp else ep_world)
     local_error = None
     rep_digest = b""
     tp_digest = ""
@@ -486,7 +493,7 @@ def _bootstrap_mla_or_mtp_layer(
             expert_interleave=expert_interleave,
             validate_variant=False,
         )
-        if not is_mtp:
+        if not is_mtp or eff_routed_tp:
             map_kwargs.update(routed_moe_tp=eff_routed_tp, tp_size=tp_size, tp_rank=tp_rank)
         weights = map_mla_static_weights(layer, **map_kwargs)
         weights = _reuse_or_align_weights(
@@ -551,6 +558,7 @@ def _bootstrap_mla_or_mtp_layer(
             mla_mode=mla_mode_cfg,
             kda_heads_for_bank=kda_heads_bank,
             routed_moe_tp=eff_routed_tp,
+            enable_mtp_tbatch_fusion=enable_mtp_tbatch,
         )
         if (
             not is_mtp
@@ -707,6 +715,7 @@ def _build_mla_session_config(
     mla_mode: int = 1,
     kda_heads_for_bank: int = 8,
     routed_moe_tp: bool = False,
+    enable_mtp_tbatch_fusion: bool = False,
 ) -> MlaSessionConfig:
     attn = layer.self_attn
     indexer = getattr(attn, "indexer", None)
@@ -775,6 +784,7 @@ def _build_mla_session_config(
         kda_heads_for_bank=int(kda_heads_for_bank),
         idx_k_norm_eps=idx_k_norm_eps,
         routed_moe_tp=routed_moe_tp,
+        enable_mtp_tbatch_fusion=enable_mtp_tbatch_fusion,
     )
 
 
@@ -1053,6 +1063,10 @@ def bootstrap(runner: Any, config_path: str):
         routed_moe_tp = _opt_bool(cfg, "routed_moe_tp", False)
         enable_mla = _opt_bool(cfg, "enable_mla", False)
         enable_mtp = _opt_bool(cfg, "enable_mtp", False)
+        enable_mtp_tbatch_fusion = _opt_bool(cfg, "enable_mtp_tbatch_fusion", False)
+        kda_state_commit_mode = cfg.get("kda_state_commit_mode", "direct_spec_slots")
+        if kda_state_commit_mode not in ("direct_spec_slots", "checkpoint_replay"):
+            raise ValueError(f"unsupported kda_state_commit_mode: {kda_state_commit_mode!r}")
         skip_unused_diag_outputs = _opt_bool(cfg, "skip_unused_diag_outputs", routed_moe_tp)
         zero_copy_kda_exit = _opt_bool(cfg, "zero_copy_kda_exit", True)
         fuse_dense_kda_layers = _opt_bool(cfg, "fuse_dense_kda_layers", False)
@@ -1188,10 +1202,10 @@ def bootstrap(runner: Any, config_path: str):
                 raise ValueError("supply a reviewed manifest or explicitly accept a loaded-weight observation")
             manifest_raw = b""
             manifest = None
-        if routed_moe_tp and enable_mtp:
+        if routed_moe_tp and enable_mtp and not enable_mtp_tbatch_fusion:
             raise ValueError(
                 "routed_moe_tp currently supports KDA + backbone MLA layers; set enable_mtp=false "
-                "(MTP stays on native vLLM-Ascend MoE-TP)"
+                "(MTP stays on native vLLM-Ascend MoE-TP) or enable_mtp_tbatch_fusion=true for Key-31 MTP"
             )
         mla_require_sync_status = False
         require_reviewed_mla_manifest = False
@@ -1604,6 +1618,8 @@ def bootstrap(runner: Any, config_path: str):
             zero_copy_kda_entry=zero_copy_kda_entry,
             compact_mhc_boundary=compact_mhc_boundary,
             compact_mhc_exit_static=compact_mhc_exit_static,
+            enable_mtp_tbatch_fusion=enable_mtp_tbatch_fusion,
+            kda_state_commit_mode=kda_state_commit_mode,
         )
         epoch = manifest["model_digest"] + ":" + str(layer.layer_idx)
         session = create_torch_session(
@@ -1960,6 +1976,21 @@ def bootstrap(runner: Any, config_path: str):
                     )
                 )
 
+    effective_mtp_tbatch_fusion = bool(enable_mtp_tbatch_fusion)
+    if effective_mtp_tbatch_fusion:
+        kda_ok = mc2_extension_supports_tbatch()
+        mla_ok = (not (enable_mla or enable_mtp)) or mla_extension_supports_tbatch()
+        if not (kda_ok and mla_ok):
+            if rank == 0:
+                logger.warning(
+                    "enable_mtp_tbatch_fusion=True requested, but loaded extensions lack Key-31 support "
+                    "(kda_tbatch=%s, mla_tbatch=%s, mla_skip_topk=%s); seamlessly falling back to T=1 / unrolled MTP.",
+                    kda_ok,
+                    mla_ok,
+                    mla_extension_supports_skip_topk(),
+                )
+            effective_mtp_tbatch_fusion = False
+
     controller = None
     if use_full_graph:
         from vllm_ascend.models.glm5next.mega_kernel_graph import MegaKernelGraphController
@@ -1987,6 +2018,8 @@ def bootstrap(runner: Any, config_path: str):
             compact_mhc_boundary=compact_mhc_boundary,
             compact_mhc_exit_static=compact_mhc_exit_static,
             share_kda_state_indices=share_kda_state_indices,
+            enable_mtp_tbatch_fusion=effective_mtp_tbatch_fusion,
+            kda_state_commit_mode=kda_state_commit_mode,
         )
         controller.install()
         if skip_gdn_conv_output_zero:

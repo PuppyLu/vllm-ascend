@@ -20,7 +20,11 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
-from vllm_ascend.models.glm5next.mega_kernel_abi import aligned_empty, decode_status_diag_words
+from vllm_ascend.models.glm5next.mega_kernel_abi import (
+    aligned_empty,
+    can_use_mtp_tbatch_fusion,
+    decode_status_diag_words,
+)
 from vllm_ascend.models.glm5next.mega_kernel_adapter import (
     UnsupportedDecode,
     _extract_mla_kv_caches,
@@ -107,6 +111,8 @@ class SlotGroupBuffers:
     conv_offsets_i64: torch.Tensor | None
     spec_rec_slots_i64: torch.Tensor | None
     state_indices_i32: torch.Tensor | None = None
+    conv_offsets_i32: torch.Tensor | None = None
+    spec_rec_slots_i32: torch.Tensor | None = None
 
 
 @dataclass
@@ -146,7 +152,14 @@ class FullGraphPlan:
     layer_mla_meta_groups: dict[int, Any] = field(default_factory=dict)
     mla_meta_groups: dict[Any, MlaMetadataGroupBuffers] = field(default_factory=dict)
     requires_sync_mla_status: bool | None = None
+    tbatch_fusion: bool = False
+    kda_state_commit_mode: str = "direct_spec_slots"
     fast_kda_layers: list[tuple[Any, Any, bool]] | None = field(default=None, init=False)
+
+    @property
+    def is_single_launch_plan(self) -> bool:
+        """Return True when each layer runs in one kernel launch (T=1 or Key-31 T>1 fusion)."""
+        return self.tokens_per_req == 1 or self.tbatch_fusion
 
     @property
     def is_self_contained_ssm(self) -> bool:
@@ -158,6 +171,10 @@ class FullGraphPlan:
         for slot_bufs in self.slot_groups.values():
             if slot_bufs.state_indices_i32 is not None:
                 slot_bufs.state_indices_i32.fill_(-1)
+            if slot_bufs.conv_offsets_i32 is not None:
+                slot_bufs.conv_offsets_i32.zero_()
+            if slot_bufs.spec_rec_slots_i32 is not None:
+                slot_bufs.spec_rec_slots_i32.fill_(-1)
             slot_bufs.conv_slots_i64.fill_(-1)
             slot_bufs.rec_init_slots_i64.fill_(-1)
             if slot_bufs.spec_rec_slots_i64 is not None:
@@ -251,6 +268,8 @@ class MegaKernelGraphController:
         compact_mhc_boundary: bool = False,
         compact_mhc_exit_static: bool = True,
         share_kda_state_indices: bool = False,
+        enable_mtp_tbatch_fusion: bool = False,
+        kda_state_commit_mode: str = "direct_spec_slots",
     ) -> None:
         self.runner = runner
         self.gate = gate
@@ -286,6 +305,10 @@ class MegaKernelGraphController:
         self.compact_mhc_boundary = bool(compact_mhc_boundary)
         self.compact_mhc_exit_static = bool(compact_mhc_exit_static)
         self.share_kda_state_indices = bool(share_kda_state_indices)
+        self.enable_mtp_tbatch_fusion = bool(enable_mtp_tbatch_fusion)
+        if kda_state_commit_mode not in ("direct_spec_slots", "checkpoint_replay"):
+            raise ValueError(f"unsupported kda_state_commit_mode: {kda_state_commit_mode!r}")
+        self.kda_state_commit_mode = str(kda_state_commit_mode)
         if self.status_check_interval < 0:
             raise ValueError("status_check_interval must be >= 0")
 
@@ -373,9 +396,21 @@ class MegaKernelGraphController:
             self._effective_fast_replay
             and _is_self_contained_ssm(plan)
             and plan.verified_once
-            and plan.tokens_per_req == 1
+            and (plan.tokens_per_req == 1 or bool(getattr(plan, "tbatch_fusion", False)))
             and (self.world <= 1 or not plan.mla_layers)
         )
+
+    def _can_use_tbatch_fusion(self, padded_rows: int, tokens_per_req: int) -> bool:
+        """Return True iff opt-in Key-31 single-launch T>1 fusion is active and supported by all sessions."""
+        if not self.enable_mtp_tbatch_fusion:
+            return False
+        if not can_use_mtp_tbatch_fusion(padded_rows, tokens_per_req):
+            return False
+        for _, backend in self.layer_entries:
+            session = getattr(backend, "session", None)
+            if not bool(getattr(session, "supports_tbatch_fusion", False)):
+                return False
+        return True
 
     def is_verified_fast_replay(self, desc: Any) -> bool:
         """Return True when desc is a verified self-contained FULL graph step eligible to skip per-step Gloo."""
@@ -649,9 +684,15 @@ class MegaKernelGraphController:
                 group_keys.append(gkey)
         return layer_mla_groups, group_keys
 
-    def _check_local_direct_live_ssm(self) -> tuple[bool, bool, str | None]:
+    def _check_local_direct_live_ssm(
+        self,
+        *,
+        tokens_per_req: int = 1,
+        tbatch_fusion: bool = False,
+    ) -> tuple[bool, bool, str | None]:
         """Return ``(eligible, uses_strided, reject_reason)`` for local KDA layers' live SSM direct writes."""
         uses_strided = False
+        req_conv_width = (2 + int(tokens_per_req)) if (tbatch_fusion and tokens_per_req > 1) else 3
         for layer, backend in self.layer_entries:
             if getattr(layer, "layer_kind", None) == "mla":
                 continue
@@ -662,12 +703,15 @@ class MegaKernelGraphController:
                 return False, False, f"layer={layer.layer_idx} kv_cache={type(kv).__name__}"
             cs, rs = kv
             heads = backend.session.heads_per_shard
+            conv_width_ok = (
+                int(cs.shape[1]) >= req_conv_width if (tbatch_fusion and tokens_per_req > 1) else int(cs.shape[1]) == 3
+            )
             if (
                 not isinstance(cs, torch.Tensor)
                 or not isinstance(rs, torch.Tensor)
                 or cs.dtype != torch.bfloat16
                 or cs.ndim != 3
-                or int(cs.shape[1]) != 3
+                or not conv_width_ok
                 or int(cs.shape[2]) != heads * 384
                 or cs.device != self.pool.device
                 or rs.dtype != torch.float32
@@ -721,10 +765,12 @@ class MegaKernelGraphController:
         next_layer: Any,
         next_backend: Any,
         tokens_per_req: int,
+        *,
+        tbatch_fusion: bool = False,
     ) -> bool:
         """Return True iff ``next_layer`` will statically bind ``prev_layer``'s output bank."""
         return (
-            tokens_per_req == 1
+            (tokens_per_req == 1 or tbatch_fusion)
             and next_layer.layer_idx > 0
             and next_layer.layer_idx == prev_layer.layer_idx + 1
             and prev_layer.layer_idx != getattr(prev_layer, "num_hidden_layers", -1) - 1
@@ -777,11 +823,15 @@ class MegaKernelGraphController:
         ):
             raise MegaKernelCollectiveError("FULL graph capture geometry disagrees across ranks; abort job")
 
+        local_tbatch = self._can_use_tbatch_fusion(padded_rows, tokens_per_req)
         local_direct = False
         local_direct_strided = False
         direct_reject_reason: str | None = None
-        if self.direct_live_ssm and tokens_per_req == 1:
-            local_direct, local_direct_strided, direct_reject_reason = self._check_local_direct_live_ssm()
+        if self.direct_live_ssm and (tokens_per_req == 1 or local_tbatch):
+            local_direct, local_direct_strided, direct_reject_reason = self._check_local_direct_live_ssm(
+                tokens_per_req=tokens_per_req,
+                tbatch_fusion=local_tbatch,
+            )
 
         has_kda = any(getattr(layer, "layer_kind", None) != "mla" for layer, _ in self.layer_entries)
         local_in_graph_commit = False
@@ -838,13 +888,14 @@ class MegaKernelGraphController:
                         break
 
         ssm_flags = torch.tensor(
-            [1 if local_direct else 0, 1 if local_in_graph_commit else 0],
+            [1 if local_direct else 0, 1 if local_in_graph_commit else 0, 1 if local_tbatch else 0],
             dtype=torch.int32,
             device=self.control_device,
         )
         dist.all_reduce(ssm_flags, op=dist.ReduceOp.MIN, group=self.control_group)
-        use_direct = bool(ssm_flags[0].item())
-        use_in_graph_commit = (not use_direct) and bool(ssm_flags[1].item())
+        use_tbatch = bool(ssm_flags[2].item())
+        use_direct = bool(ssm_flags[0].item()) and (tokens_per_req == 1 or use_tbatch)
+        use_in_graph_commit = (not use_direct) and (tokens_per_req == 1) and bool(ssm_flags[1].item())
         if not use_direct and direct_reject_reason is not None:
             if use_in_graph_commit:
                 logger.info(
@@ -861,7 +912,8 @@ class MegaKernelGraphController:
         plan: FullGraphPlan | None = None
         try:
             stream_ptr = int(stream.npu_stream)
-            bucket_key = (padded_rows, stream_ptr)
+            packed_rows = padded_rows * tokens_per_req if use_tbatch else padded_rows
+            bucket_key = (packed_rows, stream_ptr)
             dev = self.pool.device
             layer_slot_groups, group_keys = self._resolve_layer_slot_groups()
             slot_groups: dict[Any, SlotGroupBuffers] = {}
@@ -886,6 +938,14 @@ class MegaKernelGraphController:
                             shared_state_indices_by_cap[cap_key] = state_idx_buf
                     else:
                         state_idx_buf = aligned_empty((padded_rows, 2), torch.int32, dev).fill_(-1)
+                conv_off_i32 = (
+                    aligned_empty((padded_rows,), torch.int32, dev).zero_() if (use_tbatch and use_direct) else None
+                )
+                spec_rec_i32 = (
+                    aligned_empty((padded_rows, tokens_per_req), torch.int32, dev).fill_(-1)
+                    if (use_tbatch and use_direct)
+                    else None
+                )
                 slot_groups[gkey] = SlotGroupBuffers(
                     conv_slots_i64=torch.full((padded_rows,), -1, dtype=torch.int64, device=dev),
                     rec_init_slots_i64=torch.full((padded_rows,), -1, dtype=torch.int64, device=dev),
@@ -898,6 +958,8 @@ class MegaKernelGraphController:
                         else None
                     ),
                     state_indices_i32=state_idx_buf,
+                    conv_offsets_i32=conv_off_i32,
+                    spec_rec_slots_i32=spec_rec_i32,
                 )
             seen_rep_groups: set[Any] = set()
             group_rep_layers: list[tuple[Any, Any]] = []
@@ -941,7 +1003,7 @@ class MegaKernelGraphController:
                         break
                 if can_share_mla_meta:
                     meta_bucket = (
-                        self.pool.get_or_create_bucket(padded_rows, stream_ptr)
+                        self.pool.get_or_create_bucket(packed_rows, stream_ptr)
                         if hasattr(self.pool, "get_or_create_bucket")
                         else None
                     )
@@ -954,7 +1016,12 @@ class MegaKernelGraphController:
                             )
                             if tokens_per_req > 1:
                                 group_kwargs["tokens_per_req"] = tokens_per_req
-                            bufs = meta_bucket.get_or_create_mla_meta_group((tokens_per_req, mgkey), **group_kwargs)
+                            if use_tbatch:
+                                group_kwargs["tbatch_fusion"] = True
+                                group_kwargs["batch_reqs"] = padded_rows
+                            bufs = meta_bucket.get_or_create_mla_meta_group(
+                                (tokens_per_req, use_tbatch, mgkey), **group_kwargs
+                            )
                             bufs.set_inactive_rows()
                             mla_meta_groups[mgkey] = bufs
                         else:
@@ -965,6 +1032,7 @@ class MegaKernelGraphController:
                                 tail_bt_cols=2,
                                 device=dev,
                                 tokens_per_req=tokens_per_req,
+                                tbatch_fusion=use_tbatch,
                             )
 
             layer_bindings: dict[int, Any] = {}
@@ -981,7 +1049,14 @@ class MegaKernelGraphController:
                 direct_prev_bank = None
                 if (
                     prev_entry is not None
-                    and self._will_link_direct_prev(prev_entry[0], prev_entry[1], layer, backend, tokens_per_req)
+                    and self._will_link_direct_prev(
+                        prev_entry[0],
+                        prev_entry[1],
+                        layer,
+                        backend,
+                        tokens_per_req,
+                        tbatch_fusion=use_tbatch,
+                    )
                     and getattr(prev_entry[2], "bank", None) is not None
                 ):
                     direct_prev_bank = prev_entry[2].bank
@@ -995,6 +1070,8 @@ class MegaKernelGraphController:
                         ensure_kwargs["shared_meta_bufs"] = mla_meta_groups[mgkey]
                     if tokens_per_req > 1:
                         ensure_kwargs["tokens_per_req"] = tokens_per_req
+                    if use_tbatch:
+                        ensure_kwargs["tbatch_fusion"] = True
                     binding = backend.session.ensure_geometry(
                         padded_rows,
                         stream,
@@ -1022,13 +1099,14 @@ class MegaKernelGraphController:
                         self.layer_entries[idx_i + 1][0],
                         self.layer_entries[idx_i + 1][1],
                         tokens_per_req,
+                        tbatch_fusion=use_tbatch,
                     )
                     is_final_layer = layer.layer_idx == getattr(layer, "num_hidden_layers", -1) - 1
                     use_compact_mhc_exit = (
                         self.compact_mhc_exit_static
                         and self.zero_copy_kda_exit
-                        and tokens_per_req == 1
-                        and padded_rows > 1
+                        and (tokens_per_req == 1 or use_tbatch)
+                        and packed_rows > 1
                         and not is_final_layer
                         and not next_links_direct
                         and bool(getattr(getattr(backend.session, "config", None), "native_shared", False))
@@ -1040,6 +1118,12 @@ class MegaKernelGraphController:
                     if getattr(layer.self_attn, "_conv_state_dim_first", False):
                         conv_state = conv_state.transpose(-1, -2)
                     recurrent_state = layer.self_attn.kv_cache[1]
+                    if use_tbatch:
+                        ensure_kwargs["tokens_per_req"] = tokens_per_req
+                        ensure_kwargs["tbatch_fusion"] = True
+                        if use_direct:
+                            ensure_kwargs["spec_rec_slots"] = slot_groups[gkey].spec_rec_slots_i32
+                            ensure_kwargs["conv_offsets"] = slot_groups[gkey].conv_offsets_i32
                     if use_direct:
                         binding = backend.session.ensure_geometry(
                             padded_rows,
@@ -1059,7 +1143,7 @@ class MegaKernelGraphController:
                     if layer.layer_idx not in aux_layers:
                         direct_next_layers.add(prev_entry[0].layer_idx)
                 bucket = binding.bucket
-                if tokens_per_req > 1 and not is_mla:
+                if tokens_per_req > 1 and not use_tbatch and not is_mla:
                     backend.session.ensure_spec_buffers(binding, tokens_per_req)
                 layer_bindings[layer.layer_idx] = binding
                 prev_entry = (layer, backend, binding)
@@ -1077,7 +1161,7 @@ class MegaKernelGraphController:
                 rep_live_layouts[layer.layer_idx] = self._kda_live_cache_layout(layer, cs, rs)
             self.pool.pin_geometry(bucket_key)
             first_bufs = slot_groups[group_keys[0]]
-            if tokens_per_req == 1:
+            if tokens_per_req == 1 or use_tbatch:
                 status_slab_view = (
                     _contiguous_status_slab_view(
                         [
@@ -1130,7 +1214,7 @@ class MegaKernelGraphController:
             if status_slab_view is not None:
                 reset_kda_status_slab(
                     status_slab_view,
-                    padded_rows,
+                    packed_rows,
                     skip_unused_diag=self._kda_skip_unused_diag,
                     zero_full=True,
                 )
@@ -1166,13 +1250,19 @@ class MegaKernelGraphController:
                 layer_mla_meta_groups=layer_mla_meta_groups,
                 mla_meta_groups=mla_meta_groups,
                 requires_sync_mla_status=bool(mla_layers) and bool(self.mla_require_sync_status),
+                tbatch_fusion=use_tbatch,
+                kda_state_commit_mode=self.kda_state_commit_mode,
             )
             # Warmup and capture run on padding rows (-1, -1) so dummy batches never mutate KV cache.
             plan.set_inactive_capture_rows()
             logger.info(
-                "MegaKernel prepared FULL graph plan rows=%s direct_live_ssm=%s (strided=%s) "
-                "in_graph_ssm_commit=%s fast_replay=%s direct_links=%s compact_mhc_exits=%s",
+                "MegaKernel prepared FULL graph plan rows=%s tpr=%s tbatch_fusion=%s packed_rows=%s "
+                "direct_live_ssm=%s (strided=%s) in_graph_ssm_commit=%s fast_replay=%s "
+                "direct_links=%s compact_mhc_exits=%s",
                 padded_rows,
+                tokens_per_req,
+                use_tbatch,
+                packed_rows,
                 use_direct,
                 use_direct and local_direct_strided,
                 use_in_graph_commit,
@@ -1332,7 +1422,13 @@ class MegaKernelGraphController:
             actual_rows = int(self.gate.current_step_actual_rows())
             physical_rows = int(self.gate.current_step_rows())
             tokens_per_req = int(self.gate.current_step_tokens_per_req())
-            if physical_rows != plan.padded_rows or tokens_per_req != 1 or not 1 <= actual_rows <= plan.padded_rows:
+            is_tbatch = bool(getattr(plan, "tbatch_fusion", False)) and plan.tokens_per_req > 1
+            if (
+                physical_rows != plan.padded_rows
+                or tokens_per_req != plan.tokens_per_req
+                or (tokens_per_req != 1 and not is_tbatch)
+                or not 1 <= actual_rows <= plan.padded_rows
+            ):
                 raise UnsupportedDecode("step geometry differs from captured FULL graph plan")
             if _has_kv_transfer_group():
                 raise UnsupportedDecode("MC2 adapter does not support a KV transfer connector")
@@ -1347,28 +1443,82 @@ class MegaKernelGraphController:
             )
             per_layer_decoded: list[tuple[Any, Any]] = []
             for layer, _ in target_layers:
-                conv_slots, rec_slots = self._validate_fast_kda_meta(
-                    attn_metadata.get(layer.self_attn.prefix),
-                    actual_rows,
-                    dev,
-                    require_qsl=False,
-                    err_ctx="fast FULL replay",
-                )
+                meta = attn_metadata.get(layer.self_attn.prefix)
                 if not self._kda_live_cache_matches(plan, layer):
                     raise UnsupportedDecode(
                         "live SSM cache pointer changed, layout changed, or missing during fast FULL replay"
                     )
-                per_layer_decoded.append(
-                    (
-                        layer,
-                        SimpleNamespace(
-                            conv_slots_i64=conv_slots,
-                            recurrent_slots_i64=rec_slots,
-                            actual_rows=actual_rows,
-                            rows=plan.padded_rows,
-                        ),
+                if is_tbatch:
+                    if (
+                        meta is None
+                        or getattr(meta, "pcp_context", None) is not None
+                        or getattr(meta, "num_prefills", -1) != 0
+                        or getattr(meta, "num_decodes", -1) != 0
+                        or getattr(meta, "num_spec_decodes", -1) != actual_rows
+                        or getattr(meta, "num_actual_tokens", -1) != actual_rows * tokens_per_req
+                    ):
+                        raise UnsupportedDecode("runtime KDA spec metadata incompatible with fast Key-31 FULL replay")
+                    spec_meta = getattr(meta, "spec_decode_metadata", None)
+                    conv_meta = getattr(spec_meta, "spec_causal_conv1d", None)
+                    conv_raw = getattr(conv_meta, "cache_indices", None)
+                    spec_states = getattr(meta, "spec_state_indices_tensor", None)
+                    accepted = getattr(conv_meta, "num_accepted_tokens", None)
+                    if accepted is None:
+                        accepted = getattr(meta, "num_accepted_tokens", None)
+                    if isinstance(conv_raw, torch.Tensor) and conv_raw.ndim == 2 and int(conv_raw.shape[1]) >= 1:
+                        conv_raw = conv_raw[:, 0]
+                    if (
+                        not isinstance(conv_raw, torch.Tensor)
+                        or not isinstance(spec_states, torch.Tensor)
+                        or not isinstance(accepted, torch.Tensor)
+                        or conv_raw.ndim != 1
+                        or int(conv_raw.numel()) < actual_rows
+                        or spec_states.ndim != 2
+                        or int(spec_states.shape[0]) < actual_rows
+                        or int(spec_states.shape[1]) < tokens_per_req
+                        or accepted.ndim != 1
+                        or int(accepted.numel()) < actual_rows
+                        or conv_raw.device != dev
+                        or spec_states.device != dev
+                        or accepted.device != dev
+                    ):
+                        raise UnsupportedDecode("invalid spec state slots during fast Key-31 FULL replay")
+                    conv_offsets = accepted[:actual_rows].to(torch.int64).sub(1).clamp_(min=0, max=tokens_per_req - 1)
+                    spec_slice = spec_states[:actual_rows, :tokens_per_req].to(torch.int64)
+                    rec_init = spec_slice.gather(1, conv_offsets.unsqueeze(1)).squeeze(1)
+                    per_layer_decoded.append(
+                        (
+                            layer,
+                            SimpleNamespace(
+                                conv_slots_i64=conv_raw[:actual_rows],
+                                recurrent_slots_i64=rec_init,
+                                conv_offsets_i64=conv_offsets,
+                                spec_rec_slots_i64=spec_slice,
+                                actual_rows=actual_rows,
+                                rows=plan.padded_rows,
+                                tokens_per_req=tokens_per_req,
+                            ),
+                        )
                     )
-                )
+                else:
+                    conv_slots, rec_slots = self._validate_fast_kda_meta(
+                        meta,
+                        actual_rows,
+                        dev,
+                        require_qsl=False,
+                        err_ctx="fast FULL replay",
+                    )
+                    per_layer_decoded.append(
+                        (
+                            layer,
+                            SimpleNamespace(
+                                conv_slots_i64=conv_slots,
+                                recurrent_slots_i64=rec_slots,
+                                actual_rows=actual_rows,
+                                rows=plan.padded_rows,
+                            ),
+                        )
+                    )
             for kda_layer, _ in self.layer_entries:
                 if getattr(kda_layer, "layer_kind", None) != "mla" and not self._kda_live_cache_matches(
                     plan, kda_layer
@@ -2377,6 +2527,7 @@ class MegaKernelGraphController:
         except Exception as exc:
             return False, True, None, sticky_err or exc
         cached_mla_sync = getattr(plan, "requires_sync_mla_status", None)
+        is_single_launch = plan.tokens_per_req == 1 or bool(getattr(plan, "tbatch_fusion", False))
         local_need_sync_status = (
             (not _is_self_contained_ssm(plan))
             or (not plan.verified_once)
@@ -2384,7 +2535,7 @@ class MegaKernelGraphController:
             or (not self.dp_async_status_check)
             or (not self._has_unified_async_status_slabs(plan))
             or (cached_mla_sync if cached_mla_sync is not None else self._plan_requires_sync_mla_status(plan))
-            or (plan.tokens_per_req != 1)
+            or (not is_single_launch)
             or periodic_sync_due
         )
         return True, local_need_sync_status, (desc, plan, first_decoded, per_layer_decoded), sticky_err
@@ -2510,12 +2661,14 @@ class MegaKernelGraphController:
                 or need_sync_mla
                 or (self.status_check_interval > 0 and (plan.replay_count + 1) % self.status_check_interval == 0)
             )
+        is_single_launch = plan.tokens_per_req == 1 or bool(getattr(plan, "tbatch_fusion", False))
+        kda_slab_rows = plan.padded_tokens if bool(getattr(plan, "tbatch_fusion", False)) else plan.padded_rows
         if need_status_check:
             if not skip_stream_sync:
                 self._sync_status_stream_before_reset()
             if plan.mla_status_slab_view is not None:
                 plan.mla_status_slab_view.fill_(-(2**31))
-            elif plan.tokens_per_req == 1:
+            elif is_single_launch:
                 for mla_layer, _ in plan.mla_layers:
                     plan.layer_bindings[mla_layer.layer_idx].outputs[6].fill_(-(2**31))
             if _is_self_contained_ssm(plan):
@@ -2524,13 +2677,13 @@ class MegaKernelGraphController:
                     # aggregate error word. Sentinel probes only verify sampled writes.
                     # First, periodic and peer-forced synchronous checks cover every word.
                     if self._kda_skip_unused_diag:
-                        reset_kda_status_slab(plan.status_slab_view, plan.padded_rows, skip_unused_diag=True)
+                        reset_kda_status_slab(plan.status_slab_view, kda_slab_rows, skip_unused_diag=True)
                     else:
                         slab = plan.status_slab_view
                         if self.dp_compact_status and async_status:
                             slab = slab[::_KDA_STATUS_BLOCK_WORDS]
                         slab.fill_(-(2**31))
-                elif plan.tokens_per_req == 1:
+                elif is_single_launch:
                     for kda_layer, _ in self.layer_entries:
                         if getattr(kda_layer, "layer_kind", None) == "mla":
                             continue
@@ -2619,6 +2772,21 @@ class MegaKernelGraphController:
                         dst.copy_(src)
                     if actual_rows < prev_active:
                         slot_bufs.state_indices_i32[actual_rows:prev_active].fill_(-1)
+                    if bool(getattr(plan, "tbatch_fusion", False)) and plan.tokens_per_req > 1:
+                        if (
+                            slot_bufs.conv_offsets_i32 is not None
+                            and getattr(decoded, "conv_offsets_i64", None) is not None
+                        ):
+                            slot_bufs.conv_offsets_i32[:actual_rows].copy_(decoded.conv_offsets_i64[:actual_rows])
+                            if actual_rows < prev_active:
+                                slot_bufs.conv_offsets_i32[actual_rows:prev_active].zero_()
+                        if (
+                            slot_bufs.spec_rec_slots_i32 is not None
+                            and getattr(decoded, "spec_rec_slots_i64", None) is not None
+                        ):
+                            slot_bufs.spec_rec_slots_i32[:actual_rows].copy_(decoded.spec_rec_slots_i64[:actual_rows])
+                            if actual_rows < prev_active:
+                                slot_bufs.spec_rec_slots_i32[actual_rows:prev_active].fill_(-1)
                 else:
                     slot_bufs.conv_slots_i64[:actual_rows].copy_(conv_src)
                     slot_bufs.rec_init_slots_i64[:actual_rows].copy_(rec_src)
@@ -2627,11 +2795,13 @@ class MegaKernelGraphController:
                         slot_bufs.rec_init_slots_i64[actual_rows:prev_active].fill_(-1)
             plan.last_active_rows = actual_rows
             return
-        plan.bucket.set_active_rows(actual_rows)
+        plan.bucket.set_active_rows(
+            actual_rows * plan.tokens_per_req if bool(getattr(plan, "tbatch_fusion", False)) else actual_rows
+        )
         if plan.status_slab_view is not None:
             reset_kda_status_slab(
                 plan.status_slab_view,
-                plan.padded_rows,
+                kda_slab_rows,
                 skip_unused_diag=self._kda_skip_unused_diag,
             )
         staged_groups = set()
@@ -2795,6 +2965,31 @@ class MegaKernelGraphController:
             if hasattr(self.pool, "unpin_all_geometries"):
                 self.pool.unpin_all_geometries()
 
+    def commit_checkpoint_replay(
+        self,
+        plan: FullGraphPlan,
+        accepted_lens: torch.Tensor,
+        *,
+        commit_fn: Callable[..., Any] | None = None,
+    ) -> int:
+        """Apply optional Mode-B post-accept checkpoint_replay commit across KDA layers (no-op in Mode-A)."""
+        if getattr(plan, "kda_state_commit_mode", "direct_spec_slots") != "checkpoint_replay":
+            return 0
+        if not bool(getattr(plan, "tbatch_fusion", False)) or plan.tokens_per_req <= 1:
+            return 0
+        if commit_fn is None:
+            return 0
+        committed = 0
+        for layer, _ in self.layer_entries:
+            if getattr(layer, "layer_kind", None) == "mla":
+                continue
+            binding = plan.layer_bindings.get(layer.layer_idx)
+            if binding is None:
+                continue
+            commit_fn(layer, binding, accepted_lens)
+            committed += 1
+        return committed
+
     def _commit_replay(
         self,
         plan: FullGraphPlan,
@@ -2877,7 +3072,11 @@ class MegaKernelGraphController:
                         self._effective_fast_replay,
                         self.dp_async_status_check,
                     )
-            elif self.dp_size > 1 and self.dp_async_status_check and plan.tokens_per_req == 1:
+            elif (
+                self.dp_size > 1
+                and self.dp_async_status_check
+                and (plan.tokens_per_req == 1 or bool(getattr(plan, "tbatch_fusion", False)))
+            ):
                 self._enqueue_async_status_check(plan)
             if bool(per_layer_decoded) and not plan.active_preflight_verified_once:
                 plan.active_preflight_verified_once = True

@@ -396,6 +396,13 @@ def validate_model_path_config(config: dict[str, Any]) -> None:
         raise ValueError("replicate_shared_experts must be a boolean")
     if "routed_moe_tp" in config and type(config["routed_moe_tp"]) is not bool:
         raise ValueError("routed_moe_tp must be a boolean")
+    if "enable_mtp_tbatch_fusion" in config and type(config["enable_mtp_tbatch_fusion"]) is not bool:
+        raise ValueError("enable_mtp_tbatch_fusion must be a boolean")
+    if "kda_state_commit_mode" in config and config["kda_state_commit_mode"] not in (
+        "direct_spec_slots",
+        "checkpoint_replay",
+    ):
+        raise ValueError(f"unsupported kda_state_commit_mode: {config['kda_state_commit_mode']!r}")
     if config.get("routed_moe_tp") is True and config.get("replicate_shared_experts") is True:
         raise ValueError("routed_moe_tp=True is incompatible with replicate_shared_experts=True")
 
@@ -1358,9 +1365,12 @@ class DecodeLayerAdapter:
                 direct_next_layers = getattr(capture_plan, "direct_next_layers", ())
                 consumes_direct_prev = this.layer_idx in direct_prev_layers
                 produces_direct_next = (not is_final_layer) and (this.layer_idx in direct_next_layers)
+                is_single_launch = capture_plan.tokens_per_req == 1 or bool(
+                    getattr(capture_plan, "tbatch_fusion", False)
+                )
                 zero_copy_exit = getattr(graph_controller, "zero_copy_kda_exit", True)
                 zero_copy_entry = (
-                    capture_plan.tokens_per_req == 1
+                    is_single_launch
                     and (not consumes_direct_prev)
                     and not (this.layer_idx == 0 and post is None)
                     and bool(getattr(graph_controller, "zero_copy_kda_entry", False))
@@ -1371,7 +1381,7 @@ class DecodeLayerAdapter:
                 # Keep zero-copy for all direct KDA->KDA links, custom-op output-buffer copies,
                 # and rows == 1 (where stride-128 row-0 slices are already contiguous).
                 skip_output_compact = (
-                    capture_plan.tokens_per_req == 1
+                    is_single_launch
                     and (not is_final_layer)
                     and (
                         produces_direct_next
@@ -1380,7 +1390,7 @@ class DecodeLayerAdapter:
                     )
                 )
                 compact_mhc_exit = (
-                    capture_plan.tokens_per_req == 1
+                    is_single_launch
                     and (not is_final_layer)
                     and (not produces_direct_next)
                     and (not skip_output_compact)
@@ -1400,9 +1410,7 @@ class DecodeLayerAdapter:
                     "is_first_layer": (this.layer_idx == 0 and post is None),
                     "tokens_per_req": capture_plan.tokens_per_req,
                     "conv_offsets_i64": slot_bufs.conv_offsets_i64,
-                    "reset_status": (
-                        getattr(capture_plan, "status_slab_view", None) is None or capture_plan.tokens_per_req > 1
-                    ),
+                    "reset_status": (getattr(capture_plan, "status_slab_view", None) is None or not is_single_launch),
                 }
                 if skip_output_compact:
                     graph_kwargs["skip_output_compact"] = True
@@ -2203,6 +2211,7 @@ def extract_mla_step_metadata(
     actual_rows: int,
     max_rows: int | None = None,
     tokens_per_req: int = 1,
+    allow_skip_topk: bool = False,
 ) -> dict[str, Any]:
     """Extract pure-decode MLA + KPool-4 Indexer step metadata from vLLM forward_context.attn_metadata.
 
@@ -2258,7 +2267,9 @@ def extract_mla_step_metadata(
         or getattr(mla_meta, "pcp_hidden_restore_indices", None) is not None
     ):
         raise UnsupportedDecode("MLA MegaKernel does not support PCP/DCP")
-    if getattr(mla_meta, "skip_topk", False) or getattr(mla_meta, "index_share_for_mtp_iteration", False):
+    meta_skip_topk = bool(getattr(mla_meta, "skip_topk", False))
+    meta_index_share = bool(getattr(mla_meta, "index_share_for_mtp_iteration", False))
+    if (meta_skip_topk or meta_index_share) and not allow_skip_topk:
         raise UnsupportedDecode("MLA MegaKernel does not support skip_topk or MTP index sharing")
     expected_actual_tokens = int(actual_rows) * tokens_per_req
     num_actual = getattr(mla_meta, "num_actual_tokens", None)
@@ -2318,12 +2329,14 @@ def extract_mla_step_metadata(
     tail_meta = attn_metadata.get(tail_prefix) if isinstance(tail_prefix, str) else None
     if idx_meta is None or tail_meta is None:
         raise UnsupportedDecode("missing Indexer KPool / tail metadata for MLA MegaKernel")
+    idx_skip_topk = bool(getattr(idx_meta, "skip_topk", False))
+    idx_index_share = bool(getattr(idx_meta, "index_share_for_mtp_iteration", False))
     if (
         getattr(idx_meta, "indexer_row_shard", None) is not None
         or getattr(idx_meta, "write_metadata", None) is not None
-        or getattr(idx_meta, "skip_topk", False)
-        or getattr(idx_meta, "index_share_for_mtp_iteration", False)
     ):
+        raise UnsupportedDecode("MLA MegaKernel does not support TP row-sharded or PCP-write indexer metadata")
+    if (idx_skip_topk or idx_index_share) and not allow_skip_topk:
         raise UnsupportedDecode(
             "MLA MegaKernel does not support TP row-sharded, PCP-write, skip_topk, or MTP-shared indexer metadata"
         )
@@ -2403,6 +2416,8 @@ def extract_mla_step_metadata(
         "tail_ring_cap": tail_ring_cap,
         "max_kv_blocks": max(1024, int(block_table.shape[1])),
         "max_idx_blocks": max(1024, int(idx_bt.shape[1])),
+        "skip_topk": bool(meta_skip_topk or idx_skip_topk),
+        "index_share_for_mtp_iteration": bool(meta_index_share or idx_index_share),
     }
 
 
@@ -2430,7 +2445,18 @@ def default_mla_metadata_provider(layer: Any, positions: Any) -> dict[str, Any]:
         num_actual = getattr(mla_meta, "num_actual_tokens", None)
         if type(num_actual) is int and num_actual > 0:
             actual_rows = num_actual
-    return extract_mla_step_metadata(layer, attn_metadata, positions, actual_rows=actual_rows, max_rows=max_rows)
+    allow_skip_topk = bool(
+        getattr(layer, "is_mtp_layer", False)
+        and getattr(getattr(layer, "_megakernel_session", None), "supports_skip_topk", False)
+    )
+    return extract_mla_step_metadata(
+        layer,
+        attn_metadata,
+        positions,
+        actual_rows=actual_rows,
+        max_rows=max_rows,
+        allow_skip_topk=allow_skip_topk,
+    )
 
 
 class MegaKernelMlaBackend:
@@ -2599,6 +2625,7 @@ class MlaDecodeLayerAdapter:
                     (not is_final_layer) and ((this.layer_idx + 1) in direct_prev_layers)
                 )
                 tokens_per_req = int(getattr(capture_plan, "tokens_per_req", 1) or 1)
+                is_single_launch = tokens_per_req == 1 or bool(getattr(capture_plan, "tbatch_fusion", False))
                 graph_kwargs: dict[str, Any] = dict(
                     binding=binding,
                     hidden_states=hidden_states,
@@ -2606,7 +2633,7 @@ class MlaDecodeLayerAdapter:
                     post=post,
                     comb=comb,
                     produces_direct_next=feeds_direct_next,
-                    reset_status=(getattr(capture_plan, "mla_status_slab_view", None) is None or tokens_per_req > 1),
+                    reset_status=(getattr(capture_plan, "mla_status_slab_view", None) is None or not is_single_launch),
                 )
                 if tokens_per_req > 1:
                     graph_kwargs["tokens_per_req"] = tokens_per_req
@@ -2717,6 +2744,34 @@ class MlaDecodeLayerAdapter:
                         if hasattr(torch, "npu") and hidden_states.device.type == "npu"
                         else None
                     )
+                    mtp_ensure_kwargs: dict[str, Any] = {}
+                    if getattr(this, "is_mtp_layer", False):
+                        mla_attn_mod = getattr(getattr(this, "self_attn", None), "mla_attn", None)
+                        want_skip_topk = bool(
+                            getattr(this, "_megakernel_skip_topk", False)
+                            or getattr(mla_attn_mod, "skip_topk", False)
+                            or meta.get("skip_topk", False)
+                        )
+                        spec_step_index = int(getattr(this, "_megakernel_mtp_spec_step_index", 0) or 0)
+                        topk_buf = getattr(this, "_megakernel_topk_indices_buffer", None)
+                        if topk_buf is None and mla_attn_mod is not None:
+                            topk_buf = getattr(mla_attn_mod, "topk_indices_buffer", None)
+                        supports_skip = bool(getattr(adapter.backend.session, "supports_skip_topk", False))
+                        if want_skip_topk and not supports_skip:
+                            raise UnsupportedDecode("MTP skip_topk requires Key-31 MLA extension support")
+                        if supports_skip and topk_buf is not None:
+                            if want_skip_topk or spec_step_index > 0:
+                                mtp_ensure_kwargs.update(
+                                    topk_indices_buf=topk_buf,
+                                    skip_topk=True,
+                                    export_topk=False,
+                                )
+                            else:
+                                mtp_ensure_kwargs.update(
+                                    topk_indices_buf=topk_buf,
+                                    skip_topk=False,
+                                    export_topk=True,
+                                )
                     binding = adapter.backend.session.ensure_geometry(
                         rows,
                         stream,
@@ -2726,6 +2781,7 @@ class MlaDecodeLayerAdapter:
                         max_kv_blocks=int(meta.get("max_kv_blocks", 1024)),
                         max_idx_blocks=int(meta.get("max_idx_blocks", 1024)),
                         tail_ring_cap=int(meta.get("tail_ring_cap", 4)),
+                        **mtp_ensure_kwargs,
                     )
                     x_buf = getattr(binding, "x_buf", None)
                     if isinstance(x_buf, torch.Tensor) and hidden_states.device != x_buf.device:

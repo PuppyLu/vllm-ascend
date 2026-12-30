@@ -502,6 +502,67 @@ class ReviewedAbi:
             if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
                 raise ValueError("invalid verified per-source / aggregate row capacity")
 
+    def supports_tbatch_packed_rows(self, packed_rows: int, world: int) -> bool:
+        """Return True iff Key-31 packed M=B*T rows fits the reviewed ABI and 256-row cap."""
+        if (
+            isinstance(packed_rows, bool)
+            or not isinstance(packed_rows, int)
+            or isinstance(world, bool)
+            or not isinstance(world, int)
+            or packed_rows < 1
+            or world < 1
+        ):
+            return False
+        effective_max = max(self.max_rows_per_source, MTP_TBATCH_MAX_PACKED_ROWS)
+        return (
+            packed_rows <= MTP_TBATCH_MAX_PACKED_ROWS
+            and packed_rows <= effective_max
+            and packed_rows * world <= max(self.max_total_rows, MTP_TBATCH_MAX_PACKED_ROWS * world)
+        )
+
+
+# Key-31 (L3 T>1 MTP Batch-Verification Fusion) additive ABI extensions.
+# Base Key-30 (T=1) tuples (MC2_INPUT_NAMES, ATTR_NAMES, INT_ATTR_NAMES, MLA_INPUT_NAMES,
+# MLA_OUTPUT_NAMES, MLA_INT_ATTR_NAMES) remain frozen for 100% backward compatibility.
+MTP_TBATCH_TILING_KEY = 31
+MTP_TBATCH_SUPPORTED_T = (2, 3, 4)
+MTP_TBATCH_MAX_PACKED_ROWS = 256
+
+KDA_TBATCH_OPTIONAL_INPUT_NAMES = (
+    "spec_rec_slots",
+    "conv_offsets",
+    "kda_replay_pool",
+)
+KDA_TBATCH_INPUT_NAMES = MC2_INPUT_NAMES + KDA_TBATCH_OPTIONAL_INPUT_NAMES
+KDA_TBATCH_INT_ATTR_NAMES = INT_ATTR_NAMES + ("tokens_per_req",)
+
+MLA_TOPK_INDICES_WIDTH = 2051
+MLA_MOE_FLAG_SKIP_TOPK = 1 << 6
+MLA_MOE_FLAG_EXPORT_TOPK = 1 << 7
+
+
+def can_use_mtp_tbatch_fusion(
+    padded_rows: int,
+    tokens_per_req: int,
+    *,
+    max_packed_rows: int = MTP_TBATCH_MAX_PACKED_ROWS,
+) -> bool:
+    """Return True iff (B=padded_rows, T=tokens_per_req) is eligible for Key-31 single-launch fusion."""
+    if (
+        isinstance(padded_rows, bool)
+        or not isinstance(padded_rows, int)
+        or isinstance(tokens_per_req, bool)
+        or not isinstance(tokens_per_req, int)
+        or isinstance(max_packed_rows, bool)
+        or not isinstance(max_packed_rows, int)
+    ):
+        return False
+    return (
+        tokens_per_req in MTP_TBATCH_SUPPORTED_T
+        and padded_rows >= 1
+        and padded_rows * tokens_per_req <= min(max_packed_rows, MTP_TBATCH_MAX_PACKED_ROWS)
+    )
+
 
 def integer_attribute(name: str, value: Any) -> int:
     """Convert strict Python/NumPy/Torch integer without bool or float coercion."""
@@ -1019,10 +1080,22 @@ def validate_mla_dtype_variant(
     return variant
 
 
-def mla_output_specs(rows: int, *, enable_mhc: bool) -> tuple[tuple[tuple[int, ...], torch.dtype], ...]:
-    """Return output (shape, dtype) specs for MegakernelMhcMlaMoe (7 compact outputs)."""
+MLA_TBATCH_OPTIONAL_INPUT_NAMES = ("topk_indices_in",)
+MLA_TBATCH_OPTIONAL_OUTPUT_NAMES = ("topk_indices_out",)
+MLA_TBATCH_INPUT_NAMES = MLA_INPUT_NAMES + MLA_TBATCH_OPTIONAL_INPUT_NAMES
+MLA_TBATCH_OUTPUT_NAMES = MLA_OUTPUT_NAMES + MLA_TBATCH_OPTIONAL_OUTPUT_NAMES
+MLA_TBATCH_INT_ATTR_NAMES = MLA_INT_ATTR_NAMES + ("tokens_per_req",)
+
+
+def mla_output_specs(
+    rows: int,
+    *,
+    enable_mhc: bool,
+    include_topk_out: bool = False,
+) -> tuple[tuple[tuple[int, ...], torch.dtype], ...]:
+    """Return output (shape, dtype) specs for MegakernelMhcMlaMoe (7 compact outputs + optional topk_out)."""
     res_shape = (rows, 4, _MODEL_HIDDEN) if enable_mhc else (rows, _MODEL_HIDDEN)
-    return (
+    base: tuple[tuple[tuple[int, ...], torch.dtype], ...] = (
         ((rows, _MODEL_HIDDEN), torch.bfloat16),  # y
         (res_shape, torch.bfloat16),  # ffn_residual
         ((rows, 4, 1) if enable_mhc else (1,), torch.float32),  # ffn_post
@@ -1031,6 +1104,9 @@ def mla_output_specs(rows: int, *, enable_mhc: bool) -> tuple[tuple[tuple[int, .
         ((rows, 8), torch.float32),  # route_weights
         ((8,), torch.int32),  # status_out
     )
+    if include_topk_out:
+        return (*base, ((rows, MLA_TOPK_INDICES_WIDTH), torch.int32))
+    return base
 
 
 # Diagnostic failure-bit positions written into statusOut[1] on error (BUG-3 contract):

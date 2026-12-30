@@ -28,8 +28,10 @@ from vllm_ascend.models.glm5next.mega_kernel_abi import (
 from vllm_ascend.models.glm5next.mega_kernel_abi import (
     FLOAT_ATTR_NAMES,
     INT_ATTR_NAMES,
+    KDA_TBATCH_INPUT_NAMES,
     KDA_UNWRITTEN_DIAG_OUTPUT_INDICES,
     MC2_INPUT_NAMES,
+    MTP_TBATCH_MAX_PACKED_ROWS,
     NATIVE_SHARED_PROTOCOL,
     NON_STATUS_OUTPUT_INDICES,
     PROTOCOL_STAGE_MAP,
@@ -37,6 +39,7 @@ from vllm_ascend.models.glm5next.mega_kernel_abi import (
     StepIdentity,
     aligned_copy,
     aligned_empty,
+    can_use_mtp_tbatch_fusion,
     integer_attribute,
     non_overlapping_positive_strides,
     reset_status_outputs,
@@ -106,6 +109,12 @@ _MAX_BATCHED_COMMIT_TABLES = 64
 
 _TRITON_STATE_INDEX_OPS: tuple[Any, Any, Any] | None | bool = False
 _MC2_EXTENSION_SUPPORTS_STRIDED_LIVE_SSM: bool = False
+_MC2_EXTENSION_SUPPORTS_TBATCH: bool = False
+
+
+def mc2_extension_supports_tbatch() -> bool:
+    """Return True if the loaded KDA MC2 Torch extension declares Key-31 T>1 batch-fusion support."""
+    return bool(_MC2_EXTENSION_SUPPORTS_TBATCH)
 
 
 def _get_triton_state_index_ops() -> tuple[Any, Any, Any] | None:
@@ -577,16 +586,32 @@ class Mc2SessionConfig:
     zero_copy_kda_entry: bool = False
     compact_mhc_boundary: bool = False
     compact_mhc_exit_static: bool = False
+    enable_mtp_tbatch_fusion: bool = False
+    kda_state_commit_mode: str = "direct_spec_slots"
 
 
 class _TorchBoundBuffers:
     """Fallback per-launch Torch operator runner when C++ repeatable preparation is unavailable."""
 
-    def __init__(self, inputs, outputs, attrs, groups, stream, op, *, sync_on_run: bool = True):
+    def __init__(
+        self,
+        inputs,
+        outputs,
+        attrs,
+        groups,
+        stream,
+        op,
+        *,
+        sync_on_run: bool = True,
+        input_names: tuple[str, ...] = MC2_INPUT_NAMES,
+        extra_int_attrs: list[int] | None = None,
+    ):
         self.inputs, self.outputs, self.attrs = inputs, outputs, attrs
         self.groups, self.stream, self.op = groups, stream, op
         self.sync_on_run = bool(sync_on_run)
         self.int_attrs = [_integer_attribute(name, attrs[name]) for name in _INT_ATTRIBUTES]
+        if extra_int_attrs:
+            self.int_attrs.extend(extra_int_attrs)
         self.float_attrs = [float(attrs[name]) for name in _FLOAT_ATTRIBUTES]
         self.keepalive = ()
         self.closed = False
@@ -594,7 +619,7 @@ class _TorchBoundBuffers:
         self.executor_repeatable = False
         self.workspace_tensor = None
         self._input_names = tuple(inputs)
-        self._input_list = [inputs[name] for name in MC2_INPUT_NAMES]
+        self._input_list = [inputs[name] for name in input_names]
         self._bound = (*inputs.values(), *outputs)
         self._signatures = tuple(_signature(value) for value in self._bound)
 
@@ -1000,24 +1025,29 @@ class _GeometryBucket:
         max_idx_blocks: int,
         tail_bt_cols: int,
         tokens_per_req: int = 1,
+        tbatch_fusion: bool = False,
+        batch_reqs: int | None = None,
     ) -> MlaMetadataGroupBuffers:
         """Return a bucket-scoped shared MLA metadata buffer set, reused across release+recapture."""
         eff_kv = max(1, int(max_kv_blocks))
         eff_idx = max(1, int(max_idx_blocks))
         eff_tail = max(1, int(tail_bt_cols))
         eff_tpr = max(1, int(tokens_per_req))
-        cache_key = (group_key, eff_kv, eff_idx, eff_tail, eff_tpr)
+        eff_tbatch = bool(tbatch_fusion) and eff_tpr > 1
+        eff_reqs = int(batch_reqs) if batch_reqs is not None else self.rows
+        cache_key = (group_key, eff_kv, eff_idx, eff_tail, eff_tpr, eff_tbatch, eff_reqs)
         bufs = self.mla_meta_groups.get(cache_key)
         if bufs is None:
             from vllm_ascend.models.glm5next.mega_kernel_mla_session import MlaMetadataGroupBuffers
 
             bufs = MlaMetadataGroupBuffers.allocate(
-                self.rows,
+                eff_reqs,
                 max_kv_blocks=eff_kv,
                 max_idx_blocks=eff_idx,
                 tail_bt_cols=eff_tail,
                 device=self.device,
                 tokens_per_req=eff_tpr,
+                tbatch_fusion=eff_tbatch,
             )
             self.mla_meta_groups[cache_key] = bufs
         return bufs
@@ -1540,6 +1570,13 @@ class _LayerGeometryBinding:
     direct_live_ssm: bool = False
     direct_prev_bank: _OutputBank | None = None
     compact_mhc_exit: bool = False
+    tokens_per_req: int = 1
+    tbatch_fusion: bool = False
+    batch_reqs: int = 0
+    spec_rec_slots: torch.Tensor | None = None
+    conv_offsets: torch.Tensor | None = None
+    kda_replay_pool: torch.Tensor | None = None
+    int_attrs_override: list[int] | None = None
 
     def close(self) -> None:
         self.runner.close()
@@ -1572,6 +1609,7 @@ class MegaKernelTorchSession:
         buffer_pool: SharedStepBufferPool | None = None,
         bridge: Any = None,
         supports_strided_live_ssm: bool | None = None,
+        supports_tbatch_fusion: bool | None = None,
     ):
         if not callable(model_epoch):
             raise TypeError("reliable model_epoch callable is required")
@@ -1594,6 +1632,10 @@ class MegaKernelTorchSession:
             if supports_strided_live_ssm is not None
             else bool(_MC2_EXTENSION_SUPPORTS_STRIDED_LIVE_SSM)
         )
+        self.supports_tbatch_fusion: bool = (
+            bool(supports_tbatch_fusion) if supports_tbatch_fusion is not None else bool(_MC2_EXTENSION_SUPPORTS_TBATCH)
+        )
+        self.kda_state_commit_mode: str = str(getattr(config, "kda_state_commit_mode", "direct_spec_slots"))
         self.layer_idx = layer_idx
         self.layer_ordinal = layer_ordinal
         self.heads_per_shard = config.heads_per_shard
@@ -1769,8 +1811,24 @@ class MegaKernelTorchSession:
         state_indices: torch.Tensor | None = None,
         direct_prev_ptr: int = 0,
         compact_mhc_exit: bool = False,
+        tokens_per_req: int = 1,
+        tbatch_fusion: bool = False,
+        spec_rec_slots: torch.Tensor | None = None,
+        conv_offsets: torch.Tensor | None = None,
+        kda_replay_pool: torch.Tensor | None = None,
     ) -> tuple[Any, ...]:
-        """Build a binding cache key that separates compact and non-compact mHC exit layouts."""
+        """Build a binding cache key that separates compact, direct, and Key-31 T-batch layouts."""
+        tbatch_suffix: tuple[Any, ...] = (
+            (
+                "tbatch",
+                int(tokens_per_req),
+                int(spec_rec_slots.data_ptr()) if spec_rec_slots is not None else 0,
+                int(conv_offsets.data_ptr()) if conv_offsets is not None else 0,
+                int(kda_replay_pool.data_ptr()) if kda_replay_pool is not None else 0,
+            )
+            if (tbatch_fusion and tokens_per_req > 1)
+            else ()
+        )
         if live_conv_state is not None:
             assert live_recurrent_state is not None and state_indices is not None
             base_key: tuple[Any, ...] = (
@@ -1781,10 +1839,13 @@ class MegaKernelTorchSession:
                 int(state_indices.data_ptr()),
                 direct_prev_ptr,
             )
-            return (*base_key, True) if compact_mhc_exit else base_key
+            if compact_mhc_exit:
+                base_key = (*base_key, True)
+            return (*base_key, *tbatch_suffix)
         if compact_mhc_exit:
-            return (rows, stream_ptr, direct_prev_ptr, True)
-        return (rows, stream_ptr, direct_prev_ptr) if direct_prev_ptr else (rows, stream_ptr)
+            return (rows, stream_ptr, direct_prev_ptr, True, *tbatch_suffix)
+        base_plain: tuple[Any, ...] = (rows, stream_ptr, direct_prev_ptr) if direct_prev_ptr else (rows, stream_ptr)
+        return (*base_plain, *tbatch_suffix)
 
     def _build_binding(
         self,
@@ -1796,12 +1857,28 @@ class MegaKernelTorchSession:
         state_indices: torch.Tensor | None = None,
         direct_prev_bank: _OutputBank | None = None,
         compact_mhc_exit: bool = False,
+        tokens_per_req: int = 1,
+        tbatch_fusion: bool = False,
+        spec_rec_slots: torch.Tensor | None = None,
+        conv_offsets: torch.Tensor | None = None,
+        kda_replay_pool: torch.Tensor | None = None,
     ) -> _LayerGeometryBinding:
         """Allocate or bind per-layer inputs, outputs, and repeatable runner for a fixed row geometry and stream."""
         if self._static_weights is None or self._attrs is None or self._int_attrs is None or self._float_attrs is None:
             raise RuntimeError("static weights and attrs must be bound before preparing MC2 geometry")
+        eff_tpr = int(tokens_per_req)
+        eff_tbatch = bool(tbatch_fusion) and eff_tpr > 1
         if rows <= 0 or rows > self.config.reviewed_abi.max_rows_per_source:
             raise ValueError("rows exceeds reviewed ABI max_rows_per_source")
+        if eff_tbatch:
+            if not self.supports_tbatch_fusion:
+                raise ValueError("KDA MC2 extension does not support Key-31 T>1 batch fusion")
+            if not can_use_mtp_tbatch_fusion(rows, eff_tpr, max_packed_rows=MTP_TBATCH_MAX_PACKED_ROWS):
+                raise ValueError(
+                    f"KDA Key-31 T-batch fusion requires T in {{2,3,4}} and B*T <= {MTP_TBATCH_MAX_PACKED_ROWS}, "
+                    f"got B={rows}, T={eff_tpr}"
+                )
+        packed_rows = rows * eff_tpr if eff_tbatch else rows
         if live_conv_state is not None or live_recurrent_state is not None or state_indices is not None:
             if live_conv_state is None or live_recurrent_state is None or state_indices is None:
                 raise ValueError(
@@ -1813,15 +1890,15 @@ class MegaKernelTorchSession:
         stream_ptr = int(stream.npu_stream)
         if not stream_ptr:
             raise ValueError("current NPU stream is unavailable")
-        bucket = self.pool.get_or_create_bucket(rows, stream_ptr)
+        bucket = self.pool.get_or_create_bucket(packed_rows, stream_ptr)
         bank = bucket.get_bank(self.heads_per_shard, self.layer_ordinal & 1)
         if direct_prev_bank is not None:
             if direct_prev_bank is bank:
                 raise ValueError("direct_prev_bank must be disjoint from the target layer's output bank")
-            if direct_prev_bank.rows != rows or direct_prev_bank.device != self.device:
+            if direct_prev_bank.rows != packed_rows or direct_prev_bank.device != self.device:
                 raise ValueError("direct_prev_bank geometry or device mismatch")
         direct_prev_ptr = int(direct_prev_bank.non_status[15].data_ptr()) if direct_prev_bank is not None else 0
-        use_compact_exit = self._can_use_static_compact_mhc_exit(rows, compact_mhc_exit)
+        use_compact_exit = self._can_use_static_compact_mhc_exit(packed_rows, compact_mhc_exit)
         if use_direct:
             assert live_conv_state is not None and live_recurrent_state is not None and state_indices is not None
             prov_conv = live_conv_state
@@ -1843,15 +1920,21 @@ class MegaKernelTorchSession:
             state_indices=state_indices,
             direct_prev_ptr=direct_prev_ptr,
             compact_mhc_exit=use_compact_exit,
+            tokens_per_req=eff_tpr,
+            tbatch_fusion=eff_tbatch,
+            spec_rec_slots=spec_rec_slots,
+            conv_offsets=conv_offsets,
+            kda_replay_pool=kda_replay_pool,
         )
         status_buffers, status_slab_slice, status_slab_owner = bucket.alloc_status_buffers(
             max(1, len(self.pool._sessions))
         )
         outputs = bank.build_outputs_list(status_buffers, compact_mhc_exit=use_compact_exit)
-        inputs: dict[str, Any] = {name: None for name in MC2_INPUT_NAMES}
+        input_names = KDA_TBATCH_INPUT_NAMES if eff_tbatch else MC2_INPUT_NAMES
+        inputs: dict[str, Any] = {name: None for name in input_names}
         inputs.update(self._static_weights)
         if direct_prev_bank is not None:
-            in_x = direct_prev_bank.non_status[15].view(rows, 4, 4096)
+            in_x = direct_prev_bank.non_status[15].view(packed_rows, 4, 4096)
             in_post_h_out = direct_prev_bank.non_status[37]
             in_post_h_post = direct_prev_bank.non_status[17]
             in_post_h_res = direct_prev_bank.non_status[18]
@@ -1870,12 +1953,17 @@ class MegaKernelTorchSession:
             conv_state=prov_conv,
             recurrent_state=prov_rec,
         )
+        if eff_tbatch:
+            inputs["spec_rec_slots"] = spec_rec_slots
+            inputs["conv_offsets"] = conv_offsets
+            inputs["kda_replay_pool"] = kda_replay_pool
         groups = self._resolve_comm_groups()
-        input_list = [inputs[name] for name in MC2_INPUT_NAMES]
+        input_list = [inputs[name] for name in input_names]
+        bound_int_attrs = [*self._int_attrs, eff_tpr] if eff_tbatch else self._int_attrs
         if self.config.repeatable_executor and self._prepare_fn is not None:
             handle = _prepare_with_stream_workspace(
                 self._prepare_fn,
-                (input_list, outputs, self._int_attrs, self._float_attrs, *groups),
+                (input_list, outputs, bound_int_attrs, self._float_attrs, *groups),
                 pool=self.pool,
                 bucket=bucket,
                 device=self.device,
@@ -1892,6 +1980,8 @@ class MegaKernelTorchSession:
                 stream,
                 self._op,
                 sync_on_run=self.config.sync_per_layer,
+                input_names=input_names,
+                extra_int_attrs=[eff_tpr] if eff_tbatch else None,
             )
         binding = _LayerGeometryBinding(
             key=cache_key,
@@ -1908,6 +1998,13 @@ class MegaKernelTorchSession:
             direct_live_ssm=use_direct,
             direct_prev_bank=direct_prev_bank,
             compact_mhc_exit=use_compact_exit,
+            tokens_per_req=eff_tpr,
+            tbatch_fusion=eff_tbatch,
+            batch_reqs=rows,
+            spec_rec_slots=spec_rec_slots,
+            conv_offsets=conv_offsets,
+            kda_replay_pool=kda_replay_pool,
+            int_attrs_override=bound_int_attrs if eff_tbatch else None,
         )
         self._bindings[cache_key] = binding
         return binding
@@ -1922,19 +2019,27 @@ class MegaKernelTorchSession:
         state_indices: torch.Tensor | None = None,
         direct_prev_bank: _OutputBank | None = None,
         compact_mhc_exit: bool = False,
+        tokens_per_req: int = 1,
+        tbatch_fusion: bool = False,
+        spec_rec_slots: torch.Tensor | None = None,
+        conv_offsets: torch.Tensor | None = None,
+        kda_replay_pool: torch.Tensor | None = None,
     ) -> _LayerGeometryBinding:
         self._check_epoch_and_groups()
         if stream is None:
             stream = torch.npu.current_stream(self.device)
         stream_ptr = int(stream.npu_stream)
-        bucket_key = (rows, stream_ptr)
+        eff_tpr = int(tokens_per_req)
+        eff_tbatch = bool(tbatch_fusion) and eff_tpr > 1
+        packed_rows = rows * eff_tpr if eff_tbatch else rows
+        bucket_key = (packed_rows, stream_ptr)
         direct_prev_ptr = int(direct_prev_bank.non_status[15].data_ptr()) if direct_prev_bank is not None else 0
         if live_conv_state is not None or live_recurrent_state is not None or state_indices is not None:
             if live_conv_state is None or live_recurrent_state is None or state_indices is None:
                 raise ValueError(
                     "live_conv_state, live_recurrent_state, and state_indices must all be provided together"
                 )
-        use_compact_exit = self._can_use_static_compact_mhc_exit(rows, compact_mhc_exit)
+        use_compact_exit = self._can_use_static_compact_mhc_exit(packed_rows, compact_mhc_exit)
         key = self._binding_cache_key(
             rows,
             stream_ptr,
@@ -1943,6 +2048,11 @@ class MegaKernelTorchSession:
             state_indices=state_indices,
             direct_prev_ptr=direct_prev_ptr,
             compact_mhc_exit=use_compact_exit,
+            tokens_per_req=eff_tpr,
+            tbatch_fusion=eff_tbatch,
+            spec_rec_slots=spec_rec_slots,
+            conv_offsets=conv_offsets,
+            kda_replay_pool=kda_replay_pool,
         )
         binding = self._bindings.get(key)
         if binding is not None:
@@ -1957,6 +2067,11 @@ class MegaKernelTorchSession:
             state_indices=state_indices,
             direct_prev_bank=direct_prev_bank,
             compact_mhc_exit=use_compact_exit,
+            tokens_per_req=eff_tpr,
+            tbatch_fusion=eff_tbatch,
+            spec_rec_slots=spec_rec_slots,
+            conv_offsets=conv_offsets,
+            kda_replay_pool=kda_replay_pool,
         )
 
     def reserve_state_pools(self, max_rows: int) -> None:
@@ -2060,15 +2175,16 @@ class MegaKernelTorchSession:
         override_inputs: list[Any] | None = None,
         override_outputs: list[torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, ...]:
+        eff_int_attrs = binding.int_attrs_override if binding.int_attrs_override is not None else self._int_attrs
         if override_inputs is not None or override_outputs is not None:
             eff_inputs = override_inputs if override_inputs is not None else binding.input_list
             eff_outputs = override_outputs if override_outputs is not None else binding.outputs
             if callable(self._op):
-                assert self._int_attrs is not None and self._float_attrs is not None
+                assert eff_int_attrs is not None and self._float_attrs is not None
                 result = self._op(
                     eff_inputs,
                     eff_outputs,
-                    self._int_attrs,
+                    eff_int_attrs,
                     self._float_attrs,
                     *self._resolve_comm_groups(),
                 )
@@ -2088,11 +2204,11 @@ class MegaKernelTorchSession:
                         binding.bucket.stream_ptr,
                         cur_ptr,
                     )
-                assert self._int_attrs is not None and self._float_attrs is not None
+                assert eff_int_attrs is not None and self._float_attrs is not None
                 result = self._op(
                     binding.input_list,
                     binding.outputs,
-                    self._int_attrs,
+                    eff_int_attrs,
                     self._float_attrs,
                     *self._resolve_comm_groups(),
                 )
@@ -2142,7 +2258,9 @@ class MegaKernelTorchSession:
         shared = binding.bucket.shared_inputs
         bank = binding.bank
 
-        if tokens_per_req == 1:
+        if tokens_per_req == 1 or binding.tbatch_fusion:
+            if binding.tbatch_fusion and do_capture:
+                raise ValueError("diagnostic route capture requires tokens_per_req == 1")
             override_inputs: list[Any] | None = None
             override_outputs: list[torch.Tensor] | None = None
             compact_exit_active = bool(binding.compact_mhc_exit)
@@ -2623,7 +2741,7 @@ class MegaKernelTorchSession:
 
 def load_torch_mc2_extension(*, load_module: bool = True):
     """Load the custom ACLNN-backed Torch NPU extension once per worker."""
-    global _MC2_EXTENSION_SUPPORTS_STRIDED_LIVE_SSM
+    global _MC2_EXTENSION_SUPPORTS_STRIDED_LIVE_SSM, _MC2_EXTENSION_SUPPORTS_TBATCH
     module = None
     loaded_mod_name = ""
     for mod_name in (
@@ -2663,6 +2781,12 @@ def load_torch_mc2_extension(*, load_module: bool = True):
     if load_module and module is not None:
         strided_fn = getattr(module, "supports_strided_live_ssm", None)
         _MC2_EXTENSION_SUPPORTS_STRIDED_LIVE_SSM = bool(callable(strided_fn) and strided_fn())
+        tbatch_fn = (
+            getattr(module, "supports_tbatch_fusion", None)
+            or getattr(module, "supports_mtp_tbatch_fusion", None)
+            or getattr(module, "supports_key31", None)
+        )
+        _MC2_EXTENSION_SUPPORTS_TBATCH = bool(callable(tbatch_fn) and tbatch_fn())
     if load_module and prepare_fn is not None:
         supports_fn = getattr(module, "supports_repeatable_executor", None)
         if callable(supports_fn) and not supports_fn():

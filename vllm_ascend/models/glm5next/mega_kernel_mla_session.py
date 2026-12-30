@@ -17,9 +17,15 @@ from vllm_ascend.models.glm5next.mega_kernel_abi import (
     MLA_FLOAT_ATTR_NAMES,
     MLA_INPUT_NAMES,
     MLA_INT_ATTR_NAMES,
+    MLA_MOE_FLAG_EXPORT_TOPK,
+    MLA_MOE_FLAG_SKIP_TOPK,
     MLA_PROTOCOL,
+    MLA_TBATCH_INPUT_NAMES,
+    MLA_TOPK_INDICES_WIDTH,
+    MTP_TBATCH_MAX_PACKED_ROWS,
     aligned_copy,
     aligned_empty,
+    can_use_mtp_tbatch_fusion,
     mla_output_specs,
     routed_tp_intermediate_width,
 )
@@ -34,6 +40,8 @@ from vllm_ascend.models.glm5next.mega_kernel_torch_session import (
 _MLA_EXTENSION_SUPPORTS_TP_WORLD_SIZE: bool = True
 _MLA_EXTENSION_CAPABILITY_DECLARED: bool = False
 _MLA_EXTENSION_SUPPORTS_IDX_K_NORM_EPS: bool = True
+_MLA_EXTENSION_SUPPORTS_TBATCH: bool = False
+_MLA_EXTENSION_SUPPORTS_SKIP_TOPK: bool = False
 
 
 def _probe_mla_op_supports_tp_world_size(op: Any) -> tuple[bool, bool, bool]:
@@ -75,6 +83,7 @@ def load_torch_mla_extension(*, load_module: bool = True):
     """Load the custom LightningGlmMlaMoe (or legacy MegakernelMhcMlaMoe) Torch NPU extension once per worker."""
     global _MLA_EXTENSION_SUPPORTS_TP_WORLD_SIZE, _MLA_EXTENSION_CAPABILITY_DECLARED
     global _MLA_EXTENSION_SUPPORTS_IDX_K_NORM_EPS
+    global _MLA_EXTENSION_SUPPORTS_TBATCH, _MLA_EXTENSION_SUPPORTS_SKIP_TOPK
     module = None
     loaded_mod_name = ""
     last_exc: ImportError | None = None
@@ -126,6 +135,12 @@ def load_torch_mla_extension(*, load_module: bool = True):
     max_int_attrs = _ext_attr("max_int_attrs", lambda v: type(v) is int)
     supports_idx_eps_fn = _ext_attr("supports_idx_k_norm_eps", callable)
     max_float_attrs = _ext_attr("max_float_attrs", lambda v: type(v) is int)
+    supports_tbatch_fn = (
+        _ext_attr("supports_tbatch_fusion", callable)
+        or _ext_attr("supports_mtp_tbatch_fusion", callable)
+        or _ext_attr("supports_key31", callable)
+    )
+    supports_skip_topk_fn = _ext_attr("supports_skip_topk", callable)
     if supports_tp_fn is not None:
         _MLA_EXTENSION_SUPPORTS_TP_WORLD_SIZE = bool(supports_tp_fn())
         _MLA_EXTENSION_CAPABILITY_DECLARED = True
@@ -144,6 +159,16 @@ def load_torch_mla_extension(*, load_module: bool = True):
         _MLA_EXTENSION_SUPPORTS_IDX_K_NORM_EPS = max_float_attrs >= len(MLA_FLOAT_ATTR_NAMES)
     elif supports_tp_fn is not None or max_int_attrs is not None:
         _, _, _MLA_EXTENSION_SUPPORTS_IDX_K_NORM_EPS = _probe_mla_op_supports_tp_world_size(probe_op)
+    if supports_tbatch_fn is not None:
+        _MLA_EXTENSION_SUPPORTS_TBATCH = bool(supports_tbatch_fn())
+    elif max_int_attrs is not None:
+        _MLA_EXTENSION_SUPPORTS_TBATCH = max_int_attrs >= len(MLA_INT_ATTR_NAMES) + 1
+    else:
+        _MLA_EXTENSION_SUPPORTS_TBATCH = False
+    if supports_skip_topk_fn is not None:
+        _MLA_EXTENSION_SUPPORTS_SKIP_TOPK = bool(supports_skip_topk_fn())
+    else:
+        _MLA_EXTENSION_SUPPORTS_SKIP_TOPK = bool(_MLA_EXTENSION_SUPPORTS_TBATCH)
     if load_module and prepare_fn is not None:
         supports_fn = getattr(module, "supports_repeatable_executor", None)
         if callable(supports_fn) and not supports_fn():
@@ -164,6 +189,16 @@ def mla_extension_capability_declared() -> bool:
 def mla_extension_supports_idx_k_norm_eps() -> bool:
     """Return True if the loaded MLA Torch extension supports the 7-float attr ABI (idx_k_norm_eps)."""
     return bool(_MLA_EXTENSION_SUPPORTS_IDX_K_NORM_EPS)
+
+
+def mla_extension_supports_tbatch() -> bool:
+    """Return True if the loaded MLA Torch extension supports Key-31 T>1 batch fusion."""
+    return bool(_MLA_EXTENSION_SUPPORTS_TBATCH)
+
+
+def mla_extension_supports_skip_topk() -> bool:
+    """Return True if the loaded MLA Torch extension supports Layer 45 skip_topk/export_topk flags."""
+    return bool(_MLA_EXTENSION_SUPPORTS_SKIP_TOPK)
 
 
 @dataclass(frozen=True)
@@ -202,6 +237,7 @@ class MlaSessionConfig:
     tp_world: int = 0
     idx_k_norm_eps: float = 0.0
     routed_moe_tp: bool = False
+    enable_mtp_tbatch_fusion: bool = False
 
 
 @dataclass
@@ -230,6 +266,9 @@ class MlaMetadataGroupBuffers:
     last_idx_bt_cols: int = 0
     last_tail_bt_cols: int = 0
     tokens_per_req: int = 1
+    tbatch_fusion: bool = False
+    packed_rows: int = 0
+    _tbatch_deltas: torch.Tensor | None = None
     spec_slot_mapping_buf: torch.Tensor | None = None
     spec_seq_lens_buf: torch.Tensor | None = None
     spec_positions_buf: torch.Tensor | None = None
@@ -246,28 +285,52 @@ class MlaMetadataGroupBuffers:
         tail_bt_cols: int,
         device: Any,
         tokens_per_req: int = 1,
+        tbatch_fusion: bool = False,
     ) -> MlaMetadataGroupBuffers:
         eff_rows = int(rows)
         eff_kv = max(1, int(max_kv_blocks))
         eff_idx = max(1, int(max_idx_blocks))
         eff_tail = max(1, int(tail_bt_cols))
         eff_tpr = max(1, int(tokens_per_req))
+        eff_tbatch = bool(tbatch_fusion) and eff_tpr > 1
+        token_rows = eff_rows * eff_tpr if eff_tbatch else eff_rows
         with torch.inference_mode(False):
-            spec_slots = aligned_empty((eff_tpr, eff_rows), torch.int64, device).fill_(-1) if eff_tpr > 1 else None
-            spec_seqs = aligned_empty((eff_tpr, eff_rows), torch.int32, device).zero_() if eff_tpr > 1 else None
-            spec_pos = aligned_empty((eff_tpr, eff_rows), torch.int32, device).zero_() if eff_tpr > 1 else None
-            spec_idx_slots = aligned_empty((eff_tpr, eff_rows), torch.int64, device).fill_(-1) if eff_tpr > 1 else None
-            spec_tail_slots = aligned_empty((eff_tpr, eff_rows), torch.int64, device).fill_(-1) if eff_tpr > 1 else None
+            spec_slots = (
+                aligned_empty((eff_tpr, eff_rows), torch.int64, device).fill_(-1)
+                if (eff_tpr > 1 and not eff_tbatch)
+                else None
+            )
+            spec_seqs = (
+                aligned_empty((eff_tpr, eff_rows), torch.int32, device).zero_()
+                if (eff_tpr > 1 and not eff_tbatch)
+                else None
+            )
+            spec_pos = (
+                aligned_empty((eff_tpr, eff_rows), torch.int32, device).zero_()
+                if (eff_tpr > 1 and not eff_tbatch)
+                else None
+            )
+            spec_idx_slots = (
+                aligned_empty((eff_tpr, eff_rows), torch.int64, device).fill_(-1)
+                if (eff_tpr > 1 and not eff_tbatch)
+                else None
+            )
+            spec_tail_slots = (
+                aligned_empty((eff_tpr, eff_rows), torch.int64, device).fill_(-1)
+                if (eff_tpr > 1 and not eff_tbatch)
+                else None
+            )
+            tbatch_deltas = torch.arange(eff_tpr - 1, -1, -1, dtype=torch.int32, device=device) if eff_tbatch else None
             return cls(
                 rows=eff_rows,
-                row_valid_buf=aligned_empty((eff_rows,), torch.int32, device).zero_(),
+                row_valid_buf=aligned_empty((token_rows,), torch.int32, device).zero_(),
                 block_table_buf=aligned_empty((eff_rows, eff_kv), torch.int32, device).fill_(-1),
-                slot_mapping_buf=aligned_empty((eff_rows,), torch.int64, device).fill_(-1),
-                seq_lens_buf=aligned_empty((eff_rows,), torch.int32, device).zero_(),
-                positions_buf=aligned_empty((eff_rows,), torch.int32, device).zero_(),
+                slot_mapping_buf=aligned_empty((token_rows,), torch.int64, device).fill_(-1),
+                seq_lens_buf=aligned_empty((token_rows,), torch.int32, device).zero_(),
+                positions_buf=aligned_empty((token_rows,), torch.int32, device).zero_(),
                 idx_block_table_buf=aligned_empty((eff_rows, eff_idx), torch.int32, device).fill_(-1),
-                idx_slot_mapping_buf=aligned_empty((eff_rows,), torch.int64, device).fill_(-1),
-                idx_tail_slot_mapping_buf=aligned_empty((eff_rows,), torch.int64, device).fill_(-1),
+                idx_slot_mapping_buf=aligned_empty((token_rows,), torch.int64, device).fill_(-1),
+                idx_tail_slot_mapping_buf=aligned_empty((token_rows,), torch.int64, device).fill_(-1),
                 idx_tail_block_table_buf=aligned_empty((eff_rows, eff_tail), torch.int32, device).fill_(-1),
                 last_active_rows=0,
                 last_ring_cap=-1,
@@ -276,6 +339,9 @@ class MlaMetadataGroupBuffers:
                 last_idx_bt_cols=0,
                 last_tail_bt_cols=0,
                 tokens_per_req=eff_tpr,
+                tbatch_fusion=eff_tbatch,
+                packed_rows=token_rows,
+                _tbatch_deltas=tbatch_deltas,
                 spec_slot_mapping_buf=spec_slots,
                 spec_seq_lens_buf=spec_seqs,
                 spec_positions_buf=spec_pos,
@@ -363,6 +429,13 @@ class MlaGeometryBinding:
     spec_status_bufs: dict[int, torch.Tensor] | None = None
     spec_status_slab_slices: dict[int, torch.Tensor] | None = None
     spec_status_slab_owners: dict[int, torch.Tensor | None] | None = None
+    tbatch_fusion: bool = False
+    tokens_per_req: int = 1
+    packed_rows: int = 0
+    _tbatch_deltas: torch.Tensor | None = None
+    skip_topk: bool = False
+    export_topk: bool = False
+    topk_indices_buf: torch.Tensor | None = None
 
 
 class MegaKernelMlaTorchSession:
@@ -384,6 +457,8 @@ class MegaKernelMlaTorchSession:
         buffer_pool: SharedStepBufferPool,
         op: Any,
         prepare_fn: Any,
+        supports_tbatch_fusion: bool | None = None,
+        supports_skip_topk: bool | None = None,
     ) -> None:
         self.config = config
         if int(config.mla_mode) != 1:
@@ -406,6 +481,12 @@ class MegaKernelMlaTorchSession:
         self.pool = buffer_pool
         self.op = op
         self.prepare_fn = prepare_fn
+        self.supports_tbatch_fusion: bool = (
+            bool(supports_tbatch_fusion) if supports_tbatch_fusion is not None else bool(_MLA_EXTENSION_SUPPORTS_TBATCH)
+        )
+        self.supports_skip_topk: bool = (
+            bool(supports_skip_topk) if supports_skip_topk is not None else bool(_MLA_EXTENSION_SUPPORTS_SKIP_TOPK)
+        )
         self._bindings: dict[tuple[Any, ...], MlaGeometryBinding] = {}
         self._closed = False
         self._failed = False
@@ -426,11 +507,23 @@ class MegaKernelMlaTorchSession:
                 ):
                     binding.prepared_handle.close()
 
-    def _int_attrs(self) -> list[int]:
+    def _int_attrs(
+        self,
+        *,
+        tokens_per_req: int = 1,
+        tbatch_fusion: bool = False,
+        skip_topk: bool = False,
+        export_topk: bool = False,
+    ) -> list[int]:
         c = self.config
         eff_tp = int(c.tp_world) if c.tp_world > 0 else int(c.ep_world)
+        eff_mla_mode = int(c.mla_mode)
+        if skip_topk:
+            eff_mla_mode |= MLA_MOE_FLAG_SKIP_TOPK
+        if export_topk:
+            eff_mla_mode |= MLA_MOE_FLAG_EXPORT_TOPK
         values = {
-            "mla_mode": int(c.mla_mode),
+            "mla_mode": eff_mla_mode,
             "enable_mhc": 1 if c.enable_mhc else 0,
             "reduce_attn_tp": 1 if (c.reduce_attn_tp and eff_tp > 1) else 0,
             "hc_mult": int(c.hc_mult),
@@ -447,7 +540,10 @@ class MegaKernelMlaTorchSession:
             "ep_world_size": int(c.ep_world),
             "tp_world_size": int(c.tp_world),
         }
-        return [values[name] for name in MLA_INT_ATTR_NAMES]
+        attrs = [values[name] for name in MLA_INT_ATTR_NAMES]
+        if tbatch_fusion and int(tokens_per_req) > 1:
+            attrs.append(int(tokens_per_req))
+        return attrs
 
     def _float_attrs(self) -> list[float]:
         c = self.config
@@ -487,12 +583,48 @@ class MegaKernelMlaTorchSession:
         total_layers_hint: int = 12,
         shared_meta_bufs: MlaMetadataGroupBuffers | None = None,
         tokens_per_req: int = 1,
+        tbatch_fusion: bool = False,
+        topk_indices_buf: torch.Tensor | None = None,
+        skip_topk: bool = False,
+        export_topk: bool = False,
     ) -> MlaGeometryBinding:
         if self._closed or self._failed:
             raise RuntimeError("MLA MC2 session is closed or failed")
         if isinstance(tokens_per_req, bool) or not isinstance(tokens_per_req, int) or tokens_per_req < 1:
             raise ValueError(f"MLA tokens_per_req must be a positive integer, got {tokens_per_req!r}")
         eff_tpr = int(tokens_per_req)
+        eff_tbatch = bool(tbatch_fusion) and eff_tpr > 1
+        eff_skip_topk = bool(skip_topk)
+        eff_export_topk = bool(export_topk)
+        if eff_skip_topk and eff_export_topk:
+            raise ValueError("MLA skip_topk and export_topk cannot both be True")
+        if eff_tbatch:
+            if not self.supports_tbatch_fusion:
+                raise ValueError("MLA extension does not support Key-31 T>1 batch fusion")
+            if not can_use_mtp_tbatch_fusion(int(rows), eff_tpr, max_packed_rows=MTP_TBATCH_MAX_PACKED_ROWS):
+                raise ValueError(
+                    f"MLA Key-31 T-batch fusion requires T in {{2,3,4}} and B*T <= {MTP_TBATCH_MAX_PACKED_ROWS}, "
+                    f"got B={rows}, T={eff_tpr}"
+                )
+        packed_rows = int(rows) * eff_tpr if eff_tbatch else int(rows)
+        topk_slice: torch.Tensor | None = None
+        if eff_skip_topk or eff_export_topk:
+            if not self.supports_skip_topk:
+                raise ValueError("MLA extension does not support skip_topk / export_topk")
+            if topk_indices_buf is None:
+                raise ValueError("MLA skip_topk / export_topk requires topk_indices_buf")
+            if (
+                not isinstance(topk_indices_buf, torch.Tensor)
+                or topk_indices_buf.dtype != torch.int32
+                or topk_indices_buf.ndim != 2
+                or int(topk_indices_buf.shape[0]) < packed_rows
+                or int(topk_indices_buf.shape[1]) < MLA_TOPK_INDICES_WIDTH
+            ):
+                raise ValueError(
+                    f"MLA topk_indices_buf must be int32 [>={packed_rows}, >={MLA_TOPK_INDICES_WIDTH}], got "
+                    f"{getattr(topk_indices_buf, 'dtype', None)} {getattr(topk_indices_buf, 'shape', None)}"
+                )
+            topk_slice = topk_indices_buf[:packed_rows]
         c = self.config
         min_ring_cap = max(4, int(c.index_kpool)) + (eff_tpr - 1)
         stream_ptr = int(stream.npu_stream) if hasattr(stream, "npu_stream") else 0
@@ -564,6 +696,7 @@ class MegaKernelMlaTorchSession:
                 or int(shared_meta_bufs.idx_block_table_buf.shape[1]) < eff_idx_blocks
                 or int(shared_meta_bufs.idx_tail_block_table_buf.shape[1]) != eff_tail_cols
                 or int(getattr(shared_meta_bufs, "tokens_per_req", 1)) != eff_tpr
+                or bool(getattr(shared_meta_bufs, "tbatch_fusion", False)) != eff_tbatch
             ):
                 raise ValueError("shared_meta_bufs geometry disagrees with MLA ensure_geometry request")
         kv_ptr = int(kv_cache.data_ptr()) if kv_cache is not None else 0
@@ -597,18 +730,22 @@ class MegaKernelMlaTorchSession:
             eff_tail_cols,
             shared_meta_id,
             eff_tpr,
+            eff_tbatch,
+            eff_skip_topk,
+            eff_export_topk,
+            _layout_sig(topk_slice),
         )
         with self._lock:
             existing = self._bindings.get(key)
             if existing is not None:
-                self.pool.touch_bucket((int(rows), stream_ptr))
+                self.pool.touch_bucket((packed_rows, stream_ptr))
                 return existing
 
             dev = self.pool.device
-            bucket = self.pool.get_or_create_bucket(int(rows), stream_ptr)
+            bucket = self.pool.get_or_create_bucket(packed_rows, stream_ptr)
 
             # Share ping-pong _OutputBank with adjacent KDA layers when enable_mhc=True so
-            # KDA -> MLA -> KDA exchanges y ([rows, 4096]) and ffn_residual ([rows, 4, 4096]) zero-copy!
+            # KDA -> MLA -> KDA exchanges y ([packed_rows, 4096]) and ffn_residual ([packed_rows, 4, 4096]) zero-copy!
             bank: _OutputBank | None = None
             if c.enable_mhc:
                 bank = bucket.get_bank(self.heads_per_shard, self.layer_ordinal)
@@ -618,10 +755,10 @@ class MegaKernelMlaTorchSession:
             status_out = status_slice
             status_out.zero_()
 
-            specs = mla_output_specs(int(rows), enable_mhc=c.enable_mhc)
+            specs = mla_output_specs(packed_rows, enable_mhc=c.enable_mhc)
             if bank is not None:
-                y_out = bank.non_status[37].view(int(rows), 4096)
-                res_out = bank.non_status[15].view(int(rows), 4, 4096)
+                y_out = bank.non_status[37].view(packed_rows, 4096)
+                res_out = bank.non_status[15].view(packed_rows, 4, 4096)
                 post_out = bank.compact_post
                 comb_out = bank.compact_comb
             else:
@@ -632,22 +769,24 @@ class MegaKernelMlaTorchSession:
             route_ids_out = aligned_empty(specs[4][0], specs[4][1], dev)
             route_w_out = aligned_empty(specs[5][0], specs[5][1], dev)
             outputs = [y_out, res_out, post_out, comb_out, route_ids_out, route_w_out, status_out]
+            if eff_export_topk and topk_slice is not None:
+                outputs.append(topk_slice)
 
             # Static input buffers (zero-copy from direct_prev_bank for KDA -> MLA!)
             if direct_prev_bank is not None and c.enable_mhc:
-                x_buf = direct_prev_bank.non_status[37].view(int(rows), 4096)
-                residual_buf = direct_prev_bank.non_status[15].view(int(rows), 4, 4096)
+                x_buf = direct_prev_bank.non_status[37].view(packed_rows, 4096)
+                residual_buf = direct_prev_bank.non_status[15].view(packed_rows, 4, 4096)
             else:
-                x_buf = aligned_empty((int(rows), 4096), torch.bfloat16, dev)
+                x_buf = aligned_empty((packed_rows, 4096), torch.bfloat16, dev)
                 residual_buf = aligned_empty(
-                    (int(rows), 4, 4096) if c.enable_mhc else (int(rows), 4096), torch.bfloat16, dev
+                    (packed_rows, 4, 4096) if c.enable_mhc else (packed_rows, 4096), torch.bfloat16, dev
                 )
-            if direct_prev_bank is not None and c.enable_mhc and rows == 1:
+            if direct_prev_bank is not None and c.enable_mhc and packed_rows == 1:
                 post_h_post_buf = direct_prev_bank.compact_post
                 post_h_res_buf = direct_prev_bank.compact_comb
             else:
-                post_h_res_buf = aligned_empty((int(rows), 4, 4), torch.float32, dev) if c.enable_mhc else None
-                post_h_post_buf = aligned_empty((int(rows), 4, 1), torch.float32, dev) if c.enable_mhc else None
+                post_h_res_buf = aligned_empty((packed_rows, 4, 4), torch.float32, dev) if c.enable_mhc else None
+                post_h_post_buf = aligned_empty((packed_rows, 4, 1), torch.float32, dev) if c.enable_mhc else None
 
             # Static FULL_MLA metadata pointers (shared across KV-cache group when shared_meta_bufs is supplied).
             meta_src = (
@@ -660,12 +799,13 @@ class MegaKernelMlaTorchSession:
                     tail_bt_cols=eff_tail_cols,
                     device=dev,
                     tokens_per_req=eff_tpr,
+                    tbatch_fusion=eff_tbatch,
                 )
             )
             spec_status_bufs: dict[int, torch.Tensor] | None = None
             spec_status_slab_slices: dict[int, torch.Tensor] | None = None
             spec_status_slab_owners: dict[int, torch.Tensor | None] | None = None
-            if eff_tpr > 1:
+            if eff_tpr > 1 and not eff_tbatch:
                 if hasattr(bucket, "alloc_mla_spec_status_slot"):
                     spec_slc, spec_owner = bucket.alloc_mla_spec_status_slot(
                         eff_tpr, total_mla_layers_hint=total_layers_hint
@@ -705,9 +845,14 @@ class MegaKernelMlaTorchSession:
                 "idx_tail_slot_mapping": idx_tail_slot_mapping_buf,
                 "idx_tail_block_table": idx_tail_block_table_buf,
             }
+            if eff_skip_topk or eff_export_topk:
+                dynamic_inputs["topk_indices_in"] = topk_slice if eff_skip_topk else None
+                input_names = MLA_TBATCH_INPUT_NAMES
+            else:
+                input_names = MLA_INPUT_NAMES
             ordered_inputs = [
                 dynamic_inputs[name] if name in dynamic_inputs else self.static_weights.get(name)
-                for name in MLA_INPUT_NAMES
+                for name in input_names
             ]
 
             prepared_handle = (
@@ -716,7 +861,12 @@ class MegaKernelMlaTorchSession:
                     (
                         ordered_inputs,
                         outputs,
-                        self._int_attrs(),
+                        self._int_attrs(
+                            tokens_per_req=eff_tpr,
+                            tbatch_fusion=eff_tbatch,
+                            skip_topk=eff_skip_topk,
+                            export_topk=eff_export_topk,
+                        ),
                         self._float_attrs(),
                         c.tp_group_name,
                         c.ep_group_name,
@@ -771,6 +921,13 @@ class MegaKernelMlaTorchSession:
                 spec_status_bufs=spec_status_bufs,
                 spec_status_slab_slices=spec_status_slab_slices,
                 spec_status_slab_owners=spec_status_slab_owners,
+                tbatch_fusion=eff_tbatch,
+                tokens_per_req=eff_tpr,
+                packed_rows=packed_rows,
+                _tbatch_deltas=meta_src._tbatch_deltas,
+                skip_topk=eff_skip_topk,
+                export_topk=eff_export_topk,
+                topk_indices_buf=topk_slice,
             )
             self._bindings[key] = binding
             return binding
@@ -819,7 +976,8 @@ class MegaKernelMlaTorchSession:
                 raise ValueError(
                     f"MLA tail_ring_cap ({tail_ring_cap}) disagrees with bound tail_ring_cap ({binding.tail_ring_cap})"
                 )
-        if tpr > 1:
+        is_tbatch = bool(getattr(binding, "tbatch_fusion", False)) and tpr > 1
+        if tpr > 1 and not is_tbatch:
             spec_bufs = (
                 binding.spec_slot_mapping_buf,
                 binding.spec_seq_lens_buf,
@@ -831,6 +989,20 @@ class MegaKernelMlaTorchSession:
                 raise ValueError(
                     f"MLA binding lacks static ({tpr}, {rows}) speculative metadata buffers for tokens_per_req={tpr}"
                 )
+        elif is_tbatch:
+            packed_m = rows * tpr
+            for vec_buf in (
+                binding.row_valid_buf,
+                binding.slot_mapping_buf,
+                binding.seq_lens_buf,
+                binding.positions_buf,
+                binding.idx_slot_mapping_buf,
+                binding.idx_tail_slot_mapping_buf,
+            ):
+                if vec_buf is None or tuple(vec_buf.shape) != (packed_m,):
+                    raise ValueError(
+                        f"MLA Key-31 binding requires flat ({packed_m},) metadata buffers for B={rows}, T={tpr}"
+                    )
         # Validate all incoming 1D/2D tensor shapes upfront before mutating any static buffer.
         if n > 0:
             req_tokens = n * tpr
@@ -889,33 +1061,63 @@ class MegaKernelMlaTorchSession:
         is_shared = shared is not None
         prev_n = state.last_active_rows
         try:
-            if is_shared and prev_n >= 0:
-                if n > prev_n:
-                    binding.row_valid_buf[prev_n:n].fill_(1)
-                elif n < prev_n:
-                    binding.row_valid_buf[n:prev_n].zero_()
+            active_token_rows = n * tpr if is_tbatch else n
+            prev_token_rows = prev_n * tpr if (is_tbatch and prev_n >= 0) else prev_n
+            total_token_rows = rows * tpr if is_tbatch else rows
+            if is_shared and prev_token_rows >= 0:
+                if active_token_rows > prev_token_rows:
+                    binding.row_valid_buf[prev_token_rows:active_token_rows].fill_(1)
+                elif active_token_rows < prev_token_rows:
+                    binding.row_valid_buf[active_token_rows:prev_token_rows].zero_()
             else:
                 binding.row_valid_buf.zero_()
-                if n > 0:
-                    binding.row_valid_buf[:n].fill_(1)
+                if active_token_rows > 0:
+                    binding.row_valid_buf[:active_token_rows].fill_(1)
 
             def _stage_1d(dst: torch.Tensor | None, src: torch.Tensor | None, dtype: torch.dtype, pad_val: int) -> None:
                 if dst is None:
                     return
                 if not is_shared or src is None:
                     dst.zero_() if pad_val == 0 else dst.fill_(pad_val)
-                    if src is not None and n > 0:
-                        s_view = src[:n]
-                        dst[:n].copy_(s_view if s_view.dtype == dtype else s_view.to(dtype))
+                    if src is not None and active_token_rows > 0:
+                        s_view = src[:active_token_rows]
+                        dst[:active_token_rows].copy_(s_view if s_view.dtype == dtype else s_view.to(dtype))
                     return
-                if n > 0:
-                    s_view = src[:n]
-                    dst[:n].copy_(s_view if s_view.dtype == dtype else s_view.to(dtype))
-                if prev_n < 0:
-                    if n < rows:
-                        dst[n:].zero_() if pad_val == 0 else dst[n:].fill_(pad_val)
-                elif n < prev_n:
-                    dst[n:prev_n].zero_() if pad_val == 0 else dst[n:prev_n].fill_(pad_val)
+                if active_token_rows > 0:
+                    s_view = src[:active_token_rows]
+                    dst[:active_token_rows].copy_(s_view if s_view.dtype == dtype else s_view.to(dtype))
+                if prev_token_rows < 0:
+                    if active_token_rows < total_token_rows:
+                        dst[active_token_rows:].zero_() if pad_val == 0 else dst[active_token_rows:].fill_(pad_val)
+                elif active_token_rows < prev_token_rows:
+                    (
+                        dst[active_token_rows:prev_token_rows].zero_()
+                        if pad_val == 0
+                        else dst[active_token_rows:prev_token_rows].fill_(pad_val)
+                    )
+
+            def _stage_tbatch_seq_lens(dst: torch.Tensor | None, src: torch.Tensor | None) -> None:
+                if dst is None:
+                    return
+                if not is_shared or src is None:
+                    dst.zero_()
+                if src is not None and n > 0:
+                    base = src[:n]
+                    base_i32 = base if base.dtype == torch.int32 else base.to(torch.int32)
+                    deltas = getattr(binding, "_tbatch_deltas", None)
+                    if deltas is None or int(deltas.numel()) != tpr or deltas.device != dst.device:
+                        deltas = torch.arange(tpr - 1, -1, -1, dtype=torch.int32, device=dst.device)
+                        binding._tbatch_deltas = deltas
+                    # Vectorized request-major causal lengths: seq_len(b, t) = max(1, seq_len_b - (T - 1 - t))
+                    dst[:active_token_rows].view(n, tpr).copy_(
+                        (base_i32.unsqueeze(1) - deltas.unsqueeze(0)).clamp_(min=1)
+                    )
+                if is_shared and src is not None:
+                    if prev_token_rows < 0:
+                        if active_token_rows < total_token_rows:
+                            dst[active_token_rows:].zero_()
+                    elif active_token_rows < prev_token_rows:
+                        dst[active_token_rows:prev_token_rows].zero_()
 
             def _stage_spec_1d(
                 dst: torch.Tensor | None, src: torch.Tensor | None, dtype: torch.dtype, pad_val: int
@@ -974,6 +1176,12 @@ class MegaKernelMlaTorchSession:
             if tpr == 1:
                 _stage_1d(binding.slot_mapping_buf, slot_mapping, torch.int64, -1)
                 _stage_1d(binding.seq_lens_buf, seq_lens, torch.int32, 0)
+                _stage_1d(binding.positions_buf, positions, torch.int32, 0)
+                _stage_1d(binding.idx_slot_mapping_buf, idx_slot_mapping, torch.int64, -1)
+                _stage_1d(binding.idx_tail_slot_mapping_buf, idx_tail_slot_mapping, torch.int64, -1)
+            elif is_tbatch:
+                _stage_1d(binding.slot_mapping_buf, slot_mapping, torch.int64, -1)
+                _stage_tbatch_seq_lens(binding.seq_lens_buf, seq_lens)
                 _stage_1d(binding.positions_buf, positions, torch.int32, 0)
                 _stage_1d(binding.idx_slot_mapping_buf, idx_slot_mapping, torch.int64, -1)
                 _stage_1d(binding.idx_tail_slot_mapping_buf, idx_tail_slot_mapping, torch.int64, -1)
@@ -1068,7 +1276,7 @@ class MegaKernelMlaTorchSession:
         if isinstance(tokens_per_req, bool) or not isinstance(tokens_per_req, int) or tokens_per_req < 1:
             raise ValueError(f"MLA tokens_per_req must be a positive integer, got {tokens_per_req!r}")
         c = self.config
-        if tokens_per_req > 1:
+        if tokens_per_req > 1 and not bool(getattr(binding, "tbatch_fusion", False)):
             if not c.enable_mhc or binding.bank is None:
                 raise ValueError("MLA speculative unrolling requires backbone mHC binding with ping-pong output bank")
             if binding.prepared_handle is None:
@@ -1132,13 +1340,14 @@ class MegaKernelMlaTorchSession:
                 spec_out.post.view(total_tokens, 4, 1),
                 spec_out.comb.view(total_tokens, 4, 4),
             )
+        eff_rows = int(getattr(binding, "packed_rows", 0) or binding.rows)
         if binding.direct_prev_bank is not None and c.enable_mhc:
             # Direct link from upstream KDA/MLA _OutputBank: x_buf/residual_buf are already zero-copy
             # aliases of direct_prev_bank[37]/[15], so NEVER overwrite them from custom-op stub args!
-            if binding.rows > 1:
+            if eff_rows > 1:
                 assert binding.post_h_post_buf is not None and binding.post_h_res_buf is not None
-                binding.post_h_post_buf.view(binding.rows, 4).copy_(binding.direct_prev_bank.non_status[17][:, :4])
-                binding.post_h_res_buf.view(binding.rows, 16).copy_(binding.direct_prev_bank.non_status[18][:, :16])
+                binding.post_h_post_buf.view(eff_rows, 4).copy_(binding.direct_prev_bank.non_status[17][:, :4])
+                binding.post_h_res_buf.view(eff_rows, 16).copy_(binding.direct_prev_bank.non_status[18][:, :16])
         else:
             if hidden_states is not None:
                 _stage_input(binding.x_buf, hidden_states)
@@ -1176,10 +1385,10 @@ class MegaKernelMlaTorchSession:
             binding.outputs[2],
             binding.outputs[3],
         )
-        if c.enable_mhc and copy_outputs_to_bank_padded and binding.bank is not None and binding.rows > 1:
+        if c.enable_mhc and copy_outputs_to_bank_padded and binding.bank is not None and eff_rows > 1:
             # Mirror compact ffn_post/ffn_comb into KDA's 512B-padded bank[17]/[18] for MLA -> KDA direct_link!
-            binding.bank.non_status[17][:, :4].copy_(post_out.view(binding.rows, 4))
-            binding.bank.non_status[18][:, :16].copy_(comb_out.view(binding.rows, 16))
+            binding.bank.non_status[17][:, :4].copy_(post_out.view(eff_rows, 4))
+            binding.bank.non_status[18][:, :16].copy_(comb_out.view(eff_rows, 16))
         if not c.enable_mhc:
             # MTP mtp_block contract: return unsummed (y, ffn_residual, None, None) to shared_head.norm!
             return y_out, res_out, None, None

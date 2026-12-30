@@ -131,6 +131,13 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
             self.enorm.variance_epsilon,
         )
         hidden_states = self.eh_proj(eh_input)
+        # Expose MTP step index and shared top-k index buffer to optional MegaKernel
+        # Layer 45 adapter without changing Glm5NextDecoderLayer.forward's signature.
+        mla_attn = getattr(getattr(self.mtp_block, "self_attn", None), "mla_attn", None)
+        self.mtp_block._megakernel_mtp_spec_step_index = int(spec_step_index)
+        self.mtp_block._megakernel_topk_indices_buffer = (
+            getattr(mla_attn, "topk_indices_buffer", None) if mla_attn is not None else None
+        )
         # Fuse the residual add and final RMSNorm. Glm5NextMoE already performs
         # its all-reduce, so no collective is needed here. The post-norm result
         # feeds both draft logits and the next recycled hidden state.
@@ -171,8 +178,10 @@ class Glm5NextMultiTokenPredictor(nn.Module):
 
     def set_skip_topk(self, skip: bool):
         # index_share_for_mtp_iteration: step 0 computes top-k, steps 1+ reuse.
-        for mla_attn in self._mtp_mla_attns:
-            mla_attn.skip_topk = skip
+        skip_flag = bool(skip)
+        for layer, mla_attn in zip(self._mtp_layers, self._mtp_mla_attns):
+            mla_attn.skip_topk = skip_flag
+            layer.mtp_block._megakernel_skip_topk = skip_flag
 
     def compact_topk_indices(self, slot_ids: torch.Tensor):
         """Gather the top-k index rows at ``slot_ids`` to the front of the buffer."""
@@ -201,7 +210,7 @@ class Glm5NextMultiTokenPredictor(nn.Module):
             positions,
             previous_hidden_states,
             inputs_embeds,
-            current_step_idx,
+            spec_step_idx,
         )
 
     def compute_logits(

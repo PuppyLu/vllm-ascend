@@ -534,6 +534,27 @@ class ExpertOffloadConfig:
 
 
 @config
+class WelmLightningKernelConfig:
+    """Opt-in configuration for WeLM-V4 LightningWelmGqaMoe decode acceleration."""
+
+    enabled: bool = False
+    kv_mirror_mode: Literal[0, 1, 2] = 2
+    enable_full_graph: bool = True
+    enable_mtp_tbatch: bool = True
+    require_sync_status: bool = False
+    opapi_path: str | None = None
+    config_path: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_paths(self):
+        if self.opapi_path is not None and not os.path.isabs(self.opapi_path):
+            raise ValueError("welm_lightning_kernel_config.opapi_path must be an absolute path")
+        if self.config_path is not None and not os.path.isabs(self.config_path):
+            raise ValueError("welm_lightning_kernel_config.config_path must be an absolute path")
+        return self
+
+
+@config
 class AscendConfig:
     """Configuration Object for additional_config from vllm.configs.
 
@@ -781,6 +802,9 @@ class AscendConfig:
     sparse_kv_offload_config: Any = dataclasses.field(kw_only=True)
     kvpp_config: KVPPConfig = dataclasses.field(default_factory=KVPPConfig, kw_only=True)
     expert_offload_config: ExpertOffloadConfig = dataclasses.field(default_factory=ExpertOffloadConfig)
+    welm_lightning_kernel_config: WelmLightningKernelConfig = dataclasses.field(
+        default_factory=WelmLightningKernelConfig
+    )
 
     # ---- derived fields: sentinel default, after-validator overwrites ----
     # This switches the prefill recurrence; keep opt-in until cold/cache-hit
